@@ -44,7 +44,7 @@ Dev stack images (`deploy/docker-compose.dev.yml`), pinned by tag and digest:
 
 Notes:
 
-- SeaweedFS upstream publishes release tag `4.59` (no `4.59.0` image tag exists); the image binary reports `version 30GB 4.59 60e76eee9 linux arm64`.
+- SeaweedFS upstream publishes release tag `4.59` (2026-12-21); there is no `4.59.0` release or image tag. The image binary reports `version 30GB 4.59 60e76eee9 linux arm64`.
 - XTDB uses the `xtdb-aws` variant because the standalone image does not include the Kafka log module; the custom `deploy/xtdb/config.yaml` wires the Kafka source/replica topics and the SeaweedFS `xfeat-xtdb` S3 bucket.
 - The XTDB image's bundled `wget --spider` healthcheck returns wget exit code 8 against the Jetty health endpoint; Compose overrides it with a GET to `/healthz/ready`.
 
