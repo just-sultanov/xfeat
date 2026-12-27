@@ -31,11 +31,15 @@ dependencies:
       skills:
         - property-based-testing
 
-    # XFeat-specific review areas: PostgreSQL/RLS, gRPC contracts, privacy, security
+    # Security audit workflows: diff review, unit review, six-phase audit, threat model
+    - git: cloudflare/security-audit-skill
+      path: skills/security-audit
+      ref: ff8913ca900023b4b50b7d0db54fb9c321d7d29f
+
+    # XFeat-specific review areas: PostgreSQL/RLS, gRPC contracts, privacy
     - git: github/awesome-copilot
       ref: 72b50b3a8e3730d0d4f715cb8202740894414f74
       skills:
         - gdpr-compliant
         - postgresql-code-review
         - protobuf-grpc-api-review
-        - security-review
