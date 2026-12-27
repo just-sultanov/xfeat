@@ -1,0 +1,10 @@
+server:
+  host: '*'
+  port: 5432
+healthz:
+  host: '*'
+  port: 8080
+log: !Local
+  path: /var/lib/xtdb/log
+storage: !Local
+  path: /var/lib/xtdb/storage
