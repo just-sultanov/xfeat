@@ -17,5 +17,6 @@ Rules:
 - Link the evidence file from the ADR when it changes a decision, and from the issue when the task is closed.
 - Do not commit real secrets, tokens, or personal data to evidence files or logs.
 - Validate `fnox check --all` from an isolated copy with no parent/global `fnox.toml` so local configuration cannot mask a missing project provider.
+- Validate reference DDL, YAML and config examples exercised by the spike (for example `docs/reference/database/*.sql` and `ATTACH` snippets in `docs/domain-model.md`) against the exact pinned image tag and digest; when the checked format differs, update the reference files and linked docs in the same change.
 
 Source: XFeat technical specification v1, revision 7 (2026-12-26).
