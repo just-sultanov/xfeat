@@ -49,10 +49,10 @@ XFEAT_XTDB_SPIKE_LOCAL_PORT=5435 \
 XFEAT_XTDB_SPIKE_AUTHZ_PORT=5434 \
 XFEAT_XTDB_SPIKE_POISON_PORT=5438 \
 XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
-  cargo test -p xfeat-xtdb --test spike -- --ignored --test-threads=1 --nocapture
+  cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
 ```
 
-Full stdout/stderr of the clean run is committed at [`docs/spikes/evidence/XF-2/spike-run.log`](evidence/XF-2/spike-run.log). `mise run dev:down` stops the dev stack after the spike.
+XF-3 extended the shared `xtdb:spike` task with the `spike_concurrency` test target; the XF-2 run log below predates that extension. Full stdout/stderr of the clean XF-2 run is committed at [`docs/spikes/evidence/XF-2/spike-run.log`](evidence/XF-2/spike-run.log). `mise run dev:down` stops the dev stack after the spike.
 
 ## Evidence
 

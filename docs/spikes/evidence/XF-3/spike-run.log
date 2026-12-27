@@ -1,0 +1,115 @@
+[xtdb:spike] $ <repo>/mise-tasks/xtdb/spike
+[xtdb:spike] [dev:up] $ <repo>/mise-tasks/dev/up
+[xtdb:spike] [dev:up]  Container xfeat-dev-seaweedfs-1 Running 
+[xtdb:spike] [dev:up]  Container xfeat-dev-seaweedfs-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-seaweedfs-1 Healthy 
+[xtdb:spike] [dev:up] [dev:buckets] $ <repo>/mise-tasks/dev/buckets
+[xtdb:spike] [dev:up] [dev:buckets] dev:buckets: xfeat-blobs already exists
+[xtdb:spike] [dev:up] [dev:buckets] dev:buckets: xfeat-xtdb already exists
+[xtdb:spike] [dev:up] [dev:buckets] dev:buckets: xfeat-audit-worm already exists
+[xtdb:spike] [dev:up]  Container xfeat-dev-caddy-1 Running 
+[xtdb:spike] [dev:up]  Container xfeat-dev-postgres-1 Running 
+[xtdb:spike] [dev:up]  Container xfeat-dev-seaweedfs-1 Running 
+[xtdb:spike] [dev:up]  Container xfeat-dev-kafka-1 Running 
+[xtdb:spike] [dev:up]  Container xfeat-dev-xtdb-1 Running 
+[xtdb:spike] [dev:up]  Container xfeat-dev-keycloak-1 Running 
+[xtdb:spike] [dev:up]  Container xfeat-dev-seaweedfs-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-kafka-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-kafka-1 Healthy 
+[xtdb:spike] [dev:up]  Container xfeat-dev-seaweedfs-1 Healthy 
+[xtdb:spike] [dev:up]  Container xfeat-dev-xtdb-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-keycloak-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-caddy-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-postgres-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-seaweedfs-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-kafka-1 Waiting 
+[xtdb:spike] [dev:up]  Container xfeat-dev-seaweedfs-1 Healthy 
+[xtdb:spike] [dev:up]  Container xfeat-dev-xtdb-1 Healthy 
+[xtdb:spike] [dev:up]  Container xfeat-dev-keycloak-1 Healthy 
+[xtdb:spike] [dev:up]  Container xfeat-dev-postgres-1 Healthy 
+[xtdb:spike] [dev:up]  Container xfeat-dev-kafka-1 Healthy 
+[xtdb:spike] [dev:up]  Container xfeat-dev-caddy-1 Healthy 
+[xtdb:spike] [dev:up] [dev:health] $ <repo>/mise-tasks/dev/health
+[xtdb:spike] [dev:up] [dev:health] caddy=healthy
+[xtdb:spike] [dev:up] [dev:health] kafka=healthy
+[xtdb:spike] [dev:up] [dev:health] keycloak=healthy
+[xtdb:spike] [dev:up] [dev:health] postgres=healthy
+[xtdb:spike] [dev:up] [dev:health] seaweedfs=healthy
+[xtdb:spike] [dev:up] [dev:health] xtdb=healthy
+[xtdb:spike] [dev:up] [dev:health] dev:health: ok
+[xtdb:spike] rustc 1.100.1 (20ddd0171 2026-11-25)
+[xtdb:spike] cargo 1.100.1 (3acc79c0c 2026-11-05)
+[xtdb:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+[xtdb:spike]      Running unittests src/lib.rs (target/debug/build/xfeat-xtdb/52d9d7fd9a30f16a/out/xfeat_xtdb-52d9d7fd9a30f16a)
+[xtdb:spike] 
+[xtdb:spike] running 11 tests
+[xtdb:spike] test attach::tests::local_yaml_contains_separate_paths ... ok
+[xtdb:spike] test attach::tests::organization_names_keep_full_uuid ... ok
+[xtdb:spike] test client::tests::ignores_keywords_inside_dollar_quoted_strings ... ok
+[xtdb:spike] test attach::tests::kafka_s3_yaml_contains_per_organization_prefix ... ok
+[xtdb:spike] test pgwire_router::tests::allowlist_matches_exact_user_and_database ... ok
+[xtdb:spike] test client::tests::rejects_unterminated_literals ... ok
+[xtdb:spike] test pgwire_router::tests::parses_startup_parameters ... ok
+[xtdb:spike] test client::tests::allows_same_database_and_schema_qualified_names ... ok
+[xtdb:spike] test pgwire_router::tests::rejects_unterminated_startup_parameters ... ok
+[xtdb:spike] test client::tests::rejects_attach_and_detach_statements ... ok
+[xtdb:spike] test client::tests::rejects_cross_database_qualified_references ... ok
+[xtdb:spike] 
+[xtdb:spike] test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[xtdb:spike] 
+[xtdb:spike]    Compiling xfeat-xtdb v0.1.0 (<repo>/crates/xfeat-xtdb)
+[xtdb:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.75s
+[xtdb:spike]      Running tests/spike.rs (target/debug/build/xfeat-xtdb/cc8763fd130ed601/out/spike-cc8763fd130ed601)
+[xtdb:spike] 
+[xtdb:spike] running 5 tests
+[xtdb:spike] prefix isolation: organization A has 5 block objects, organization B has 4 block objects
+[xtdb:spike] reattach after DETACH: 18 attempts, 471.307917ms
+[xtdb:spike] Kafka-backed teardown completed after 475.074458ms
+[xtdb:spike] test attach_detach_isolation_and_prefix_cleanup ... ok
+[xtdb:spike] test authz_model_and_pgwire_router_allowlist ... ok
+[xtdb:spike] test failed_attach_poisons_primary_source_log ... ok
+[xtdb:spike] !Local cycle 0: reattach attempts=1, elapsed=4.741709ms
+[xtdb:spike] !Local cycle 1: reattach attempts=1, elapsed=4.58025ms
+[xtdb:spike] !Local cycle 2: reattach attempts=1, elapsed=4.354875ms
+[xtdb:spike] !Local teardown completed after 5.083875ms
+[xtdb:spike] test local_attach_detach_roundtrip ... ok
+[xtdb:spike] column _id: type=uuid oid=2950
+[xtdb:spike] column organization_id: type=uuid oid=2950
+[xtdb:spike] column retry_count: type=int8 oid=20
+[xtdb:spike] column created_at: type=timestamptz oid=1184
+[xtdb:spike] column tags: type=_text oid=1009
+[xtdb:spike] column allowed_project_ids: type=json oid=114
+[xtdb:spike] column numbers: type=_int8 oid=1016
+[xtdb:spike] column payload_json: type=text oid=25
+[xtdb:spike] column meta_text: type=text oid=25
+[xtdb:spike] binary DateTime<Utc> TIMESTAMPTZ parameter accepted: false
+[xtdb:spike] types_time_travel_and_deadpool_roundtrip: teardown took 2.494454125s
+[xtdb:spike] test types_time_travel_and_deadpool_roundtrip ... ok
+[xtdb:spike] 
+[xtdb:spike] test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 8.40s
+[xtdb:spike] 
+[xtdb:spike]      Running tests/spike_concurrency.rs (target/debug/build/xfeat-xtdb/1ca166a0bba41106/out/spike_concurrency-1ca166a0bba41106)
+[xtdb:spike] 
+[xtdb:spike] running 4 tests
+[xtdb:spike] AS OF 10k records: insert=3.338553792s full_scan(n=100) p50=3.52ms p95=5.19ms p99=7.59ms; point_lookup(n=200) p50=3.79ms p95=6.76ms p99=10.18ms
+[xtdb:spike] test as_of_latency_on_10000_records ... ok
+[xtdb:spike] dag_versions warmup: 20 writers x 5 edges in 2.302890833s
+[xtdb:spike] dag_versions CAS: committed=200 attempts=501 assert_conflicts=301 (60.08%) throughput=73.58 tx/s wall=2.718163417s attempt_p50=7.88ms attempt_p95=17.70ms attempt_p99=28.27ms edge_p50=12.03ms edge_p95=963.29ms edge_p99=1758.25ms cycles=0 final_version=200
+[xtdb:spike] dag_versions cycle race: pairs=10 committed=10 cycle_rejected=10 attempts=110 assert_conflicts=100 cycles=0
+[xtdb:spike] test concurrent_dag_versions_cas_meets_throughput_and_acyclicity ... ok
+[xtdb:spike] idempotency_records concurrent: rounds=10 same_hash + 10 mixed_hash, clients=10, created=22, replayed=148, conflict_409=50, deterministic=100%
+[xtdb:spike] test concurrent_idempotency_records_is_deterministic ... ok
+[xtdb:spike] ERASE compaction confirmation: target_people=01a2b9a1-d1ca-72c1-be81-551c81cda172 target_idempotency=sha256:xf3-erase-01a2b9a1-d160-749d-99b3-057b1ab59489 erase_epoch=1798410721.838315 block_upload_epoch=1798410723.000000 compactor_jobs=528->531 jobs_available=0 wait=2.070930792s all_system_time=0
+[xtdb:spike] ERASE object-store data: table=people file=l00-rc-b00.arrow bytes=3070 contains_erased_marker=true
+[xtdb:spike] ERASE object-store data: table=people file=l00-rc-b03.arrow bytes=1606 contains_erased_marker=false
+[xtdb:spike] ERASE object-store data: table=people file=l01-rc-b00.arrow bytes=3070 contains_erased_marker=true
+[xtdb:spike] ERASE object-store data: table=people file=l01-rc-b03.arrow bytes=2966 contains_erased_marker=false
+[xtdb:spike] ERASE object-store data: table=idempotency_records file=l00-rc-b01.arrow bytes=4494 contains_erased_marker=true
+[xtdb:spike] ERASE object-store data: table=idempotency_records file=l00-rc-b03.arrow bytes=1606 contains_erased_marker=false
+[xtdb:spike] ERASE object-store data: table=idempotency_records file=l01-rc-b01.arrow bytes=4494 contains_erased_marker=true
+[xtdb:spike] ERASE object-store data: table=idempotency_records file=l01-rc-b03.arrow bytes=4198 contains_erased_marker=false
+[xtdb:spike] test erase_compaction_confirmation_and_idempotency_reuse ... ok
+[xtdb:spike] 
+[xtdb:spike] test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.43s
+[xtdb:spike] 
+[xtdb:spike] Finished in 49.31s

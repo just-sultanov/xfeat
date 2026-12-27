@@ -382,6 +382,17 @@ INSERT INTO dag_versions RECORDS {
   version: 0
 };
 
+-- ERASE and compaction (verified on XTDB 2.2.1 in docs/spikes/XF-3.md):
+-- - ERASE hides/removes the target from current state, FOR ALL VALID_TIME FOR ALL SYSTEM_TIME
+--   and prior FOR SYSTEM_TIME AS OF immediately after commit;
+-- - compaction confirmation combines the absence check with block upload
+--   (xtdb_block_last_upload_time_seconds > erasure commit epoch) and compactor job completion
+--   (compactor_job_timer_seconds_count advances, compactor_jobs_available = 0); XTDB 2.2.1 has
+--   no public per-erasure compaction-complete API;
+-- - new compacted outputs omit erased values, but superseded object-store files remain until
+--   garbageCollector.blocksToKeep / garbageLifetime. purge/erasure SLA checks must prove the GC
+--   or prefix-cleanup step (XF-43/XF-9) and re-verify on XTDB upgrades.
+
 -- ============================================================================
 -- XTDB 2.2 CONSTRAINTS (normative, from §5.3):
 --

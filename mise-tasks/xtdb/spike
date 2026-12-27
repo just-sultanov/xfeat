@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Run the XF-2 XTDB 2.2.1 pgwire, ATTACH/DETACH and authz spike tests"
+#MISE description="Run the XF-2/XF-3 XTDB 2.2.1 spike tests"
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
@@ -91,4 +91,4 @@ XFEAT_XTDB_SPIKE_KAFKA_PORT=5436 \
   XFEAT_XTDB_SPIKE_AUTHZ_PORT=5434 \
   XFEAT_XTDB_SPIKE_POISON_PORT=5438 \
   XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
-  cargo test -p xfeat-xtdb --test spike -- --ignored --test-threads=1 --nocapture
+  cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
