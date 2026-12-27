@@ -48,6 +48,18 @@ ATTACH DATABASE organization_0193f1a0_0000_7000_8000_000000000001 WITH $$
       pathStyleAccessEnabled: true
 $$;
 
+-- organization_controls (one control document per organization database; created by the provisioning saga).
+-- The trusted organization_purge orchestrator reads the opaque KMS key references BEFORE XTDB ERASE
+-- and persists them via record_organization_xtdb_storage_key_ref()/record_organization_cache_key_ref();
+-- the document must never contain key material.
+INSERT INTO organization_controls RECORDS {
+  _id: 'organization:0193f1a0-0000-7000-8000-000000000001',
+  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+  xtdb_storage_kms_key_ref: 'kms://xtdb/storage/0193f1a0-0000-7000-8000-000000000001',
+  worker_cache_kms_key_ref: NULL,
+  cache_epoch: 0::BIGINT
+};
+
 -- projects (project domain entity with a project-level SandboxPolicy and lifecycle)
 -- status IN ('active', 'archived')
 -- SandboxPolicy merge: organization -> project -> agent works strictly as strengthening (floor);
