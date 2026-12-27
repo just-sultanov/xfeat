@@ -33,6 +33,7 @@ Index of the English project documentation (technical specification v1, revision
 
 - [Roadmap and gates](planning/roadmap.md)
 - [Traceability matrix](planning/traceability.md)
+- [Spike and clearance evidence](spikes/README.md) — `docs/spikes/XF-<N>.md` convention for go/no-go evidence
 - [Risks and alternatives](planning/risks-and-alternatives.md)
 
 ## Architecture Decision Records
