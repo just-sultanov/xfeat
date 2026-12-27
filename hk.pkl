@@ -1,9 +1,11 @@
 /// Git hooks for this repository. Install them with `mise run hk:install`.
 ///
-/// `pre-commit` checks only staged files and is fast enough to run on every
-/// commit. `pre-push` runs the full `mise run lint`, including a scan of the
-/// history, so a secret that a later commit removes is still caught before it
-/// leaves the machine.
+/// `pre-commit` checks only staged files, autoformats Markdown/JSON, Rust and
+/// `mise.toml`, applies available safe fixes from the other builtins, restages
+/// them, and is fast enough to run on every commit.
+/// `pre-push` runs the full `mise run lint`, including a scan of the history,
+/// so a secret that a later commit removes is still caught before it leaves the
+/// machine.
 amends "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Config.pkl"
 import "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Builtins.pkl"
 
@@ -22,6 +24,14 @@ local staged = new Mapping<String, Step> {
   ["shellcheck"] = (Builtins.shellcheck) {
     // Installed skill packages keep their upstream templates verbatim.
     exclude = List("ai/**", ".agents/**", ".opencode/**", "apm_modules/**")
+  }
+  ["cargo-fmt"] = (Builtins.cargo_fmt) {
+    exclude = generated
+  }
+  ["mise-fmt"] {
+    glob = List("mise.toml")
+    check = "mise fmt --check"
+    fix = "mise fmt"
   }
   ["prettier"] = (Builtins.prettier) {
     // Markdown and JSON only: YAML/TOML are checked by their own linters.
@@ -58,6 +68,8 @@ local full = new Mapping<String, Step> {
 
 hooks {
   ["pre-commit"] {
+    fix = true
+    stage = true
     stash = "git"
     steps = staged
   }
