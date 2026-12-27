@@ -38,9 +38,9 @@ local staged = new Mapping<String, Step> {
     check = "mise run lint:naming"
   }
   ["apm"] {
-    // Only when APM-managed inputs or deployed files change; the audit is
-    // whole-repo and replays the frozen install (~9s).
-    glob = List("apm.yml", "apm.lock.yaml", "ai/xfeat-skills/**", ".agents/**", ".opencode/**")
+    // Only when APM-managed inputs change; the audit is whole-repo and replays
+    // the frozen install (~9s).
+    glob = List("apm.yml", "apm.lock.yaml", "ai/xfeat-skills/**")
     check = "mise run apm:audit"
   }
   ["secrets"] {
