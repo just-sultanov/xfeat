@@ -17,7 +17,7 @@ Since in XTDB 2.2 authorization is limited to the superuser and role membership 
 - `shared_cluster` without the pgwire router provides only application-level isolation: a bug or SQL injection that bypasses the static `XtdbClient` validator is a residual risk. Stronger deployments can enable the optional external pgwire router/proxy with per-organization credentials and a database allowlist.
 - Real physical isolation is available only through `dedicated_cluster` (`cluster-per-organization`).
 - Loss of one database log in a shared cluster requires `XTDB_SKIP_DBS` handling; direct pgwire access by tenants is forbidden.
-- `audit_events` in XTDB is an operational append-only journal; legal immutability and integrity are provided by the background `WormAuditExporter` (hash chain `prev_hash → event_hash`, Ed25519-signed segments) writing to `xfeat-audit-worm` with Object Lock. If SeaweedFS 4.59.0 lacks Compliance Object Lock, a dedicated S3 WORM contour is used (Plan B4).
+- `audit_events` in XTDB is an operational append-only journal; legal immutability and integrity are provided by the background `WormAuditExporter` (hash chain `prev_hash → event_hash`, Ed25519-signed segments) writing to `xfeat-audit-worm` with Object Lock. If SeaweedFS 4.59 lacks Compliance Object Lock, a dedicated S3 WORM contour is used (Plan B4).
 - Organization purge must observe asynchronous DETACH and confirmed resource teardown; `storage_detached_at` is not set on SQL return.
 
 ## References

@@ -16,5 +16,6 @@ Rules:
 - Vendor-specific guarantees stay `[REQUIRES VERIFICATION]` until a file here (or an ADR) records the evidence that closes them.
 - Link the evidence file from the ADR when it changes a decision, and from the issue when the task is closed.
 - Do not commit real secrets, tokens, or personal data to evidence files or logs.
+- Validate `fnox check --all` from an isolated copy with no parent/global `fnox.toml` so local configuration cannot mask a missing project provider.
 
 Source: XFeat technical specification v1, revision 7 (2026-12-26).

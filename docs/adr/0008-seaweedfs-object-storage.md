@@ -18,7 +18,7 @@ SeaweedFS (Apache-2.0) via `object_store` + `staging/` + `s3_blob_references` (`
 - The daily GC serializes on `pg_advisory_xact_lock(hashtextextended(organization_id::text || ':' || s3_key, 0))` and verifies there are no live references before deleting expired `pending` or unpinned blobs.
 - Non-PII shared artifacts use refcounts; per-subject PII blobs use per-subject keys and are force-deleted on erasure regardless of `pinned_until`.
 - `single-node` gains one additional container in its stack.
-- SeaweedFS 4.59.0 Compliance Object Lock support for the `xfeat-audit-worm` bucket is validated in Block 0 spike `XF-9`; if absent, a dedicated S3 WORM contour is used (Plan B4).
+- SeaweedFS 4.59 Compliance Object Lock support for the `xfeat-audit-worm` bucket is validated in Block 0 spike `XF-9`; if absent, a dedicated S3 WORM contour is used (Plan B4).
 
 ## References
 
