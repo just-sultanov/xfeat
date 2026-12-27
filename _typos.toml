@@ -10,6 +10,8 @@ extend-exclude = [
 ]
 
 # RPO/RTO are standard disaster-recovery recovery-point/recovery-time acronyms.
+# EDN is XTDB's Extensible Data Notation serialization format.
 [default.extend-words]
 rto = "rto"
 rpo = "rpo"
+edn = "edn"

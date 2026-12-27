@@ -3,12 +3,17 @@
 -- Reference SQL/record schema extracted from the technical specification, §5.3.
 -- Source: XFeat technical specification v1, revision 7 (2026-12-26).
 --
--- NOTE ON TYPES IN XTDB 2.2: for readability of the examples, nested structures
--- are shown as JSON strings *_json; however, native XTDB 2.2 arrays/documents
--- for allowed_project_ids, allowed_team_ids, secret_ids_bound,
--- secret_names_bound, allowed_caller_project_ids,
--- allowed_organization_member_ids and tags are verified on spike T0-4a, where
--- the single serialization and query format is fixed. In the examples below
+-- NOTE ON TYPES IN XTDB 2.2 (verified in XF-2, docs/spikes/XF-2.md):
+-- XTDB 2.2.1 has no JSON type. Nested structures and identifier lists stay
+-- JSON-encoded VARCHAR strings (*_json, allowed_*_ids, secret_ids_bound),
+-- parsed with serde_json in Rust. Simple string arrays (tags,
+-- secret_names_bound) are stored as native VARCHAR arrays and map to
+-- Vec<String>; numeric arrays map to Vec<i64>. Native RECORD values cast to
+-- VARCHAR as EDN-like text, and native UUID arrays are reported by pgwire as
+-- json (OID 114), so neither is used in JSON contracts. Parameterized SQL
+-- binds text parameters with explicit casts ($1::UUID, $1::TIMESTAMPTZ,
+-- $1::BIGINT); binary Rust parameters for those types are rejected by XTDB
+-- pgwire. In the examples below
 -- organization_member_id = 0193f1a0-4100-7000-8000-000000000001 is
 -- deliberately different from the global PG
 -- users.id = 0193f1a0-4000-7000-8000-000000000001.
@@ -18,17 +23,30 @@
 -- identifiers, enum values, UUID examples and numbers are verbatim.
 -- ============================================================================
 
--- Connecting the isolated organization database (always with the FULL UUID in path/prefix to exclude a UUIDv7 collision!
+-- Connecting the isolated organization database (always with the FULL UUID in path/prefix to exclude a UUIDv7 collision!).
 -- !Local is used in the lightweight single profile (single-node, without Kafka); in the team cluster and for DR a replicated log is used, e.g. Kafka.
 -- In shared_cluster isolation is provided by the XtdbClient validator or an external pgwire router with a database allowlist;
--- for physical isolation a dedicated_cluster is used)
--- In single-node !Local is used; in the team cluster — !Kafka with separate topics per database.
--- The content of $$...$$ must be valid YAML; for storage: !Remote, diskCache is mandatory.
+-- for physical isolation a dedicated_cluster is used.
+-- In single-node !Local is used (log: !Local / storage: !Local with per-database paths); in the team cluster — !Kafka with separate topics per database.
+-- The content of $$...$$ must be valid YAML; ATTACH DATABASE accepts only critical, externalSource, log, mode, partitions and storage.
+-- diskCache is node-level (required for storage: !Remote, shared across databases, not removed by DETACH).
+-- DETACH is asynchronous and does not delete S3 objects or Kafka topics; purge must delete the prefix and topics after confirmed teardown.
+-- A failed open during ATTACH is a fatal ingestion error on the primary source log; preflight storage/log reachability before ATTACH.
 ATTACH DATABASE organization_0193f1a0_0000_7000_8000_000000000001 WITH $$
-  log: !Local { path: '/var/lib/xtdb/organization_0193f1a0-0000-7000-8000-000000000001/log' }
-  storage: !Remote { objectStore: !S3 { bucket: 'xfeat-xtdb', prefix: 'organizations/0193f1a0-0000-7000-8000-000000000001' } }
-  diskCache: { path: '/var/lib/xtdb/organization_0193f1a0-0000-7000-8000-000000000001/cache' }
-$$; -- [REQUIRES VERIFICATION — XTDB starting spike (T0-4a)]
+  log: !Kafka
+    cluster: 'kafkaCluster'
+    topic: 'xtdb-org-0193f1a0-0000-7000-8000-000000000001'
+    replicaTopic: 'xtdb-org-0193f1a0-0000-7000-8000-000000000001-replica'
+    autoCreateTopic: true
+  storage: !Remote
+    objectStore: !S3
+      bucket: 'xfeat-xtdb'
+      prefix: 'organizations/0193f1a0-0000-7000-8000-000000000001'
+      remote: 's3Remote'
+      endpoint: 'http://seaweedfs:8333'
+      region: 'us-east-1'
+      pathStyleAccessEnabled: true
+$$;
 
 -- projects (project domain entity with a project-level SandboxPolicy and lifecycle)
 -- status IN ('active', 'archived')
@@ -212,7 +230,7 @@ INSERT INTO context_manifests RECORDS {
   sandbox_image_digest: 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
   memory_refs_json: '[{"memory_id":"...","system_from":"...","valid_from":"...","score":0.91}]',
   secret_ids_bound: '["0193f1a0-7000-7000-8000-000000000001","0193f1a0-7000-7000-8000-000000000002"]',
-  secret_names_bound: '["GIT_PAT","LLM_API_KEY"]', -- only IDs and display names of secrets bound to the Egress Proxy / Git gateway; values never enter the sandbox
+  secret_names_bound: ['GIT_PAT', 'LLM_API_KEY'], -- only IDs and display names of secrets bound to the Egress Proxy / Git gateway; values never enter the sandbox
   prompt_bundle_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../prompt.json.zst',
   prompt_bundle_sha256: 'd4e5f6...',
   prompt_bundle_size_bytes: 42100
@@ -282,7 +300,7 @@ INSERT INTO repositories RECORDS {
   default_branch: 'main',
   owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
   description: 'MTProto parsing library for Windows/Linux/macOS agents',
-  tags: '["cpp","mtproto","shared_lib"]',
+  tags: ['cpp', 'mtproto', 'shared_lib'],
   auth_secret_id: UUID '0193f1a0-7000-7000-8000-000000000001', -- reference to secrets.id in PG (instead of an ambiguous name)
   visibility: 'project_scoped', -- organization_public_ro | project_scoped | team_scoped
   allowed_project_ids: '["0193f1a0-2000-7000-8000-000000000001"]', -- projects entitled to access the repository
