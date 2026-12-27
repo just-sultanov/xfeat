@@ -1,0 +1,41 @@
+name: xfeat
+version: 0.1.0
+description: XFeat platform specification and implementation repository
+targets: [opencode, agent-skills]
+
+dependencies:
+  apm:
+    # Project-specific localization
+    - path: ./ai/xfeat-skills
+
+    # Official APM usage guide (agent + apm-usage skill)
+    - git: microsoft/apm
+      path: packages/apm-guide
+      ref: v1.0.2
+
+    # Spec/doc coauthoring and maintenance of local APM skills
+    - git: anthropics/skills
+      ref: 719bc4d770751e89b8937629f83a2f87bcdef070
+      skills:
+        - doc-coauthoring
+        - skill-creator
+
+    # Rust idiomatic rules (matches pinned Rust 1.100)
+    - git: leonardomso/rust-skills
+      ref: 0e94a9e517cb2539bfd30694f5d785f610c27374
+
+    # Property-based testing for codecs, validators and invariants
+    - git: trailofbits/skills
+      path: plugins/property-based-testing
+      ref: c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5
+      skills:
+        - property-based-testing
+
+    # XFeat-specific review areas: PostgreSQL/RLS, gRPC contracts, privacy, security
+    - git: github/awesome-copilot
+      ref: 72b50b3a8e3730d0d4f715cb8202740894414f74
+      skills:
+        - gdpr-compliant
+        - postgresql-code-review
+        - protobuf-grpc-api-review
+        - security-review
