@@ -1,0 +1,11 @@
+# Loaded by `mise run lint` and the hk pre-commit hook on top of the default rules.
+
+# Installed/upstream skill packages contain illustrative credential examples;
+# generated copies and dependency trees are not repository source.
+prefilter = '''
+matchesAny(attributes["url"], [`/(?:\.agents|\.opencode|apm_modules)/`]) ||
+matchesAny(attributes["path"], [`^(?:\.agents|\.opencode|apm_modules)/`])
+'''
+
+[extend]
+useDefault = true

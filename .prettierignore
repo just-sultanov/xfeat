@@ -1,0 +1,10 @@
+# Upstream text, generated skill copies and local state.
+.agents/
+.opencode/
+apm_modules/
+assets/
+.plans/
+
+# Local overrides.
+fnox.local.toml
+.fnox.local.toml

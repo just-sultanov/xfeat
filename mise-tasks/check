@@ -19,4 +19,6 @@ echo "check: Cargo workspace manifest valid"
 fnox check --all
 fnox exec -- docker compose -f deploy/docker-compose.dev.yml config --quiet
 echo "check: fnox config and dev Compose model valid"
+
+mise run lint
 echo "check: ok"

@@ -1,0 +1,15 @@
+# Generated, installed or lock files, not prose.
+[files]
+extend-exclude = [
+  ".agents/**",
+  ".opencode/**",
+  "apm_modules/**",
+  "assets/**",
+  ".plans/**",
+  "apm.lock.yaml",
+]
+
+# RPO/RTO are standard disaster-recovery recovery-point/recovery-time acronyms.
+[default.extend-words]
+rto = "rto"
+rpo = "rpo"

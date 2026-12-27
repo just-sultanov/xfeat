@@ -7,11 +7,73 @@ lockfile_platforms = ["macos-arm64", "linux-x64", "linux-arm64", "windows-x64"]
 # Stable toolchain pinned in rust-toolchain.toml; nightly is used only for xfeat-web WASM.
 rust = ["1.100.1", "nightly-2026-12-20"]
 zig = "0.17.1"
-"aqua:WebAssembly/binaryen" = "133" # provides wasm-opt
+"aqua:WebAssembly/binaryen" = "133"      # provides wasm-opt
 protoc = "37.1"
 "cargo:sqlx-cli" = "0.9.1"
 cargo-deny = "0.22.3"
 fnox = "1.55.0"
+betterleaks = "2.0.3"
+hk = "2.19.0"
+"npm:markdownlint-cli2" = "0.25.0"
+"npm:prettier" = "3.10.3"
+shellcheck = "0.12.0"
+taplo = "0.10.0"
+typos = "1.53.0"
 
 [env]
 RUST_BACKTRACE = "1"
+
+[tasks."hk:validate"]
+description = "Validate the git hook configuration"
+run = "hk validate"
+
+[tasks."hk:install"]
+description = "Install the git hooks"
+run = "hk install --mise"
+
+[tasks."mise:lint"]
+description = "Check mise configuration formatting"
+run = "mise fmt --check"
+
+[tasks."taplo:lint"]
+description = "Lint TOML files"
+run = "git ls-files -z --cached --others --exclude-standard '*.toml' ':(exclude).agents/**' ':(exclude).opencode/**' ':(exclude)apm_modules/**' | xargs -0 taplo lint"
+
+[tasks."prettier:lint"]
+description = "Check Markdown and JSON formatting"
+run = "git ls-files -z --cached --others --exclude-standard '*.md' '*.json' | xargs -0 prettier --check"
+
+[tasks."markdownlint:lint"]
+description = "Lint Markdown"
+run = "markdownlint-cli2 '**/*.md'"
+
+[tasks."typos:lint"]
+description = "Check spelling"
+run = "git ls-files -z --cached --others --exclude-standard | xargs -0 typos --force-exclude"
+
+[tasks."shellcheck:lint"]
+description = "Lint shell scripts"
+run = "git ls-files -z --cached --others --exclude-standard 'mise-tasks/**' | xargs -0 shellcheck"
+
+[tasks."betterleaks:scan"]
+description = "Scan the full git history for secrets"
+run = "betterleaks git . -c .betterleaks.toml --redact --no-banner"
+
+[tasks.fmt]
+description = "Format Markdown and JSON"
+run = "git ls-files -z --cached --others --exclude-standard '*.md' '*.json' | xargs -0 prettier --write"
+
+[tasks.lint]
+description = "Run every lint check"
+# The checks are independent, so `depends` may run them in parallel.
+depends = [
+  "hk:validate",
+  "lint:naming",
+  "mise:lint",
+  "taplo:lint",
+  "prettier:lint",
+  "markdownlint:lint",
+  "typos:lint",
+  "shellcheck:lint",
+  "betterleaks:scan",
+]

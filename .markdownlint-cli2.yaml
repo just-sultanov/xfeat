@@ -1,0 +1,21 @@
+# markdownlint-cli2 configuration.
+#
+# Imported specification chapters use long paragraphs, so line-length is not
+# enforced; structural rules still apply. Tables use <br> for line breaks and
+# some extracted chapters start at H2 by design.
+config:
+  MD013: false
+  MD024:
+    siblings_only: true
+  MD033:
+    allowed_elements:
+      - br
+  MD041: false
+
+# Upstream text, generated skill copies and machine-local plans are not sources.
+ignores:
+  - .agents/**
+  - .opencode/**
+  - apm_modules/**
+  - assets/**
+  - .plans/**
