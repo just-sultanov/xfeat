@@ -14,7 +14,7 @@
 ## Environment
 
 - Check date: 2026-12-27.
-- Base commit: `3c89eaf` (`main` at task start; XF-1 configuration is in the same change as this record).
+- Base commit: `952867d` (`main` at task start; XF-1 configuration is on branch `xf-1-bootstrap` in the same change as this record).
 - Local environment: macOS 27.3.0 arm64 (`Darwin`), Docker `29.10.2` (linux/aarch64 VM), Docker Compose `v5.8.1`.
 - `mise` `2026.12.19 macos-arm64`; `fnox` `1.55.0`.
 
@@ -138,7 +138,7 @@ The six services and buckets were created on the first start (`xfeat-blobs`, `xf
 - `macos-runner` — `[self-hosted, macOS, arm64]`: `mise run ci:platform-check`;
 - `windows-runner` — `[self-hosted, Windows, x64]`: `mise run ci:platform-check`.
 
-Runner prerequisites are documented in `deploy/ci/README.md`. All build/test steps go through `mise` tasks; no `Makefile`/`justfile` exists.
+The three self-hosted jobs are skipped until repository variable `XFEAT_SELF_HOSTED_RUNNERS` is set to `true`; this keeps hosted checks green while no self-hosted runners are registered. Runner prerequisites are documented in `deploy/ci/README.md`. All build/test steps go through `mise` tasks; no `Makefile`/`justfile` exists.
 
 ## Outcome
 
@@ -154,7 +154,7 @@ Proven in this environment:
 Not yet proven / blocked outside this machine:
 
 - **KVM CI runner:** no self-hosted Linux runner with `/dev/kvm` is registered/available in this environment, so `/dev/kvm`, `kata-runtime` and `runsc` availability on the KVM CI runner is `[REQUIRES VERIFICATION]`. `mise run ci:kvm-check` must be run on that runner (and the macOS/Windows self-hosted runners must be registered) before closing `XF-1`.
-- **R7-BRAND-01 clearance:** formal trademark clearance in target jurisdictions/classes has not been performed by a specialist, and ownership of `xfeat.net`/`xfeat.ru` is not confirmed from public records. Keep `XFeat` as the working name and rename before public launch if clearance fails.
+- **R7-BRAND-01 clearance:** package namespace (`xfeat` on crates.io) ownership and `xfeat.net`/`xfeat.ru` ownership are confirmed (owner statement recorded below), but formal trademark clearance in target jurisdictions/classes has not been performed by a specialist. Keep `XFeat` as the working name and rename before public launch if clearance fails.
 
 ## Clearance records
 
@@ -165,7 +165,8 @@ Not yet proven / blocked outside this machine:
 - Domains:
   - `xfeat.net`: registered 2026-11-18T09:10:51Z, expires 2027-11-18, registrar REG.RU LLC (IANA 1606), status `client transfer prohibited`; RDAP `https://rdap.verisign.com/net/v1/domain/xfeat.net`.
   - `xfeat.ru`: registered 2026-11-18T09:10:52Z, paid until 2027-11-18, registrar REGRU-RU, state `REGISTERED, DELEGATED, VERIFIED`, registrant shown as private person; TCI whois `whois -h whois.tcinet.ru xfeat.ru`.
-  - Both domains resolve through `ns1.reg.ru`/`ns2.reg.ru` to `95.163.244.138` and present a parking/registration host response. **Owner control is not proven from public records**; a registrar account receipt/ownership confirmation from the project owner is required.
+  - Both domains resolve through `ns1.reg.ru`/`ns2.reg.ru` to `95.163.244.138` and present a parking/registration host response.
+  - **Owner confirmation (2026-12-27):** the project owner (`just-sultanov`) confirmed that both domains belong to them and are not attached to any service yet. Public RDAP/whois records corroborate registration date, expiry and registrar. A registrar receipt link is not published because the REG.RU account portal is login-only; the owner statement is the recorded confirmation.
 - Public same-name conflicts (not a legal conclusion):
   - `https://github.com/pfnet-research/xfeat` — ML/computer-vision feature library; also `xfeat` package on PyPI by the same author/Preferred Networks (`https://pypi.org/pypi/xfeat/json`, HTTP 200).
   - `XFEAT X` USPTO record Serial No. 79214822 is recorded in `docs/reference/sources.md`; current register status/classes were not independently verified here.

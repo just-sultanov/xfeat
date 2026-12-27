@@ -47,6 +47,7 @@ jobs:
 
   kvm-sandbox:
     name: KVM sandbox prerequisites (self-hosted Linux with /dev/kvm)
+    if: vars.XFEAT_SELF_HOSTED_RUNNERS == 'true'
     runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 30
     steps:
@@ -60,6 +61,7 @@ jobs:
 
   macos-runner:
     name: macOS self-hosted runner (XF-13, XF-51, XF-58)
+    if: vars.XFEAT_SELF_HOSTED_RUNNERS == 'true'
     runs-on: [self-hosted, macOS, arm64]
     timeout-minutes: 30
     steps:
@@ -73,6 +75,7 @@ jobs:
 
   windows-runner:
     name: Windows self-hosted runner (XF-12, XF-51, XF-58)
+    if: vars.XFEAT_SELF_HOSTED_RUNNERS == 'true'
     runs-on: [self-hosted, Windows, x64]
     timeout-minutes: 30
     steps:

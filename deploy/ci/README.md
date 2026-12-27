@@ -10,6 +10,8 @@
 
 All build, test and verification commands go through `mise run ...`; workflows only check out the repository, install the pinned mise version (`2026.12.19`) and invoke tasks from `mise-tasks/`.
 
+Until the self-hosted runners are registered, the `kvm-sandbox`, `macos-runner` and `windows-runner` jobs are skipped. After registering them, create the repository variable `XFEAT_SELF_HOSTED_RUNNERS=true` to enable those jobs.
+
 ## KVM runner prerequisites
 
 ```sh
