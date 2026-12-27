@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+#MISE description="Run the XF-2 XTDB 2.2.1 pgwire, ATTACH/DETACH and authz spike tests"
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+image='ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c'
+kafka_container='xfeat-xtdb-spike-kafka'
+local_container='xfeat-xtdb-spike-local'
+authz_container='xfeat-xtdb-spike-authz'
+poison_container='xfeat-xtdb-spike-poison'
+fixtures="$repo_root/crates/xfeat-xtdb/tests/fixtures"
+
+dc() {
+  fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"
+}
+
+cleanup_spike_data() {
+  local topics
+  topics="$(dc exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list 2>/dev/null | grep '^xtdb-spike-' || true)"
+  if [ -n "$topics" ]; then
+    while IFS= read -r topic; do
+      [ -n "$topic" ] || continue
+      dc exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic "$topic" >/dev/null 2>&1 || true
+    done <<<"$topics"
+  fi
+  curl -sS -X DELETE 'http://127.0.0.1:8888/buckets/xfeat-xtdb/spike?recursive=true' >/dev/null 2>&1 || true
+}
+
+cleanup() {
+  docker rm -f "$kafka_container" "$local_container" "$authz_container" "$poison_container" >/dev/null 2>&1 || true
+  cleanup_spike_data || true
+}
+trap cleanup EXIT
+
+wait_ready() {
+  local name="$1"
+  local url="$2"
+  local attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    if curl -sf "$url/healthz/ready" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "xtdb:spike: $name did not become ready" >&2
+  docker logs "$name" >&2 || true
+  return 1
+}
+
+mise run dev:up
+cleanup_spike_data
+
+eval "$(fnox exec -- bash -c 'printf "export AWS_ACCESS_KEY_ID=%q\nexport AWS_SECRET_ACCESS_KEY=%q\n" "$XFEAT_DEV_S3_ACCESS_KEY" "$XFEAT_DEV_S3_SECRET_KEY"')"
+
+docker run -d --name "$kafka_container" --network xfeat-dev_default \
+  -p 127.0.0.1:5436:5432 -p 127.0.0.1:8086:8080 \
+  -v "$fixtures/xtdb-kafka.yaml:/config/config.yaml:ro" \
+  -e KAFKA_BOOTSTRAP_SERVERS=kafka:9092 \
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION=us-east-1 \
+  "$image" -f /config/config.yaml >/dev/null
+
+docker run -d --name "$local_container" --network xfeat-dev_default \
+  -p 127.0.0.1:5435:5432 -p 127.0.0.1:8085:8080 \
+  -v "$fixtures/xtdb-local.yaml:/config/config.yaml:ro" \
+  "$image" -f /config/config.yaml >/dev/null
+
+docker run -d --name "$authz_container" --network xfeat-dev_default \
+  -p 127.0.0.1:5434:5432 -p 127.0.0.1:8084:8080 \
+  -v "$fixtures/xtdb-authz.yaml:/config/config.yaml:ro" \
+  "$image" -f /config/config.yaml >/dev/null
+
+docker run -d --name "$poison_container" --network xfeat-dev_default \
+  -p 127.0.0.1:5438:5432 -p 127.0.0.1:8088:8080 \
+  -v "$fixtures/xtdb-local.yaml:/config/config.yaml:ro" \
+  "$image" -f /config/config.yaml >/dev/null
+
+wait_ready "$kafka_container" http://127.0.0.1:8086
+wait_ready "$local_container" http://127.0.0.1:8085
+wait_ready "$authz_container" http://127.0.0.1:8084
+wait_ready "$poison_container" http://127.0.0.1:8088
+
+rustc --version
+cargo --version
+cargo test -p xfeat-xtdb --lib
+
+XFEAT_XTDB_SPIKE_KAFKA_PORT=5436 \
+  XFEAT_XTDB_SPIKE_LOCAL_PORT=5435 \
+  XFEAT_XTDB_SPIKE_AUTHZ_PORT=5434 \
+  XFEAT_XTDB_SPIKE_POISON_PORT=5438 \
+  XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
+  cargo test -p xfeat-xtdb --test spike -- --ignored --test-threads=1 --nocapture
