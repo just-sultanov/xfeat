@@ -354,7 +354,8 @@ INSERT INTO domain_events RECORDS {
   event_type: 'run.queued',
   actor_type: 'organization_member',
   actor_id: UUID '0193f1a0-4100-7000-8000-000000000001', -- OrganizationMemberId (not the global users.id)
-  payload_json: '{"task_id":"0193f1a1-...","priority":20}' -- Projector reads the full runs document from the same XTDB snapshot FOR SYSTEM_TIME AS OF $tx_system_time
+  payload_json: '{"task_id":"0193f1a1-...","priority":20}', -- Projector reads the full runs document from the same XTDB snapshot FOR SYSTEM_TIME AS OF $tx_system_time
+  event_batch_id: UUID '0193f1a4-8100-7000-8000-000000000001' -- same value as xt.txs.user_metadata.event_batch_id; join domain_events._system_from = xt.txs.system_time is unique on XTDB 2.2.1 (docs/spikes/XF-4.md)
 };
 
 INSERT INTO audit_events RECORDS {
