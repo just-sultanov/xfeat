@@ -17,7 +17,7 @@ XFeat is a platform for orchestrating AI development agents: multi-user task con
 ```bash
 mise trust          # once per checkout
 mise run setup      # install pinned tools, git hooks and locked APM skills
-mise run check      # validate toolchain, config, dev Compose model and linters
+mise run check      # validate toolchain, config, dev Compose model, Rust checks and linters
 ```
 
 `mise run setup` runs `mise install`, installs the hooks with `hk install --mise`, and materializes the APM skills with `apm install --frozen`. For the local dev stack use `mise run dev:up`, then `mise run dev:health` / `mise run dev:down`.
@@ -38,7 +38,7 @@ The command-line interface is `xfeat` with the short alias `xf`.
 
 ## Repository status
 
-The repository is being bootstrapped. Source code and the Cargo workspace are created by the initial implementation tasks tracked in GitHub Issues.
+The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike; implementation crates are added by the tasks tracked in GitHub Issues.
 
 ## Agent skills
 
