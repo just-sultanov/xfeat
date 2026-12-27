@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Checks (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: "2026.12.19"
+          cache: true
+      - name: Validate toolchain and configuration
+        run: mise run check
+      - name: Naming lint
+        run: mise run lint:naming
+
+  compose:
+    name: Dev stack health (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: "2026.12.19"
+          cache: true
+      - name: Start dev stack and verify six healthchecks
+        run: mise run dev:up
+      - name: Stop dev stack
+        if: always()
+        run: mise run dev:down
+
+  kvm-sandbox:
+    name: KVM sandbox prerequisites (self-hosted Linux with /dev/kvm)
+    runs-on: [self-hosted, linux, x64, kvm]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: "2026.12.19"
+          cache: true
+      - name: Verify /dev/kvm, Kata and gVisor
+        run: mise run ci:kvm-check
+
+  macos-runner:
+    name: macOS self-hosted runner (XF-13, XF-51, XF-58)
+    runs-on: [self-hosted, macOS, arm64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: "2026.12.19"
+          cache: true
+      - name: Verify pinned platform toolchain
+        run: mise run ci:platform-check
+
+  windows-runner:
+    name: Windows self-hosted runner (XF-12, XF-51, XF-58)
+    runs-on: [self-hosted, Windows, x64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: "2026.12.19"
+          cache: true
+      - name: Verify pinned platform toolchain
+        shell: bash
+        run: mise run ci:platform-check

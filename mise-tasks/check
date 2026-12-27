@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+#MISE description="Validate toolchain pin, Cargo workspace, fnox config and dev Compose model"
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+expected_rust="1.100.1"
+actual_rust="$(rustc --version | awk '{print $2}')"
+if [ "$actual_rust" != "$expected_rust" ]; then
+  echo "check: expected rustc $expected_rust, got $actual_rust" >&2
+  exit 1
+fi
+echo "check: rustc $actual_rust"
+
+cargo metadata --no-deps --format-version 1 >/dev/null
+echo "check: Cargo workspace manifest valid"
+
+fnox check --all
+fnox exec -- docker compose -f deploy/docker-compose.dev.yml config --quiet
+echo "check: fnox config and dev Compose model valid"
+echo "check: ok"

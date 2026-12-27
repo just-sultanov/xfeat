@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+#MISE description="Verify all six dev services are healthy and the three buckets exist"
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+dc() {
+  fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"
+}
+
+status="$(dc ps --format '{{.Service}}={{.Health}}')"
+printf '%s\n' "$status"
+for service in postgres seaweedfs kafka xtdb keycloak caddy; do
+  if ! grep -qx "${service}=healthy" <<<"$status"; then
+    echo "dev:health: ${service} is not healthy" >&2
+    exit 1
+  fi
+done
+
+buckets="$(dc exec -T seaweedfs /usr/bin/weed shell -master=127.0.0.1:9333 <<<'s3.bucket.list' 2>/dev/null)"
+for bucket in xfeat-blobs xfeat-xtdb xfeat-audit-worm; do
+  if ! grep -q "$bucket" <<<"$buckets"; then
+    echo "dev:health: bucket ${bucket} is missing" >&2
+    echo "$buckets" >&2
+    exit 1
+  fi
+done
+echo "dev:health: ok"

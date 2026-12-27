@@ -1,0 +1,12 @@
+#:schema https://fnox.jdx.dev/schema.json
+# Project-level dev variables for the local stack. Values below are throwaway
+# local-only defaults, not production secrets. Real credentials come from a
+# provider profile or environment (see docs/adr/0016-unified-devex-mise-fnox.md).
+env = "exec"
+
+[secrets]
+XFEAT_DEV_POSTGRES_PASSWORD = { default = "xfeat-dev-local-postgres" }
+XFEAT_DEV_S3_ACCESS_KEY = { default = "xfeat-dev-s3-access-key" }
+XFEAT_DEV_S3_SECRET_KEY = { default = "xfeat-dev-s3-secret-key" }
+XFEAT_DEV_KEYCLOAK_ADMIN_USERNAME = { default = "xfeat-dev-admin" }
+XFEAT_DEV_KEYCLOAK_ADMIN_PASSWORD = { default = "xfeat-dev-local-keycloak" }

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+#MISE description="Create the xfeat-blobs, xfeat-xtdb and xfeat-audit-worm dev buckets"
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+dc() {
+  fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"
+}
+
+existing="$(dc exec -T seaweedfs /usr/bin/weed shell -master=127.0.0.1:9333 <<<'s3.bucket.list')"
+for bucket in xfeat-blobs xfeat-xtdb xfeat-audit-worm; do
+  if grep -q "$bucket" <<<"$existing"; then
+    echo "dev:buckets: ${bucket} already exists"
+    continue
+  fi
+  dc exec -T seaweedfs /usr/bin/weed shell -master=127.0.0.1:9333 <<EOF
+s3.bucket.create -name ${bucket}
+EOF
+done

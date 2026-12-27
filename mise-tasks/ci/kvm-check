@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+#MISE description="Verify self-hosted KVM runner prerequisites: /dev/kvm, Kata and gVisor"
+set -euo pipefail
+
+if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+  echo "ci:kvm-check: /dev/kvm is missing or not readable/writable" >&2
+  exit 1
+fi
+
+for binary in kata-runtime runsc; do
+  if ! command -v "$binary" >/dev/null 2>&1; then
+    echo "ci:kvm-check: ${binary} is not installed on this runner" >&2
+    exit 1
+  fi
+done
+
+ls -l /dev/kvm
+kata-runtime --version
+runsc --version
+echo "ci:kvm-check: ok"
