@@ -16,5 +16,8 @@
 .vscode/
 
 
+# Local design assets (kept outside this repository)
+/assets/
+
 # APM dependencies
 apm_modules/
