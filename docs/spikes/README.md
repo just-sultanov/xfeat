@@ -4,7 +4,7 @@ Evidence for `XF-<N>` spikes, start gates, and clearance checks lives in `docs/s
 
 Each file contains:
 
-- **Question and gate** — issue `#<N>`, the *Definition of Done* items it closes, and the owning `R7-*` controls from [Review controls](../reference/review-controls.md).
+- **Question and gate** — issue `#<N>`, the _Definition of Done_ items it closes, and the owning `R7-*` controls from [Review controls](../reference/review-controls.md).
 - **Environment** — exact image tags and digests, toolchain versions from `rust-toolchain.toml` and `mise.toml`, date, and commit SHA.
 - **Reproduction** — exact reproducible `mise` command(s) and config path; no undocumented manual steps.
 - **Evidence** — key stdout/stderr excerpts or committed logs/bench output, with links to the files in the repository.

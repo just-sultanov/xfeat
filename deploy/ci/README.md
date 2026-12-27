@@ -2,11 +2,11 @@
 
 `.github/workflows/ci.yml` uses hosted `ubuntu-latest` runners for base checks and the dev-compose smoke test, plus three dedicated self-hosted runner pools:
 
-| Labels (`runs-on`) | Required tooling | Used by |
-| --- | --- | --- |
+| Labels (`runs-on`)                   | Required tooling                                                                        | Used by                                               |
+| ------------------------------------ | --------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `self-hosted`, `linux`, `x64`, `kvm` | Docker Engine, `/dev/kvm` readable/writable by the runner user, `kata-runtime`, `runsc` | `XF-1` KVM prerequisite check, sandbox tests, `XF-30` |
-| `self-hosted`, `macOS`, `arm64` | Docker/Podman, Xcode command line tools, mise | `XF-13`, `XF-51`, `XF-58` |
-| `self-hosted`, `Windows`, `x64` | Docker/WSL2/Hyper-V, Git Bash, mise | `XF-12`, `XF-51`, `XF-58` |
+| `self-hosted`, `macOS`, `arm64`      | Docker/Podman, Xcode command line tools, mise                                           | `XF-13`, `XF-51`, `XF-58`                             |
+| `self-hosted`, `Windows`, `x64`      | Docker/WSL2/Hyper-V, Git Bash, mise                                                     | `XF-12`, `XF-51`, `XF-58`                             |
 
 All build, test and verification commands go through `mise run ...`; workflows only check out the repository, install the pinned mise version (`2026.12.19`) and invoke tasks from `mise-tasks/`.
 
