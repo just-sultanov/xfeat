@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This repository is documentation-only until block-0 task `XF-1`: no Cargo workspace, source code, `mise.toml`, `fnox.toml`, or CI exist yet. Do not invent build/test commands.
+Block-0 task `XF-1` is complete: `mise`/`fnox` toolchains, the dev stack, naming lint and CI are configured, but the root Cargo workspace is still empty (no Rust crates yet). Follow `README.md` for `mise run setup`, `mise run check`, `mise run lint:naming` and `mise run dev:up`; do not invent commands that do not exist.
 
 Entry points: `README.md`, `docs/README.md`, `docs/architecture/overview.md`.
 
