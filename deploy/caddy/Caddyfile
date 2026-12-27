@@ -1,0 +1,19 @@
+{
+	admin 127.0.0.1:2019
+}
+
+:80 {
+	header {
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Embedder-Policy "require-corp"
+		X-Content-Type-Options "nosniff"
+	}
+
+	handle /healthz {
+		respond "ok" 200
+	}
+
+	handle {
+		respond "XFeat dev stack" 200
+	}
+}

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+#MISE description="Verify pinned mise toolchain on a self-hosted platform runner"
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+rustc --version
+cargo --version
+zig version
+protoc --version
+wasm-opt --version
+sqlx --version
+cargo deny --version
+fnox --version
+echo "ci:platform-check: ok"

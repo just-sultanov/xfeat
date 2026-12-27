@@ -6,6 +6,8 @@
 .env
 .env.*
 *.local
+fnox.local.toml
+.fnox.local.toml
 
 # Agent/plan scratch files
 .plans/
