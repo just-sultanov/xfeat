@@ -1,0 +1,17 @@
+server:
+  host: '*'
+  port: 5432
+healthz:
+  host: '*'
+  port: 8080
+indexer:
+  rowsPerBlock: 2
+  flushDuration: PT1S
+diskCache:
+  path: /var/lib/xtdb/cache
+remotes:
+  kafkaCluster: !Kafka
+    bootstrapServers: !Env KAFKA_BOOTSTRAP_SERVERS
+  s3Remote: !S3
+    accessKey: !Env AWS_ACCESS_KEY_ID
+    secretKey: !Env AWS_SECRET_ACCESS_KEY
