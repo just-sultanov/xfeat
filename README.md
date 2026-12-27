@@ -38,7 +38,7 @@ The command-line interface is `xfeat` with the short alias `xf`.
 
 ## Repository status
 
-The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike; implementation crates are added by the tasks tracked in GitHub Issues.
+The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike and the `crates/xfeat-store` prototype from the `XF-9` backup/restore, Erasure Ledger and WORM Object Lock spike; implementation crates are added by the tasks tracked in GitHub Issues.
 
 ## Agent skills
 

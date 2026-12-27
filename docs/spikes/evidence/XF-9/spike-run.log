@@ -1,0 +1,57 @@
+[store:spike] $ ~/ws/xfeat/mise-tasks/store/spike
+[store:spike] rustc 1.100.1 (20ddd0171 2026-11-25)
+[store:spike] cargo 1.100.1 (3acc79c0c 2026-11-05)
+[store:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+[store:spike]      Running unittests src/lib.rs (target/debug/build/xfeat-store/ce8874ba389da017/out/xfeat_store-ce8874ba389da017)
+[store:spike] 
+[store:spike] running 3 tests
+[store:spike] test worm::tests::deterministic_event_ids_and_changed_payload_fail_validation ... ok
+[store:spike] test blobs::tests::envelope_roundtrip_and_aad_binding ... ok
+[store:spike] test worm::tests::manifest_signature_detects_tampering ... ok
+[store:spike] 
+[store:spike] test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[store:spike] 
+[store:spike]    Compiling xfeat-store v0.1.0 (/Users/sultanov/ws/xfeat/crates/xfeat-store)
+[store:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.74s
+[store:spike]      Running tests/spike.rs (target/debug/build/xfeat-store/b166632263ef045a/out/spike-b166632263ef045a)
+[store:spike] 
+[store:spike] running 1 test
+[store:spike] WORM bucket: object_lock=enabled versioning=Enabled
+[store:spike] WORM compliance: mode=COMPLIANCE legal_hold=ON delete_denied=403 bypass_denied=403 shorten_denied=403 mode_switch_denied=403
+[store:spike] WORM legal hold: held_delete_denied=403 released_delete=204
+[store:spike] erasure ledger: event_id_prefix=c8bfa8abab0c version=670abea3c61569c3dba29e9436014cb3 signature_verified=true receipt_sha256_present=true
+[store:spike] erasure ledger tamper check: tampered_current_rejected=true original_version_preserved=true
+[store:spike] test worm_object_lock_and_signed_segments ... ok
+[store:spike] 
+[store:spike] test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.27s
+[store:spike] 
+[store:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.05s
+[store:spike]      Running tests/spike.rs (target/debug/build/xfeat-store/b166632263ef045a/out/spike-b166632263ef045a)
+[store:spike] 
+[store:spike] running 1 test
+[store:spike] org purge requested: request_id=637164c2-3120-4735-b251-ebda1668d767 ledger_event_prefix=fd2cac13faa9 receipt_sha256_present=true
+[store:spike] org purge xtdb_erased: tx_id=8 current=0 history=0 as_of=0
+[store:spike] org purge s3_cleaned: deleted_blobs=2 org_b_blobs_preserved=1 subject_keys_destroyed=true
+[store:spike] org purge xtdb_compacted: erase_epoch=1798415493.381756 block_upload=1798415495.000000 compactor_jobs=7->10 available=0
+[store:spike] org purge detach: command_ms=14 teardown_probe_attempts=16 teardown_ms=434 prefix_objects_after_detach=44
+[store:spike] org purge storage cleanup: xtdb_prefix_objects_deleted=44 org_b_xtdb_objects=32 kafka_topics_deleted=true cache_marker_before=true cache_marker_after=false org_b_task_count=1
+[store:spike] org purge completed: status=completed ledger_completed=true storage_key_ref_captured=true storage_key_destroyed=true
+[store:spike] org purge finalized: organization_a_deleted=true organization_b_preserved=true
+[store:spike] test organization_purge_and_async_detach ... ok
+[store:spike] 
+[store:spike] test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 16.50s
+[store:spike] 
+[store:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.04s
+[store:spike]      Running tests/spike.rs (target/debug/build/xfeat-store/b166632263ef045a/out/spike-b166632263ef045a)
+[store:spike] 
+[store:spike] running 1 test
+[store:spike] backup snapshot: pg_basebackup=true wal_archive=true kafka_volume=true s3_volume=true restore_target=2026-12-27T23:51:53.280803Z
+[store:spike] original ERASE completed: request_id=01a2b9eb-5de8-76d3-9697-704d6b2e6a89 tx_id=9 compacted=1798415552(3.000s) status=completed
+[store:spike] test backup_restore_erasure_ledger_replay has been running for over 60 seconds
+[store:spike] restore baseline before ledger replay: profile_resurrected=true subject_key_active=true xtdb_row=true s3_blob_decryptable=true projection_row=true
+[store:spike] ledger replay applied: events_verified=2 requested_and_completed_verified=true xtdb_replay_tx=9 xtdb_replay_compact_upload=1798415588.000 profile_erased=true membership_deleted=true subject_key_destroyed=true s3_blob_deleted=true tombstone_recreated=true keep_data_preserved=true resurrection=false
+[store:spike] test backup_restore_erasure_ledger_replay ... ok
+[store:spike] 
+[store:spike] test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 81.10s
+[store:spike] 
+[store:spike] Finished in 129.05s
