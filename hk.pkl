@@ -37,6 +37,12 @@ local staged = new Mapping<String, Step> {
     glob = List("**/*")
     check = "mise run lint:naming"
   }
+  ["apm"] {
+    // Only when APM-managed inputs or deployed files change; the audit is
+    // whole-repo and replays the frozen install (~9s).
+    glob = List("apm.yml", "apm.lock.yaml", "ai/xfeat-skills/**", ".agents/**", ".opencode/**")
+    check = "mise run apm:audit"
+  }
   ["secrets"] {
     // betterleaks 2 dropped `git --staged`; the staged patch goes in over
     // stdin, and `pipefail` turns a failed `git diff` into a failed hook.
