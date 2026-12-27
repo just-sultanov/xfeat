@@ -25,6 +25,10 @@ typos = "1.53.0"
 [env]
 RUST_BACKTRACE = "1"
 
+[tasks.setup]
+description = "Install pinned tools, git hooks and APM skills"
+run = ["mise install", "mise run hk:install", "mise run apm:sync"]
+
 [tasks."hk:validate"]
 description = "Validate the git hook configuration"
 run = "hk validate"

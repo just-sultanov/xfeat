@@ -4,6 +4,24 @@ XFeat is a platform for orchestrating AI development agents: multi-user task con
 
 > **Status:** pre-spike baseline (technical specification v1, revision 7, 2026-12-26). The architecture and protocol contracts are frozen for Block 0 spikes; vendor-specific guarantees are validated by spikes.
 
+## Prerequisites
+
+- [mise](https://mise.jdx.dev/) — installs the pinned toolchain from `mise.toml` (Rust 1.100.1 + nightly for WASM, Zig, `protoc`, `sqlx-cli`, `cargo-deny`, APM, `fnox`, `hk` and linters).
+- Git.
+- Docker Engine or Docker Desktop with the Compose plugin — needed for the dev stack and `mise run check`.
+- Linux only: `/dev/kvm` with Kata Containers and gVisor for sandbox checks (`mise run ci:kvm-check`); not needed for docs-only work.
+- Optional: GitHub CLI (`gh`) for the issue and pull request workflow.
+
+## Local setup
+
+```bash
+mise trust          # once per checkout
+mise run setup      # install pinned tools, git hooks and locked APM skills
+mise run check      # validate toolchain, config, dev Compose model and linters
+```
+
+`mise run setup` runs `mise install`, installs the hooks with `hk install --mise`, and materializes the APM skills with `apm install --frozen`. For the local dev stack use `mise run dev:up`, then `mise run dev:health` / `mise run dev:down`.
+
 ## Documentation
 
 All project documentation lives in [`docs/`](docs/README.md):
@@ -24,7 +42,7 @@ The repository is being bootstrapped. Source code and the Cargo workspace are cr
 
 ## Agent skills
 
-Agent skills and packages are managed with [APM](https://microsoft.github.io/apm/) via `apm.yml` and `apm.lock.yaml`. Project-local skills live in `ai/xfeat-skills/`. Deployed `.agents/skills/` and `.opencode/agents/` are generated and gitignored; materialize them after cloning.
+Agent skills and packages are managed with [APM](https://microsoft.github.io/apm/) via `apm.yml` and `apm.lock.yaml`. Project-local skills live in `ai/xfeat-skills/`. Deployed `.agents/skills/` and `.opencode/agents/` are generated and gitignored; `mise run setup` materializes them after cloning.
 
 ```bash
 mise run apm:sync    # materialize the locked skills into .agents/skills/ and .opencode/agents/
