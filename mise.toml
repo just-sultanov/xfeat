@@ -75,6 +75,14 @@ description = "Verify APM lockfile, drift and content integrity"
 depends = ["apm:sync"]
 run = "apm audit --ci"
 
+[tasks."rust:check"]
+description = "Check Rust formatting, lints and library unit tests"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace --lib",
+]
+
 [tasks.fmt]
 description = "Format Markdown and JSON"
 run = "git ls-files -z --cached --others --exclude-standard '*.md' '*.json' | xargs -0 prettier --write"

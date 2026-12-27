@@ -16,6 +16,9 @@ echo "check: rustc $actual_rust"
 cargo metadata --no-deps --format-version 1 >/dev/null
 echo "check: Cargo workspace manifest valid"
 
+mise run rust:check
+echo "check: Rust formatting, clippy and library tests valid"
+
 fnox check --all
 fnox exec -- docker compose -f deploy/docker-compose.dev.yml config --quiet
 echo "check: fnox config and dev Compose model valid"
