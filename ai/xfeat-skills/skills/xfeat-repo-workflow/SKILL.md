@@ -1,6 +1,6 @@
 ---
 name: xfeat-repo-workflow
-description: Use when editing or reviewing anything in the XFeat repository, including docs/specification changes and future Rust implementation. Covers the docs-only pre-XF-1 state, authoritative sources, revision-7 invariants, full-name rules, ADR/issue/traceability synchronization, and APM-managed skills.
+description: Use when working on, editing, reviewing, or starting any task in the XFeat repository, including picking up an XF-<N> GitHub issue, docs/specification changes, and future Rust implementation. Covers the task start/finish protocol, where to look and what to mark, spike evidence location, the docs-only pre-XF-1 state, authoritative sources, revision-7 invariants, full-name rules, ADR/issue/traceability synchronization, and APM-managed skills.
 ---
 
 # XFeat repository workflow
@@ -15,7 +15,17 @@ description: Use when editing or reviewing anything in the XFeat repository, inc
    - `docs/reference/review-r7.md` and `docs/reference/review-controls.md` — normative revision-7 contracts; they override earlier text on conflict.
    - `docs/architecture/api-contracts.md` — planned crate layout, REST/WSS/gRPC/MCP contracts, naming of config files, roles, buckets.
    - `docs/reference/database/postgres-schema.sql` and `xtdb-schema.sql` — reference DDL/record schemas, not migrations.
+   - `docs/process/issue-workflow.md` and `docs/spikes/README.md` — task lifecycle, identifiers, labels, and evidence conventions.
 3. Treat vendor-specific claims as unverified until closed by spikes in `docs/planning/roadmap.md`. Never present specification text as implemented.
+
+## Task start/finish protocol
+
+Follow this for every `XF-<N>` task; the canonical process is `docs/process/issue-workflow.md`.
+
+1. **Pick and read.** Take the next unblocked `XF-<N>` from `docs/planning/roadmap.md` and the issue's `Dependencies` checklist. Read the GitHub issue (`gh issue view <N>`): *What to do*, *Definition of Done*, *Crates / files*, *Dependencies*, *Revision 7 review controls*. Open the owning `R7-*` rows in `docs/reference/review-controls.md` and the docs/ADRs they cite. Precedence on conflict: `review-r7.md` + `review-controls.md` → `docs/` → issue text. If a dependency is still open, do not start the task.
+2. **Mark in progress.** Keep a local checklist `.plans/XF-<N>.md` (gitignored; one step open at a time, updated at every transition). Set the GitHub Project status to `In Progress`.
+3. **Work and record evidence.** Keep commits scoped and reference the issue as `#<N>` (`Closes #<N>` in the closing commit or PR). Write spike, gate, and clearance evidence to `docs/spikes/XF-<N>.md` (see `docs/spikes/README.md`): question/gate, environment with exact versions/digests and commit, reproducible `mise` command, logs, outcome (`go`/`no-go`/`restricted`) and fallback plan. Clearance checks such as `R7-BRAND-01` record check date, scope, result, owner, and receipt link; never commit secrets or payment data.
+4. **Finish.** Verify every *Definition of Done* item with exact commands and results; prose alone never closes a task. If a requirement, version pin, DDL, RBAC rule, API contract, or retention rule changed, apply the synchronization rule below in the same change. Post the evidence summary on the issue (commands, results, artifact links, remaining `[REQUIRES VERIFICATION]` items), tick dependency checkboxes in issues that depend on it, set the Project status to `Done`, and close the issue.
 
 ## Change rules
 

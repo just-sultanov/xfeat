@@ -4,6 +4,13 @@ This repository is documentation-only until block-0 task `XF-1`: no Cargo worksp
 
 Entry points: `README.md`, `docs/README.md`, `docs/architecture/overview.md`.
 
+## Task workflow
+
+For any `XF-<N>` task, follow `docs/process/issue-workflow.md`: read the GitHub
+issue and owning `R7-*` controls, keep the local checklist at `.plans/XF-<N>.md`,
+record spike/clearance evidence in `docs/spikes/XF-<N>.md`, sync docs/ADR/
+traceability/issue on requirement changes, and close only with verified evidence.
+
 ## Repository skills
 
 Project-specific workflows are delivered as APM-managed skills in `ai/xfeat-skills/`:
