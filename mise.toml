@@ -11,6 +11,8 @@ zig = "0.17.1"
 protoc = "37.1"
 "cargo:sqlx-cli" = "0.9.1"
 cargo-deny = "0.22.3"
+# Registry alias; resolves to github:microsoft/apm.
+apm = "1.0.1"
 fnox = "1.55.0"
 betterleaks = "2.0.3"
 hk = "2.19.0"
@@ -59,6 +61,16 @@ run = "git ls-files -z --cached --others --exclude-standard 'mise-tasks/**' | xa
 description = "Scan the full git history for secrets"
 run = "betterleaks git . -c .betterleaks.toml --redact --no-banner"
 
+[tasks."apm:sync"]
+description = "Materialize the locked APM skills and agents"
+run = "apm install --frozen"
+
+[tasks."apm:audit"]
+description = "Verify APM lockfile, drift and content integrity"
+# Replay the frozen install first so a fresh clone has the locked modules.
+depends = ["apm:sync"]
+run = "apm audit --ci"
+
 [tasks.fmt]
 description = "Format Markdown and JSON"
 run = "git ls-files -z --cached --others --exclude-standard '*.md' '*.json' | xargs -0 prettier --write"
@@ -70,6 +82,7 @@ depends = [
   "hk:validate",
   "lint:naming",
   "mise:lint",
+  "apm:audit",
   "taplo:lint",
   "prettier:lint",
   "markdownlint:lint",
