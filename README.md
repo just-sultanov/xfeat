@@ -24,7 +24,7 @@ The repository is being bootstrapped. Source code and the Cargo workspace are cr
 
 ## Agent skills
 
-Agent skills and packages are managed with [APM](https://microsoft.github.io/apm/) via `apm.yml` and `apm.lock.yaml`. Project-local skills live in `ai/xfeat-skills/`.
+Agent skills and packages are managed with [APM](https://microsoft.github.io/apm/) via `apm.yml` and `apm.lock.yaml`. Project-local skills live in `ai/xfeat-skills/`. Deployed `.agents/skills/` and `.opencode/agents/` are generated and gitignored; materialize them after cloning.
 
 ```bash
 mise run apm:sync    # materialize the locked skills into .agents/skills/ and .opencode/agents/

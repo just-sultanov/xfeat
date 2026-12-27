@@ -24,5 +24,7 @@ hk.local.pkl
 # Local design assets (kept outside this repository)
 /assets/
 
-# APM dependencies
+# APM dependencies and generated deployments (run `mise run apm:sync`)
 apm_modules/
+.agents/
+.opencode/agents/
