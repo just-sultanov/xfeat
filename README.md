@@ -22,6 +22,17 @@ The command-line interface is `xfeat` with the short alias `xf`.
 
 The repository is being bootstrapped. Source code and the Cargo workspace are created by the initial implementation tasks tracked in GitHub Issues.
 
+## Agent skills
+
+Agent skills and packages are managed with [APM](https://microsoft.github.io/apm/) via `apm.yml` and `apm.lock.yaml`. Project-local skills live in `ai/xfeat-skills/`.
+
+```bash
+apm install --frozen   # materialize the locked skills into .agents/skills/ and .opencode/agents/
+apm audit --ci         # verify lockfile, drift and content integrity
+```
+
+See [AGENTS.md](AGENTS.md) for the APM workflow and repository conventions.
+
 ## License
 
 Licensed under either of

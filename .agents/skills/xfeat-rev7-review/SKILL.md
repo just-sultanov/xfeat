@@ -1,0 +1,36 @@
+---
+name: xfeat-rev7-review
+description: Use when reviewing XFeat specification edits, architecture changes, ADRs, tasks, schemas, or future implementation against revision-7 controls. Checks precedence, review-control coverage, traceability, open questions, version pins, spike evidence, and security/privacy invariants.
+---
+
+# XFeat revision-7 compliance review
+
+Run this checklist on the diff and its related docs; report concrete files/lines and avoid claiming implementation exists without evidence.
+
+1. **Precedence and scope**
+   - Confirm `docs/reference/review-r7.md` and `docs/reference/review-controls.md` requirements still hold; they override earlier text on conflict.
+   - Check whether `docs/reference/open-questions.md` decisions are affected; do not silently resolve an open question without updating docs and issues.
+   - Check whether version pins, DDL, RBAC, API contracts, or retention rules changed; if so, verify synchronized updates to docs, ADR (if decision changed), issues/acceptance criteria, roadmap, and traceability.
+
+2. **Review-control mapping**
+   - For each affected area, identify owning `R7-*` control(s): `R7-SEC-01`, `R7-DOM-01`, `R7-XTDB-01`, `R7-XTDB-02`, `R7-GDPR-01`, `R7-GDPR-02`, `R7-DR-01`, `R7-API-01`, `R7-PRIV-01`, `R7-PRIV-02`, `R7-A2UI-01`, `R7-CLAUDE-01`, `R7-BRAND-01`, `R7-LEASE-01`, `R7-RUNTIME-01`.
+   - Verify closure evidence is testable (test, ADR, documented go/no-go, or spike artifact with commit/config/logs and reproducible `mise` command), not just prose.
+
+3. **Invariants to verify explicitly**
+   - At-least-once compute + single active fencing epoch + stale side-effect rejection; never "exactly-once".
+   - Signed tenant context in RLS and tenant-bound `SECURITY DEFINER` functions; no trust in bare custom GUCs; threat review for new `SECURITY DEFINER`.
+   - Distinct lease constants: leader 15 s, run 25 s, claim expiry 15 s; PG time; epoch/lease checks on every write path.
+   - Projector `observed`/`applied`/`blocked` watermarks; barriers read `last_applied_tx_id`; poison events block advancement.
+   - Machine-checkable contracts only (OpenAPI 3.1 operations, Protobuf, CBOR WebSocket schemas, MCP schemas); Markdown route catalog is incomplete alone.
+   - Erasure/purge terminal gate requires completed state, WORM receipts, S3/XTDB destruction, confirmed async DETACH, and worker cache inventory/DEK destruction. `completed` is XFeat-controlled scope only; external copies are separate.
+   - Pseudonymous audit data is still potentially personal data; no "0 PII" claims.
+   - Secrets stay out of sandboxes/PTYs/prompts/artifacts/logs/OTel; host-side proxies and signing-only SSH boundary preserved.
+   - A2UI production pin `0.9.1`; `1.0` RC isolated behind adapter. Claude subscription login uses official unmodified binary without token interception.
+
+4. **Naming and data model**
+   - Check full canonical names (`organization_id`, `projection_*`, `repository_id`, `change_sets`, `owner_team_id`, `secret_id`) and absence of forbidden abbreviations (`org_id`, `proj_*`, `repo_id`, `changesets`, `repo.`, etc.).
+   - Check `UserId` vs `OrganizationMemberId` boundaries, UUIDv7, `agent_runtime_kind`, and `runs.status ↔ run_queue.status` mapping.
+
+5. **Verification / honesty**
+   - Confirm docs distinguish verified facts, spike-required vendor behavior, and unimplemented plans. No `[REQUIRES VERIFICATION]` item may be described as proven.
+   - If code tests or `mise` tasks exist, run the narrowest relevant checks and report exact commands/results; if they do not exist (pre-`XF-1` docs-only repo), state that verification was manual.

@@ -1,0 +1,5 @@
+name: xfeat-skills
+version: 0.1.0
+description: Project-local skills for the XFeat specification and implementation repository
+license: MIT OR Apache-2.0
+targets: [opencode, agent-skills]

@@ -1,0 +1,55 @@
+---
+name: xfeat-repo-workflow
+description: Use when editing or reviewing anything in the XFeat repository, including docs/specification changes and future Rust implementation. Covers the docs-only pre-XF-1 state, authoritative sources, revision-7 invariants, full-name rules, ADR/issue/traceability synchronization, and APM-managed skills.
+---
+
+# XFeat repository workflow
+
+## Orient before changing anything
+
+1. Check the current repository state (`git status`, root listing). Until `XF-1` lands there is no Cargo workspace, source code, `mise.toml`, `fnox.toml`, or CI. Do not run or invent `cargo`/`mise` commands that do not exist yet.
+2. Read the relevant sources instead of guessing:
+   - `AGENTS.md` — compact repository guidance.
+   - `docs/README.md` and `docs/architecture/overview.md` — entry points.
+   - `docs/glossary.md` — canonical domain names.
+   - `docs/reference/review-r7.md` and `docs/reference/review-controls.md` — normative revision-7 contracts; they override earlier text on conflict.
+   - `docs/architecture/api-contracts.md` — planned crate layout, REST/WSS/gRPC/MCP contracts, naming of config files, roles, buckets.
+   - `docs/reference/database/postgres-schema.sql` and `xtdb-schema.sql` — reference DDL/record schemas, not migrations.
+3. Treat vendor-specific claims as unverified until closed by spikes in `docs/planning/roadmap.md`. Never present specification text as implemented.
+
+## Change rules
+
+- `docs/` is English. Keep issue/work item identifiers as `XF-<N>` (N = GitHub issue number); reference issues in commits/PRs as `#<N>`.
+- If a requirement, version pin, DDL, RBAC rule, API contract, or retention rule changes, update together:
+  1. affected `docs/` chapter;
+  2. an ADR if the decision changes;
+  3. linked GitHub Issue acceptance criteria and any `R7-*` control mapping;
+  4. `docs/planning/traceability.md` / `docs/planning/roadmap.md` IDs where affected.
+- Accepted ADRs are immutable in Context/Decision/Consequences. Add a new next-numbered ADR, set the old one to `Superseded by ADR-NNNN` or `Amended by ADR-NNNN`, and update `docs/adr/README.md`. Never reuse or delete ADR numbers.
+- Never introduce `Makefile`, `justfile`, or third-party task runners. Toolchains, secrets, and commands are exclusively `mise` (`mise.toml`, `mise-tasks/`) and `fnox` (`fnox.toml`) per ADR-0016. Planned command: `mise run lint:naming`.
+- Planned crate boundaries (`docs/architecture/api-contracts.md`): `xfeat-core` owns domain types/constants, `xfeat-proto` owns wire contracts, `xfeat-server` is library+control-plane binary, `xfeat-worker` is a separate daemon (1 process = 1 server), and UI crates `xfeat-ui-state`/`xfeat-ui-a2ui`/`xfeat-ui-term` must stay GPU/GPUI-free.
+
+## Domain and naming guardrails
+
+- Use full canonical names without abbreviations across SQL, Rust, JSON/CBOR/Protobuf, REST, MCP, S3 keys, and audit: `organization_id`, `projection_*`, `repository_id`, `repository_dependencies`, `change_sets`/`change_set_id`, `owner_team_id`, `secret_id`.
+- Forbidden synonyms (checked by planned `mise run lint:naming` with word boundaries, excluding `projection_*`): `org_id`, `org_owner`, `org_admin`, `org_memberships`, `proj_<letter>`, `repo_id`, `repo_dependencies`, `repo_bindings_json`, `changesets`, `repo.`. Only the glossary allowlist of technical abbreviations is allowed.
+- Do not mix identity domains: `UserId` (`*_user_id`, global `users.id`) is PostgreSQL IAM/operational tables only; `OrganizationMemberId` (`*_organization_member_id`, and `actor_id` for `organization_member`) is used across XTDB domain tables, `audit_events`, and `run_queue`. Mapping happens only at the `xfeat-server` boundary.
+- All entities use UUIDv7. Runtime selection always uses `agent_runtime_kind` with the glossary dictionary; `agents.agent_runtime_kind` takes priority and conflicting `tasks.node_selector_json` values return `422`.
+- Translation/localization of skill instructions must not rename domain identifiers or contradict these rules; keep project docs and skills in English unless the user explicitly requests another language.
+
+## Revision-7 invariants
+
+- Compute is at-least-once with fencing and one active fencing epoch, not exactly-once.
+- PostgreSQL RLS and tenant-bound `SECURITY DEFINER` functions use the signed `app.tenant_organization_id()`/`app.tenant_user_id()` context, never a bare `app.organization_id` GUC. New `SECURITY DEFINER` functions require a threat review.
+- Projector barriers advance only from `last_applied_tx_id`; gaps yield `X-Stale-Read`/degraded, never false freshness.
+- API contracts are machine-checkable (OpenAPI 3.1, Protobuf, WebSocket CBOR schemas, MCP tool schemas); Markdown endpoint tables are only catalogs.
+- Pseudonymous IDs/HMAC values in WORM audit and the Erasure Ledger remain potentially personal data; never label them "0 PII". `completed` erasure covers only the XFeat-controlled scope.
+- Raw secrets never enter sandboxes, PTYs, prompts, artifacts, logs, or OTel; proxies and Git signing run host-side (ADR-0012).
+
+## APM-managed skills
+
+- Project skills are managed by APM. `apm.yml` and `apm.lock.yaml` are committed; `.agents/skills/` files are generated by `apm install` and must not be hand-edited.
+- Project-specific skills live in `ai/xfeat-skills/skills/`. To add a local skill, create `ai/xfeat-skills/skills/<name>/SKILL.md`, then run `apm install`.
+- To add an upstream skill/package, add a pinned dependency (tag or commit SHA) to `apm.yml`, run `apm install`, and commit the manifest, lockfile, and deployed files. Reproduce with `apm install --frozen`; check integrity with `apm audit --ci`.
+- Do not commit `apm_modules/` (APM adds it to `.gitignore`).
+- Prefer adapting behavior through local skills instead of editing generated upstream skills. If an upstream patch is truly required, use APM's patch workflow and keep it documented.
