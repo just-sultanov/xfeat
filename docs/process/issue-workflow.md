@@ -26,6 +26,10 @@ Work items are tracked as GitHub Issues in [just-sultanov/xfeat](https://github.
 3. **Work and record evidence.** Keep commits scoped and reference the issue as `#<N>` (`Closes #<N>` in the closing commit or pull request). Record spike, gate and clearance evidence in `docs/spikes/XF-<N>.md` per [Spike and clearance evidence](../spikes/README.md).
 4. **Finish.** Verify every _Definition of Done_ item with exact commands and results; a task is never closed on prose alone. If a requirement, version pin, DDL, RBAC rule, API contract or retention rule changed, apply the synchronization rule below in the same change. Post the evidence summary on the issue (commands, results, artifact links, remaining `[REQUIRES VERIFICATION]` items), tick the dependency checkboxes in issues that depend on it, set the Project status to `Done`, and close the issue.
 
+## Clearance records
+
+For clearance tasks such as `R7-BRAND-01`, record the check date, target jurisdictions and Nice classes, scope, result, owner, and a receipt or link in the issue and `docs/spikes/XF-<N>.md`. Never commit secrets or payment data.
+
 ## Source of truth and synchronization
 
 - Architecture, schemas, ADRs, and normative requirements live in `docs/`.

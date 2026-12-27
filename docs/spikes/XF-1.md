@@ -134,8 +134,9 @@ The six services and buckets were created on the first start (`xfeat-blobs`, `xf
 
 `.github/workflows/ci.yml` defines:
 
+- `changes` — hosted `ubuntu-latest`: computes whether dev-stack paths changed;
 - `checks` — hosted `ubuntu-latest`: `mise run check`, `mise run lint:naming`;
-- `compose` — hosted `ubuntu-latest`: `mise run dev:up`, then `mise run dev:down`;
+- `compose` — hosted `ubuntu-latest`, gated on `changes` (`dev_stack == 'true'`): `mise run dev:up`, then `mise run dev:down`; manual `workflow_dispatch` runs always run it;
 - `kvm-sandbox` — `[self-hosted, linux, x64, kvm]`: `mise run ci:kvm-check`;
 - `macos-runner` — `[self-hosted, macOS, arm64]`: `mise run ci:platform-check`;
 - `windows-runner` — `[self-hosted, Windows, x64]`: `mise run ci:platform-check`.

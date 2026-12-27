@@ -1,13 +1,13 @@
 ---
 name: xfeat-repo-workflow
-description: Use when working on, editing, reviewing, or starting any task in the XFeat repository, including picking up an XF-<N> GitHub issue, docs/specification changes, and future Rust implementation. Covers the task start/finish protocol, where to look and what to mark, spike evidence location, the docs-only pre-XF-1 state, authoritative sources, revision-7 invariants, full-name rules, ADR/issue/traceability synchronization, and APM-managed skills.
+description: Use when working on, editing, reviewing, or starting any task in the XFeat repository, including picking up an XF-<N> GitHub issue, docs/specification changes, and future Rust implementation. Covers the task start/finish protocol, where to look and what to mark, spike evidence location, the bootstrapped toolchain and dev-stack state, authoritative sources, revision-7 invariants, full-name rules, ADR/issue/traceability synchronization, and APM-managed skills.
 ---
 
 # XFeat repository workflow
 
 ## Orient before changing anything
 
-1. Check the current repository state (`git status`, root listing). Until `XF-1` lands there is no Cargo workspace, source code, `mise.toml`, `fnox.toml`, or CI. Do not run or invent `cargo`/`mise` commands that do not exist yet.
+1. Check the current repository state (`git status`, root listing). `XF-1` has bootstrapped the toolchain, dev stack, naming lint and CI, but the root Cargo workspace is still empty (no Rust crates yet). Use `mise run setup`, `mise run check`, `mise run lint:naming` and `mise run dev:up`; do not run or invent `cargo`/`mise` commands that do not exist yet.
 2. Read the relevant sources instead of guessing:
    - `AGENTS.md` — compact repository guidance.
    - `docs/README.md` and `docs/architecture/overview.md` — entry points.
@@ -24,7 +24,7 @@ Follow this for every `XF-<N>` task; the canonical process is `docs/process/issu
 
 1. **Pick and read.** Take the next unblocked `XF-<N>` from `docs/planning/roadmap.md` and the issue's `Dependencies` checklist. Read the GitHub issue (`gh issue view <N>`): _What to do_, _Definition of Done_, _Crates / files_, _Dependencies_, _Revision 7 review controls_. Open the owning `R7-*` rows in `docs/reference/review-controls.md` and the docs/ADRs they cite. Precedence on conflict: `review-r7.md` + `review-controls.md` → `docs/` → issue text. If a dependency is still open, do not start the task.
 2. **Mark in progress.** Keep a local checklist `.plans/XF-<N>.md` (gitignored; one step open at a time, updated at every transition). Set the GitHub Project status to `In Progress`.
-3. **Work and record evidence.** Keep commits scoped and reference the issue as `#<N>` (`Closes #<N>` in the closing commit or PR). Write spike, gate, and clearance evidence to `docs/spikes/XF-<N>.md` (see `docs/spikes/README.md`): question/gate, environment with exact versions/digests and commit, reproducible `mise` command, logs, outcome (`go`/`no-go`/`restricted`) and fallback plan. Clearance checks such as `R7-BRAND-01` record check date, scope, result, owner, and receipt link; never commit secrets or payment data.
+3. **Work and record evidence.** Keep commits scoped and reference the issue as `#<N>` (`Closes #<N>` in the closing commit or PR). Write spike, gate, and clearance evidence to `docs/spikes/XF-<N>.md` (see `docs/spikes/README.md`): question/gate, environment with exact versions/digests and commit, reproducible `mise` command, logs, outcome (`go`/`no-go`/`restricted`) and fallback plan. Clearance checks such as `R7-BRAND-01` record check date, target jurisdictions and Nice classes, scope, result, owner, and receipt link; never commit secrets or payment data. When `fnox.toml` is involved, validate `fnox check --all` from an isolated copy with no parent/global `fnox.toml` so local configuration cannot mask a missing project provider.
 4. **Finish.** Verify every _Definition of Done_ item with exact commands and results; prose alone never closes a task. If a requirement, version pin, DDL, RBAC rule, API contract, or retention rule changed, apply the synchronization rule below in the same change. Post the evidence summary on the issue (commands, results, artifact links, remaining `[REQUIRES VERIFICATION]` items), tick dependency checkboxes in issues that depend on it, set the Project status to `Done`, and close the issue.
 
 ## Change rules
@@ -36,13 +36,13 @@ Follow this for every `XF-<N>` task; the canonical process is `docs/process/issu
   3. linked GitHub Issue acceptance criteria and any `R7-*` control mapping;
   4. `docs/planning/traceability.md` / `docs/planning/roadmap.md` IDs where affected.
 - Accepted ADRs are immutable in Context/Decision/Consequences. Add a new next-numbered ADR, set the old one to `Superseded by ADR-NNNN` or `Amended by ADR-NNNN`, and update `docs/adr/README.md`. Never reuse or delete ADR numbers.
-- Never introduce `Makefile`, `justfile`, or third-party task runners. Toolchains, secrets, and commands are exclusively `mise` (`mise.toml`, `mise-tasks/`) and `fnox` (`fnox.toml`) per ADR-0016. Planned command: `mise run lint:naming`.
+- Never introduce `Makefile`, `justfile`, or third-party task runners. Toolchains, secrets, and commands are exclusively `mise` (`mise.toml`, `mise-tasks/`) and `fnox` (`fnox.toml`) per ADR-0016. Command: `mise run lint:naming`.
 - Planned crate boundaries (`docs/architecture/api-contracts.md`): `xfeat-core` owns domain types/constants, `xfeat-proto` owns wire contracts, `xfeat-server` is library+control-plane binary, `xfeat-worker` is a separate daemon (1 process = 1 server), and UI crates `xfeat-ui-state`/`xfeat-ui-a2ui`/`xfeat-ui-term` must stay GPU/GPUI-free.
 
 ## Domain and naming guardrails
 
 - Use full canonical names without abbreviations across SQL, Rust, JSON/CBOR/Protobuf, REST, MCP, S3 keys, and audit: `organization_id`, `projection_*`, `repository_id`, `repository_dependencies`, `change_sets`/`change_set_id`, `owner_team_id`, `secret_id`.
-- Forbidden synonyms (checked by planned `mise run lint:naming` with word boundaries, excluding `projection_*`): `org_id`, `org_owner`, `org_admin`, `org_memberships`, `proj_<letter>`, `repo_id`, `repo_dependencies`, `repo_bindings_json`, `changesets`, `repo.`. Only the glossary allowlist of technical abbreviations is allowed.
+- Forbidden synonyms (checked by `mise run lint:naming` with word boundaries, excluding `projection_*`): `org_id`, `org_owner`, `org_admin`, `org_memberships`, `proj_<letter>`, `repo_id`, `repo_dependencies`, `repo_bindings_json`, `changesets`, `repo.`. Only the glossary allowlist of technical abbreviations is allowed.
 - Do not mix identity domains: `UserId` (`*_user_id`, global `users.id`) is PostgreSQL IAM/operational tables only; `OrganizationMemberId` (`*_organization_member_id`, and `actor_id` for `organization_member`) is used across XTDB domain tables, `audit_events`, and `run_queue`. Mapping happens only at the `xfeat-server` boundary.
 - All entities use UUIDv7. Runtime selection always uses `agent_runtime_kind` with the glossary dictionary; `agents.agent_runtime_kind` takes priority and conflicting `tasks.node_selector_json` values return `422`.
 - Translation/localization of skill instructions must not rename domain identifiers or contradict these rules; keep project docs and skills in English unless the user explicitly requests another language.
