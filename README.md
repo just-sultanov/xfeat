@@ -1,0 +1,34 @@
+# XFeat
+
+XFeat is a platform for orchestrating AI development agents: multi-user task control, a distributed pool of isolated worker nodes, long-lived agent memory with provenance, and bitemporal run reproducibility based on immutable context manifests.
+
+> **Status:** pre-spike baseline (technical specification v1, revision 7, 2026-12-26). The architecture and protocol contracts are frozen for Block 0 spikes; vendor-specific guarantees are validated by spikes.
+
+## Documentation
+
+All project documentation lives in [`docs/`](docs/README.md):
+
+- [Documentation index](docs/README.md)
+- [Glossary and naming rules](docs/glossary.md)
+- [Architecture overview](docs/architecture/overview.md)
+- [Architecture Decision Records](docs/adr/README.md)
+- [Review contracts (revision 7)](docs/reference/review-r7.md)
+
+## CLI
+
+The command-line interface is `xfeat` with the short alias `xf`.
+
+## Repository status
+
+The repository is being bootstrapped. Source code and the Cargo workspace are created by the initial implementation tasks tracked in GitHub Issues.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

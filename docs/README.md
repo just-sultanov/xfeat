@@ -1,0 +1,40 @@
+# XFeat Documentation
+
+Index of the English project documentation (technical specification v1, revision 7, 2026-12-26).
+
+## Getting started
+
+- [Glossary and naming rules](glossary.md) — canonical full identifiers, `UserId` vs `OrganizationMemberId`, forbidden abbreviations
+- [Architecture overview](architecture/overview.md) — product scope, deployment profiles, components, protocols, NFRs
+- [Issue workflow](process/issue-workflow.md) — `XF-<N>` identifiers, milestones, labels, docs/issue synchronization
+
+## Architecture
+
+- [Overview](architecture/overview.md)
+- [Data and storage](architecture/data-and-storage.md) — SSoT ownership, XTDB → PostgreSQL projector, backup/DR, leader leases
+- [Domain model and lifecycle](domain-model.md) — tasks, DAG, runs, attempt semantics
+- [Orchestration](architecture/orchestration.md) — worker registry, claim/fencing, sandboxing, runtime adapters, multi-repository workspace, teams, budgets, webhooks
+- [Memory and context](architecture/memory-and-context.md) — temporal memory search, `context_manifests`, replay
+- [Security](architecture/security.md) — roles and permission matrix, authentication, isolation boundaries, secrets, threat model
+- [Privacy and erasure](architecture/privacy-and-erasure.md) — PII data map, GDPR `ERASE`, Erasure Ledger, WORM audit
+- [Observability](architecture/observability.md) — audit, reproducibility, telemetry
+- [API contracts](architecture/api-contracts.md) — Cargo workspace layout, REST/WS/gRPC/MCP contracts
+
+## Reference
+
+- [PostgreSQL schema](reference/database/postgres-schema.sql)
+- [XTDB schema](reference/database/xtdb-schema.sql)
+- [Revision 7 review contracts](reference/review-r7.md)
+- [Revision 7 review controls (R7-*)](reference/review-controls.md)
+- [Open questions](reference/open-questions.md)
+- [Sources and verification registry](reference/sources.md)
+
+## Planning
+
+- [Roadmap and gates](planning/roadmap.md)
+- [Traceability matrix](planning/traceability.md)
+- [Risks and alternatives](planning/risks-and-alternatives.md)
+
+## Architecture Decision Records
+
+- [ADR index](adr/README.md)
