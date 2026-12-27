@@ -94,6 +94,8 @@ check: fnox config and dev Compose model valid
 check: ok
 ```
 
+`fnox check --all` also passes from an isolated directory with no parent/global `fnox.toml` (5 dev secrets, 1 `plain` provider), matching a clean CI runner.
+
 `mise run lint:naming`:
 
 ```text
