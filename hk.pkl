@@ -1,0 +1,64 @@
+/// Git hooks for this repository. Install them with `mise run hk:install`.
+///
+/// `pre-commit` checks only staged files and is fast enough to run on every
+/// commit. `pre-push` runs the full `mise run lint`, including a scan of the
+/// history, so a secret that a later commit removes is still caught before it
+/// leaves the machine.
+amends "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Builtins.pkl"
+
+min_hk_version = "2.13.0"
+fail_fast = false
+
+local generated = List(".agents/**", ".opencode/**", "apm_modules/**", "assets/**")
+
+local staged = new Mapping<String, Step> {
+  ["taplo"] = (Builtins.taplo) {
+    exclude = generated
+  }
+  ["typos"] = (Builtins.typos) {
+    exclude = List(".agents/**", ".opencode/**", "apm_modules/**", "assets/**", ".plans/**")
+  }
+  ["shellcheck"] = (Builtins.shellcheck) {
+    // Installed skill packages keep their upstream templates verbatim.
+    exclude = List("ai/**", ".agents/**", ".opencode/**", "apm_modules/**")
+  }
+  ["prettier"] = (Builtins.prettier) {
+    // Markdown and JSON only: YAML/TOML are checked by their own linters.
+    glob = List("**/*.md", "**/*.json")
+    exclude = generated
+  }
+  ["markdownlint"] {
+    glob = List("**/*.md")
+    exclude = generated
+    check = "markdownlint-cli2 {{files}}"
+  }
+  ["naming"] {
+    glob = List("**/*")
+    check = "mise run lint:naming"
+  }
+  ["secrets"] {
+    // betterleaks 2 dropped `git --staged`; the staged patch goes in over
+    // stdin, and `pipefail` turns a failed `git diff` into a failed hook.
+    check = #"bash -o pipefail -c 'git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | betterleaks stdin --git-diff -c .betterleaks.toml --redact --no-banner'"#
+  }
+}
+
+local full = new Mapping<String, Step> {
+  ["lint"] {
+    check = "mise run lint"
+  }
+}
+
+hooks {
+  ["pre-commit"] {
+    stash = "git"
+    steps = staged
+  }
+  ["check"] {
+    steps = full
+  }
+  ["pre-push"] {
+    steps = full
+  }
+}

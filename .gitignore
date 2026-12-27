@@ -9,6 +9,9 @@
 fnox.local.toml
 .fnox.local.toml
 
+# Local hk overrides
+hk.local.pkl
+
 # Agent/plan scratch files
 .plans/
 
