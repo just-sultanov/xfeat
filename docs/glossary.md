@@ -24,21 +24,21 @@ To eliminate discrepancies between XTDB, PostgreSQL, Rust types, JSON/CBOR/Proto
 
 ### §5.1.1 Canonical name roots by layer
 
-| Layer | Canonical names |
-| --- | --- |
+| Layer                  | Canonical names                                                                                                                                                                                                                                                                                              |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Organization & tenancy | `organizations`, `organization_id`, `parent_organization_id`, `organization_memberships`, `organization_membership_projects`, `organization_user_profiles`, `organization_owner`, `organization_admin`, `organization_<uuid_with_underscores>`, `organizations/<organization_id>/...`, `app.organization_id` |
-| Read projections | `projection_projects`, `projection_tasks`, `projection_runs`, `projection_memory_entries`, `projection_repositories`, `projection_agent_profiles` (no `proj_*`) |
-| Repositories | `repositories`, `repository_id`, `repository_dependencies`, `default_repositories_json`, `workspace_repositories_json`, `owned_repository_ids`, `repository_bindings_json` |
-| MCP tools | `repository.catalog_search`, `repository.request_access`, `repository.read_file`, `repository.grep` |
-| Change sets | DB/JSON: `change_sets`, `change_set_id`, `change_set_tasks`; Rust types: `ChangeSet`; REST: `/v1/change-sets`, `/v1/tasks/{id}/change-sets` |
-| Team ownership | `owner_team_id` (UUID referencing `teams`) everywhere; `owner_team_slug` only as a separate denormalized display field |
-| Secrets | `secret_id` (UUID) in `allowed_secret_ids`, `auth_secret_id`, `signing_secret_id`, `secret_proxy_bindings[].secret_id`; in `context_manifests`: `secret_ids_bound`, `secret_names_bound` (values never passed into the sandbox) |
+| Read projections       | `projection_projects`, `projection_tasks`, `projection_runs`, `projection_memory_entries`, `projection_repositories`, `projection_agent_profiles` (no `proj_*`)                                                                                                                                              |
+| Repositories           | `repositories`, `repository_id`, `repository_dependencies`, `default_repositories_json`, `workspace_repositories_json`, `owned_repository_ids`, `repository_bindings_json`                                                                                                                                   |
+| MCP tools              | `repository.catalog_search`, `repository.request_access`, `repository.read_file`, `repository.grep`                                                                                                                                                                                                          |
+| Change sets            | DB/JSON: `change_sets`, `change_set_id`, `change_set_tasks`; Rust types: `ChangeSet`; REST: `/v1/change-sets`, `/v1/tasks/{id}/change-sets`                                                                                                                                                                  |
+| Team ownership         | `owner_team_id` (UUID referencing `teams`) everywhere; `owner_team_slug` only as a separate denormalized display field                                                                                                                                                                                       |
+| Secrets                | `secret_id` (UUID) in `allowed_secret_ids`, `auth_secret_id`, `signing_secret_id`, `secret_proxy_bindings[].secret_id`; in `context_manifests`: `secret_ids_bound`, `secret_names_bound` (values never passed into the sandbox)                                                                              |
 
 ### §5.1.2 Identifier domains: `UserId` vs `OrganizationMemberId`
 
-| Identifier | Fields | Source | Allowed scope |
-| --- | --- | --- | --- |
-| `UserId` | `*_user_id`: `user_id`, `owner_user_id`, `updated_by_user_id`, `granted_by_user_id`, `created_by_user_id`, `requested_by_user_id` | Global `users.id` | **Exclusively PostgreSQL IAM/operational tables** |
+| Identifier             | Fields                                                                                                                                                                                                                                                                           | Source                                                           | Allowed scope                                                  |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------- |
+| `UserId`               | `*_user_id`: `user_id`, `owner_user_id`, `updated_by_user_id`, `granted_by_user_id`, `created_by_user_id`, `requested_by_user_id`                                                                                                                                                | Global `users.id`                                                | **Exclusively PostgreSQL IAM/operational tables**              |
 | `OrganizationMemberId` | `*_organization_member_id`: `created_by_organization_member_id`, `triggered_by_organization_member_id`, `decided_by_organization_member_id`, `source_organization_member_id`; polymorphic `actor_id` in `domain_events`/`audit_events` when `actor_type = 'organization_member'` | Opaque per-organization UUIDv7 from `organization_user_profiles` | **Throughout the XTDB domain, `audit_events` and `run_queue`** |
 
 - Mapping `UserId ↔ OrganizationMemberId` is performed exclusively at the `xfeat-server` boundary via `organization_user_profiles WHERE NOT is_erased`.
@@ -60,16 +60,16 @@ Priority is given to `agents.agent_runtime_kind`; specifying a different value i
 
 ### §5.1.4 Status mapping `runs` (XTDB) ↔ `run_queue` (PG)
 
-| `runs.status` (XTDB) | `run_queue.status` (PG) |
-| --- | --- |
-| `queued` | `ready` |
-| `leased` | `leased` |
-| `running` | `leased` |
-| `waiting_human` | `paused_waiting_human` |
-| `succeeded` | `completed` |
-| `failed` | `completed` |
-| `cancelled` | `completed` |
-| `timed_out` | `completed` (when `max_attempts` is exhausted — `dead_letter`) |
+| `runs.status` (XTDB) | `run_queue.status` (PG)                                        |
+| -------------------- | -------------------------------------------------------------- |
+| `queued`             | `ready`                                                        |
+| `leased`             | `leased`                                                       |
+| `running`            | `leased`                                                       |
+| `waiting_human`      | `paused_waiting_human`                                         |
+| `succeeded`          | `completed`                                                    |
+| `failed`             | `completed`                                                    |
+| `cancelled`          | `completed`                                                    |
+| `timed_out`          | `completed` (when `max_attempts` is exhausted — `dead_letter`) |
 
 ### §5.1.5 CI naming lint
 

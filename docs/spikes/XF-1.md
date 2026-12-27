@@ -20,27 +20,27 @@
 
 Toolchains pinned in `mise.toml` and `rust-toolchain.toml`:
 
-| Tool | Pin | Verified version |
-| --- | --- | --- |
-| Rust stable | `1.100.1` | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)` |
+| Tool                                | Pin                  | Verified version                                                                               |
+| ----------------------------------- | -------------------- | ---------------------------------------------------------------------------------------------- |
+| Rust stable                         | `1.100.1`            | `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`                 |
 | Rust nightly (for `xfeat-web` WASM) | `nightly-2026-12-20` | `rustc 1.103.0-nightly (1e69bab43 2026-12-19)`, `cargo 1.103.0-nightly (27b02cce6 2026-12-18)` |
-| Zig | `0.17.1` | `0.17.1` |
-| `wasm-opt` (Binaryen) | `133` | `wasm-opt version 133` |
-| `protoc` | `37.1` | `libprotoc 37.1` |
-| `sqlx-cli` | `0.9.1` | `sqlx-cli 0.9.1` |
-| `cargo-deny` | `0.22.3` | `cargo-deny 0.22.3` |
-| `fnox` | `1.55.0` | `fnox 1.55.0` |
+| Zig                                 | `0.17.1`             | `0.17.1`                                                                                       |
+| `wasm-opt` (Binaryen)               | `133`                | `wasm-opt version 133`                                                                         |
+| `protoc`                            | `37.1`               | `libprotoc 37.1`                                                                               |
+| `sqlx-cli`                          | `0.9.1`              | `sqlx-cli 0.9.1`                                                                               |
+| `cargo-deny`                        | `0.22.3`             | `cargo-deny 0.22.3`                                                                            |
+| `fnox`                              | `1.55.0`             | `fnox 1.55.0`                                                                                  |
 
 Dev stack images (`deploy/docker-compose.dev.yml`), pinned by tag and digest:
 
-| Service | Image | Digest |
-| --- | --- | --- |
-| XTDB (`xtdb-aws`, includes Kafka + S3 modules) | `ghcr.io/xtdb/xtdb-aws:2.2.1` | `sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` |
-| PostgreSQL 19 + pgvector 1.0 | `pgvector/pgvector:1.0.0-pg19` | `sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837` |
-| SeaweedFS 4.59 | `chrislusf/seaweedfs:4.59` | `sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef` |
-| Apache Kafka (KRaft) | `apache/kafka:4.4.0` | `sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f` |
-| Keycloak | `quay.io/keycloak/keycloak:26.8.4` | `sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165` |
-| Caddy | `library/caddy:2.11.9` | `sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7` |
+| Service                                        | Image                              | Digest                                                                    |
+| ---------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------- |
+| XTDB (`xtdb-aws`, includes Kafka + S3 modules) | `ghcr.io/xtdb/xtdb-aws:2.2.1`      | `sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` |
+| PostgreSQL 19 + pgvector 1.0                   | `pgvector/pgvector:1.0.0-pg19`     | `sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837` |
+| SeaweedFS 4.59                                 | `chrislusf/seaweedfs:4.59`         | `sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef` |
+| Apache Kafka (KRaft)                           | `apache/kafka:4.4.0`               | `sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f` |
+| Keycloak                                       | `quay.io/keycloak/keycloak:26.8.4` | `sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165` |
+| Caddy                                          | `library/caddy:2.11.9`             | `sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7` |
 
 Notes:
 
