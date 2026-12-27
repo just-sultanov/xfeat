@@ -8,8 +8,8 @@
 - DoD items covered here:
   - `mise install && mise run check && mise run lint:naming && mise run dev:up` passes from a clean working tree;
   - all six dev services pass healthchecks;
-  - `/dev/kvm`, `kata-runtime` and `runsc` are confirmed on the KVM CI runner (pending — see Outcome);
-  - brand/domain/package clearance has a documented outcome (pending — see Clearance records).
+  - `/dev/kvm`, `kata-runtime` and `runsc` are confirmed on the KVM CI runner (deferred until a runner is registered — see Outcome);
+  - brand/domain/package clearance has a documented outcome (package and domain ownership confirmed; formal trademark clearance deferred by the project owner on 2026-12-27 — see Clearance records).
 
 ## Environment
 
@@ -144,25 +144,26 @@ The three self-hosted jobs are skipped until repository variable `XFEAT_SELF_HOS
 
 ## Outcome
 
-**Restricted / not closed yet.**
+**Go with deferred verification (project owner decision, 2026-12-27).**
 
 Proven in this environment:
 
 - exact toolchain pins and workspace lint configuration are applied;
 - naming lint passes on the repository and fails on a forbidden-token probe;
 - the pinned six-service dev stack comes up clean and all healthchecks, buckets and COOP/COEP headers pass;
-- the CI workflow, KVM check task and self-hosted runner job definitions exist.
+- the CI workflow, KVM check task and self-hosted runner job definitions exist;
+- crates.io `xfeat` ownership and `xfeat.net`/`xfeat.ru` ownership are confirmed (see Clearance records).
 
-Not yet proven / blocked outside this machine:
+The project owner accepted merging `XF-1` with the following verification deferred (not required for closing `XF-1`):
 
-- **KVM CI runner:** no self-hosted Linux runner with `/dev/kvm` is registered/available in this environment, so `/dev/kvm`, `kata-runtime` and `runsc` availability on the KVM CI runner is `[REQUIRES VERIFICATION]`. `mise run ci:kvm-check` must be run on that runner (and the macOS/Windows self-hosted runners must be registered) before closing `XF-1`.
-- **R7-BRAND-01 clearance:** package namespace (`xfeat` on crates.io) ownership and `xfeat.net`/`xfeat.ru` ownership are confirmed (owner statement recorded below), but formal trademark clearance in target jurisdictions/classes has not been performed by a specialist. Keep `XFeat` as the working name and rename before public launch if clearance fails.
+- **KVM CI runner:** no self-hosted Linux runner with `/dev/kvm` is registered yet, so `/dev/kvm`, `kata-runtime` and `runsc` on that runner remain `[REQUIRES VERIFICATION]`. When the runner is registered, run `mise run ci:kvm-check` and set repository variable `XFEAT_SELF_HOSTED_RUNNERS=true` to enable the self-hosted jobs. This must be verified before sandbox tests and `XF-30`.
+- **R7-BRAND-01 clearance:** formal trademark clearance in target jurisdictions/classes by a specialist is deferred for now by the project owner. Package/domain ownership is confirmed; keep `XFeat` as the working name, and complete clearance (or rename/restrict usage) before public launch / `XF-59`.
 
 ## Clearance records
 
 ### R7-BRAND-01 — check date 2026-12-27
 
-- Owner of this check: repository owner `just-sultanov` (Ilshat Sultanov); legal/trademark specialist opinion: not yet obtained.
+- Owner of this check: repository owner `just-sultanov` (Ilshat Sultanov); legal/trademark specialist opinion: deferred by the project owner on 2026-12-27 for now (remains required before public launch / `XF-59`).
 - crates.io package `xfeat`: **owned** by user `just-sultanov` (`https://crates.io/api/v1/crates/xfeat/owners`), version `0.6.0` is published as the XFeat placeholder with `MIT OR Apache-2.0`, published 2026-12-27T18:21:15Z. Publishability/ownership confirmed; no reservation action remains.
 - Domains:
   - `xfeat.net`: registered 2026-11-18T09:10:51Z, expires 2027-11-18, registrar REG.RU LLC (IANA 1606), status `client transfer prohibited`; RDAP `https://rdap.verisign.com/net/v1/domain/xfeat.net`.
@@ -174,5 +175,5 @@ Not yet proven / blocked outside this machine:
   - `XFEAT X` USPTO record Serial No. 79214822 is recorded in `docs/reference/sources.md`; current register status/classes were not independently verified here.
   - GitHub name search shows multiple third-party ML/computer-vision projects using `xfeat`/`XFeat` names (`udaysankar01/xfeatSLAM`, `meyiao/xfeatc`, `DavideCatto/XFeat-ONNX`, and others).
   - crates.io search currently returns `xfeat` (ours) and `axfeat` (unrelated).
-- Target jurisdictions and Nice classes for trademark search: **not specified in issue #1 or repository docs**; obtain the project owner's target jurisdictions and a specialist search covering software and cloud-service classes before making a Go/rename/restriction decision.
+- Target jurisdictions and Nice classes for trademark search: **not specified in issue #1 or repository docs**; to be chosen together with a specialist search covering software and cloud-service classes before public launch (`XF-59`, `R7-BRAND-01`), per the owner decision of 2026-12-27 to defer the formal check for now.
 - Receipt/link references: crates.io owners API above; RDAP/whois above; no domain registrar receipt or trademark search receipt is available yet. Do not commit payment data or secrets.
