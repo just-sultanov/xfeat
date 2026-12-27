@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Run the XF-2/XF-3 XTDB 2.2.1 spike tests"
+#MISE description="Run the XF-2/XF-3/XF-4 XTDB 2.2.1 spike tests"
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
@@ -10,6 +10,8 @@ kafka_container='xfeat-xtdb-spike-kafka'
 local_container='xfeat-xtdb-spike-local'
 authz_container='xfeat-xtdb-spike-authz'
 poison_container='xfeat-xtdb-spike-poison'
+recovery_container='xfeat-xtdb-spike-recovery'
+recovery_volume='xfeat-xtdb-spike-recovery-data'
 fixtures="$repo_root/crates/xfeat-xtdb/tests/fixtures"
 
 dc() {
@@ -29,7 +31,8 @@ cleanup_spike_data() {
 }
 
 cleanup() {
-  docker rm -f "$kafka_container" "$local_container" "$authz_container" "$poison_container" >/dev/null 2>&1 || true
+  docker rm -f "$kafka_container" "$local_container" "$authz_container" "$poison_container" "$recovery_container" >/dev/null 2>&1 || true
+  docker volume rm -f "$recovery_volume" >/dev/null 2>&1 || true
   cleanup_spike_data || true
 }
 trap cleanup EXIT
@@ -91,4 +94,7 @@ XFEAT_XTDB_SPIKE_KAFKA_PORT=5436 \
   XFEAT_XTDB_SPIKE_AUTHZ_PORT=5434 \
   XFEAT_XTDB_SPIKE_POISON_PORT=5438 \
   XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
+  XFEAT_XTDB_SPIKE_IMAGE="$image" \
+  XFEAT_XTDB_SPIKE_RECOVERY_PORT=5439 \
+  XFEAT_XTDB_SPIKE_RECOVERY_HEALTH_PORT=8089 \
   cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture

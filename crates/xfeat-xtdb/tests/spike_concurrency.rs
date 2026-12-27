@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -1837,5 +1839,1301 @@ async fn as_of_latency_on_10000_records() -> TestResult {
     );
 
     cleanup_database(&admin, &database_name, &prefix).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// XF-4: X-Tx-Id, xt.txs ordering/correlation, Projector watermarks, SKIP_DBS
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RecordedTx {
+    tx_id: i64,
+    committed: String,
+    system_time_text: String,
+    metadata_text: Option<String>,
+    error_text: Option<String>,
+}
+
+fn parse_xtdb_timestamp(text: &str) -> Result<DateTime<Utc>, TestError> {
+    let normalized = text.strip_suffix("[UTC]").unwrap_or(text);
+    DateTime::parse_from_rfc3339(normalized)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|error| test_error(format!("invalid XTDB timestamp '{text}': {error}")))
+}
+
+async fn query_txs_after(
+    client: &Client,
+    after_tx_id: i64,
+    limit: i64,
+) -> Result<Vec<RecordedTx>, TestError> {
+    let sql = format!(
+        "SELECT CAST(_id AS BIGINT) AS tx_id, CAST(committed AS VARCHAR) AS committed, CAST(system_time AS VARCHAR) AS system_time_text, CAST(user_metadata AS VARCHAR) AS metadata_text, CAST(error AS VARCHAR) AS error_text FROM xt.txs WHERE _id > {after_tx_id}::BIGINT ORDER BY _id ASC LIMIT {limit};"
+    );
+    let rows = client.query(&sql, &[]).await.map_err(|error| {
+        test_error(format!("xt.txs batch query failed: {}", error_text(&error)))
+    })?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(RecordedTx {
+                tx_id: row.try_get("tx_id")?,
+                committed: row.try_get("committed")?,
+                system_time_text: row.try_get("system_time_text")?,
+                metadata_text: row.try_get("metadata_text")?,
+                error_text: row.try_get("error_text")?,
+            })
+        })
+        .collect()
+}
+
+async fn query_txs_by_metadata(
+    client: &Client,
+    marker: &str,
+) -> Result<Vec<RecordedTx>, TestError> {
+    let sql = format!(
+        "SELECT CAST(_id AS BIGINT) AS tx_id, CAST(committed AS VARCHAR) AS committed, CAST(system_time AS VARCHAR) AS system_time_text, CAST(user_metadata AS VARCHAR) AS metadata_text, CAST(error AS VARCHAR) AS error_text FROM xt.txs WHERE CAST(user_metadata AS VARCHAR) LIKE {} ORDER BY _id ASC;",
+        sql_literal(&format!("%{marker}%"))
+    );
+    let rows = client.query(&sql, &[]).await.map_err(|error| {
+        test_error(format!(
+            "xt.txs metadata lookup failed: {}",
+            error_text(&error)
+        ))
+    })?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(RecordedTx {
+                tx_id: row.try_get("tx_id")?,
+                committed: row.try_get("committed")?,
+                system_time_text: row.try_get("system_time_text")?,
+                metadata_text: row.try_get("metadata_text")?,
+                error_text: row.try_get("error_text")?,
+            })
+        })
+        .collect()
+}
+
+async fn observe_tx_ids_once(
+    client: &Client,
+    seen: &mut HashSet<i64>,
+    max_seen: &mut Option<i64>,
+    late_lower: &mut Vec<i64>,
+) -> Result<(), TestError> {
+    let rows = client
+        .query(
+            "SELECT CAST(_id AS BIGINT) AS tx_id FROM xt.txs ORDER BY _id ASC;",
+            &[],
+        )
+        .await
+        .map_err(|error| test_error(format!("observer query failed: {}", error_text(&error))))?;
+    for row in rows {
+        let tx_id: i64 = row.try_get("tx_id")?;
+        if seen.insert(tx_id) {
+            if let Some(previous_max) = *max_seen
+                && tx_id < previous_max
+            {
+                late_lower.push(tx_id);
+            }
+            if max_seen.is_none_or(|previous_max| tx_id > previous_max) {
+                *max_seen = Some(tx_id);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn query_all_txs(client: &Client) -> Result<Vec<RecordedTx>, TestError> {
+    let rows = client
+        .query(
+            "SELECT CAST(_id AS BIGINT) AS tx_id, CAST(committed AS VARCHAR) AS committed, CAST(system_time AS VARCHAR) AS system_time_text, CAST(user_metadata AS VARCHAR) AS metadata_text, CAST(error AS VARCHAR) AS error_text FROM xt.txs ORDER BY _id ASC;",
+            &[],
+        )
+        .await
+        .map_err(|error| test_error(format!("xt.txs full query failed: {}", error_text(&error))))?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(RecordedTx {
+                tx_id: row.try_get("tx_id")?,
+                committed: row.try_get("committed")?,
+                system_time_text: row.try_get("system_time_text")?,
+                metadata_text: row.try_get("metadata_text")?,
+                error_text: row.try_get("error_text")?,
+            })
+        })
+        .collect()
+}
+
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[tokio::test]
+async fn x_tx_id_correlation_and_system_time_uniqueness_under_concurrency() -> TestResult {
+    const WRITERS: usize = 16;
+    const TX_PER_WRITER: usize = 5;
+    const ABORT_WRITERS: usize = 4;
+
+    let port = kafka_port();
+    let admin = connect(port, "xtdb").await?;
+    let (organization_id, database_name, prefix, client) =
+        attach_organization_database(&admin, port).await?;
+    client
+        .batch_execute(
+            "CREATE TABLE probe_entities (_id, organization_id, label); CREATE TABLE probe_events (_id, organization_id, entity_type, entity_id, event_type, actor_type, actor_id, payload_json, event_batch_id);",
+        )
+        .await?;
+
+    let first_rows = client
+        .query(
+            "SELECT CAST(_id AS BIGINT) AS tx_id FROM xt.txs ORDER BY _id ASC LIMIT 1;",
+            &[],
+        )
+        .await?;
+    let first_tx_id: i64 = first_rows
+        .first()
+        .ok_or_else(|| test_error("fresh organization has no xt.txs rows"))?
+        .try_get("tx_id")?;
+    assert_eq!(
+        first_tx_id, 0,
+        "fresh organization_<id> database starts xt.txs._id at 0"
+    );
+
+    let actor_id = Uuid::parse_str("0193f1a0-4100-7000-8000-000000000001")?;
+    let singleton_batch_id = Uuid::now_v7().to_string();
+    let singleton_request_id = Uuid::now_v7().to_string();
+    let singleton_entity_id = Uuid::now_v7();
+    let singleton_event_id = Uuid::now_v7();
+    let singleton_sql = format!(
+        "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); \
+         INSERT INTO probe_entities RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', label: 'singleton' }}; \
+         INSERT INTO probe_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', entity_type: 'probe_entity', entity_id: UUID '{}', event_type: 'probe.created', actor_type: 'organization_member', actor_id: UUID '{}', payload_json: '{{}}', event_batch_id: '{}' }}; \
+         COMMIT;",
+        singleton_request_id,
+        singleton_batch_id,
+        singleton_entity_id,
+        organization_id,
+        singleton_event_id,
+        organization_id,
+        singleton_entity_id,
+        actor_id,
+        singleton_batch_id
+    );
+    client.batch_execute(&singleton_sql).await?;
+
+    let token_rows = client.query("SHOW AWAIT_TOKEN;", &[]).await?;
+    let await_token: String = token_rows
+        .first()
+        .ok_or_else(|| test_error("SHOW AWAIT_TOKEN returned no row"))?
+        .try_get(0)?;
+    assert!(!await_token.is_empty());
+
+    let await_connection = connect(port, &database_name).await?;
+    await_connection
+        .batch_execute(&format!(
+            "BEGIN READ ONLY WITH (AWAIT_TOKEN = {});",
+            sql_literal(&await_token)
+        ))
+        .await?;
+    let awaited_rows = await_connection
+        .query(
+            &format!(
+                "SELECT _id FROM probe_entities WHERE _id = UUID '{}';",
+                singleton_entity_id
+            ),
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        awaited_rows.len(),
+        1,
+        "AWAIT_TOKEN read transaction must observe the committed entity"
+    );
+    await_connection.batch_execute("COMMIT;").await?;
+
+    let singleton_txs = query_txs_by_metadata(&client, &singleton_request_id).await?;
+    assert_eq!(singleton_txs.len(), 1);
+    let singleton_tx = &singleton_txs[0];
+    assert_eq!(singleton_tx.committed, "true");
+    let singleton_meta = singleton_tx
+        .metadata_text
+        .as_deref()
+        .ok_or_else(|| test_error("singleton tx metadata missing"))?;
+    assert!(singleton_meta.contains(&singleton_batch_id));
+    assert!(singleton_meta.contains(&singleton_request_id));
+
+    let join_rows = client
+        .query(
+            &format!(
+                "SELECT CAST(t._id AS BIGINT) AS tx_id, CAST(t.system_time AS VARCHAR) AS tx_system_time, CAST(d._system_from AS VARCHAR) AS event_system_time, d.event_batch_id AS event_batch_id \
+                 FROM probe_events FOR ALL SYSTEM_TIME FOR ALL VALID_TIME d \
+                 JOIN xt.txs t ON d._system_from = t.system_time \
+                 WHERE t._id = {}::BIGINT;",
+                singleton_tx.tx_id
+            ),
+            &[],
+        )
+        .await?;
+    assert_eq!(join_rows.len(), 1);
+    let joined_batch_id: String = join_rows[0].try_get("event_batch_id")?;
+    assert_eq!(joined_batch_id, singleton_batch_id);
+    let tx_system_time: String = join_rows[0].try_get("tx_system_time")?;
+    let event_system_time: String = join_rows[0].try_get("event_system_time")?;
+    assert_eq!(
+        parse_xtdb_timestamp(&tx_system_time)?,
+        parse_xtdb_timestamp(&event_system_time)?
+    );
+
+    let done = Arc::new(AtomicBool::new(false));
+    let observer_done = done.clone();
+    let observer_database = database_name.clone();
+    let observer_handle = tokio::spawn(async move {
+        let observer = connect(kafka_port(), &observer_database)
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut seen = HashSet::new();
+        let mut max_seen: Option<i64> = None;
+        let mut late_lower = Vec::new();
+        let mut snapshots = 0_usize;
+        loop {
+            observe_tx_ids_once(&observer, &mut seen, &mut max_seen, &mut late_lower)
+                .await
+                .map_err(|error| error.to_string())?;
+            snapshots += 1;
+            if observer_done.load(Ordering::Relaxed) {
+                observe_tx_ids_once(&observer, &mut seen, &mut max_seen, &mut late_lower)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                snapshots += 1;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        Ok::<_, String>((seen, late_lower, snapshots))
+    });
+
+    let barrier = Arc::new(Barrier::new(WRITERS));
+    let mut writer_handles = Vec::with_capacity(WRITERS);
+    for writer_index in 0..WRITERS {
+        let writer_database = database_name.clone();
+        let writer_barrier = barrier.clone();
+        writer_handles.push(tokio::spawn(async move {
+            let writer = connect(kafka_port(), &writer_database)
+                .await
+                .map_err(|error| error.to_string())?;
+            writer_barrier.wait().await;
+            for round in 0..TX_PER_WRITER {
+                let batch_id = Uuid::now_v7().to_string();
+                let request_id = Uuid::now_v7().to_string();
+                let entity_id = Uuid::now_v7();
+                let event_id = Uuid::now_v7();
+                let sql = format!(
+                    "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); \
+                     INSERT INTO probe_entities RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', label: 'writer-{writer_index}-round-{round}' }}; \
+                     INSERT INTO probe_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', entity_type: 'probe_entity', entity_id: UUID '{}', event_type: 'probe.created', actor_type: 'organization_member', actor_id: UUID '{}', payload_json: '{{}}', event_batch_id: '{}' }}; \
+                     COMMIT;",
+                    request_id,
+                    batch_id,
+                    entity_id,
+                    organization_id,
+                    event_id,
+                    organization_id,
+                    entity_id,
+                    actor_id,
+                    batch_id
+                );
+                writer
+                    .batch_execute(&sql)
+                    .await
+                    .map_err(|error| format!("writer {writer_index} round {round}: {}", error_text(&error)))?;
+            }
+            Ok::<(), String>(())
+        }));
+    }
+    for handle in writer_handles {
+        handle
+            .await
+            .map_err(|error| test_error(format!("writer task failed: {error}")))??;
+    }
+
+    let abort_barrier = Arc::new(Barrier::new(ABORT_WRITERS));
+    let mut abort_handles = Vec::with_capacity(ABORT_WRITERS);
+    for index in 0..ABORT_WRITERS {
+        let abort_database = database_name.clone();
+        let abort_gate = abort_barrier.clone();
+        abort_handles.push(tokio::spawn(async move {
+            let batch_id = Uuid::now_v7().to_string();
+            let request_id = Uuid::now_v7().to_string();
+            let connection = connect(kafka_port(), &abort_database)
+                .await
+                .map_err(|error| error.to_string())?;
+            abort_gate.wait().await;
+            let entity_id = Uuid::now_v7();
+            let sql = format!(
+                "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); \
+                 ASSERT 1 = 0, 'intentional xf-4 abort probe {index}'; \
+                 INSERT INTO probe_entities RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', label: 'aborted-{index}' }}; \
+                 COMMIT;",
+                request_id,
+                batch_id,
+                entity_id,
+                organization_id
+            );
+            let error = connection
+                .batch_execute(&sql)
+                .await
+                .err()
+                .ok_or_else(|| format!("aborted writer {index} unexpectedly committed"))?;
+            let code = error_code(&error);
+            if code.as_deref() != Some("xtdb/assert-failed") {
+                return Err(format!(
+                    "aborted writer {index} returned unexpected error: {}",
+                    error_text(&error)
+                ));
+            }
+            Ok::<_, String>((request_id, batch_id))
+        }));
+    }
+    let mut aborted_requests = Vec::with_capacity(ABORT_WRITERS);
+    for handle in abort_handles {
+        let pair = handle
+            .await
+            .map_err(|error| test_error(format!("abort task failed: {error}")))??;
+        aborted_requests.push(pair);
+    }
+
+    done.store(true, Ordering::Relaxed);
+    let (observed_ids, late_lower_ids, snapshot_count) = observer_handle
+        .await
+        .map_err(|error| test_error(format!("observer task failed: {error}")))??;
+
+    let all_txs = query_all_txs(&client).await?;
+    let all_ids: Vec<i64> = all_txs.iter().map(|tx| tx.tx_id).collect();
+    let requested_committed = 1 + WRITERS * TX_PER_WRITER;
+    let mut distinct_system_times = HashSet::new();
+    let mut previous_time: Option<DateTime<Utc>> = None;
+    let mut committed_metadata_txs = 0_usize;
+    let mut aborted_txs = 0_usize;
+    for tx in &all_txs {
+        let parsed_time = parse_xtdb_timestamp(&tx.system_time_text)?;
+        assert!(
+            distinct_system_times.insert(parsed_time),
+            "duplicate xt.txs.system_time for tx {}",
+            tx.tx_id
+        );
+        if let Some(previous) = previous_time {
+            assert!(
+                parsed_time > previous,
+                "xt.txs.system_time must advance monotonically with _id at tx {}",
+                tx.tx_id
+            );
+        }
+        previous_time = Some(parsed_time);
+        if tx.committed == "false" {
+            aborted_txs += 1;
+            assert!(
+                tx.error_text
+                    .as_deref()
+                    .is_some_and(|text| !text.is_empty()),
+                "aborted tx {} must carry a terminal error",
+                tx.tx_id
+            );
+        }
+        if let Some(metadata) = tx.metadata_text.as_deref()
+            && metadata.contains("event_batch_id")
+            && tx.committed == "true"
+        {
+            committed_metadata_txs += 1;
+        }
+    }
+    assert_eq!(committed_metadata_txs, requested_committed);
+    assert_eq!(aborted_txs, ABORT_WRITERS);
+    for (request_id, _) in &aborted_requests {
+        let rows = query_txs_by_metadata(&client, request_id).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].committed, "false");
+        assert!(
+            rows[0]
+                .error_text
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+        );
+    }
+    assert!(
+        late_lower_ids.is_empty(),
+        "observer saw late lower xt.txs._id values: {late_lower_ids:?}"
+    );
+    let all_id_set: HashSet<i64> = all_ids.iter().copied().collect();
+    assert_eq!(
+        observed_ids, all_id_set,
+        "observer must have observed every xt.txs row exactly once"
+    );
+
+    let raw_events = client
+        .query(
+            "SELECT CAST(event_batch_id AS VARCHAR) AS event_batch_id FROM probe_events FOR ALL SYSTEM_TIME FOR ALL VALID_TIME;",
+            &[],
+        )
+        .await?;
+    let joined_events = client
+        .query(
+            "SELECT CAST(t._id AS BIGINT) AS tx_id, CAST(t.committed AS VARCHAR) AS committed, CAST(t.user_metadata AS VARCHAR) AS metadata_text, CAST(d.event_batch_id AS VARCHAR) AS event_batch_id \
+             FROM probe_events FOR ALL SYSTEM_TIME FOR ALL VALID_TIME d \
+             JOIN xt.txs t ON d._system_from = t.system_time \
+             ORDER BY t._id ASC, d._id ASC;",
+            &[],
+        )
+        .await?;
+    assert_eq!(
+        joined_events.len(),
+        raw_events.len(),
+        "system_time join must match every domain event exactly once"
+    );
+    assert_eq!(raw_events.len(), requested_committed);
+    for row in &joined_events {
+        let committed: String = row.try_get("committed")?;
+        let metadata: Option<String> = row.try_get("metadata_text")?;
+        let event_batch_id: String = row.try_get("event_batch_id")?;
+        assert_eq!(committed, "true");
+        assert!(
+            metadata
+                .as_deref()
+                .is_some_and(|text| text.contains(&event_batch_id)),
+            "event_batch_id {event_batch_id} must match user_metadata"
+        );
+    }
+
+    eprintln!(
+        "XF-4 X-Tx-Id: await_token_obtained=true request_metadata_tx_id={}; event_join_rows={};",
+        singleton_tx.tx_id,
+        joined_events.len()
+    );
+    eprintln!(
+        "XF-4 system_time concurrency: txs={} distinct_system_time={} committed_metadata_txs={committed_metadata_txs} aborted_txs={aborted_txs} observer_snapshots={snapshot_count} late_lower_ids={late_lower_ids:?} first_tx_id={first_tx_id}",
+        all_txs.len(),
+        distinct_system_times.len()
+    );
+
+    cleanup_database(&admin, &database_name, &prefix).await?;
+    Ok(())
+}
+
+// --- XF-4 two-step Projector simulation -----------------------------------
+
+#[derive(Debug, Clone)]
+struct ProjectorEvent {
+    tx_id: i64,
+    event_id: String,
+    event_type: String,
+    event_batch_id: String,
+    payload_json: String,
+}
+
+struct SimulatedProjector {
+    tx_batch_limit: i64,
+    last_observed: i64,
+    last_applied: i64,
+    blocked_at: Option<i64>,
+    pending_txs: VecDeque<RecordedTx>,
+    pending_events: HashMap<i64, Vec<ProjectorEvent>>,
+    applied_txs: Vec<i64>,
+    applied_events: Vec<ProjectorEvent>,
+    step2_event_counts: HashMap<i64, usize>,
+    observed_batches: Vec<Vec<i64>>,
+    repaired_poison: bool,
+}
+
+impl SimulatedProjector {
+    fn new(tx_batch_limit: i64) -> Self {
+        Self {
+            tx_batch_limit,
+            last_observed: -1,
+            last_applied: -1,
+            blocked_at: None,
+            pending_txs: VecDeque::new(),
+            pending_events: HashMap::new(),
+            applied_txs: Vec::new(),
+            applied_events: Vec::new(),
+            step2_event_counts: HashMap::new(),
+            observed_batches: Vec::new(),
+            repaired_poison: false,
+        }
+    }
+
+    async fn observe(&mut self, client: &Client) -> Result<usize, TestError> {
+        let txs = query_txs_after(client, self.last_observed, self.tx_batch_limit).await?;
+        if txs.is_empty() {
+            self.observed_batches.push(Vec::new());
+            return Ok(0);
+        }
+        let min_tx_id = txs
+            .first()
+            .ok_or_else(|| test_error("empty tx batch"))?
+            .tx_id;
+        let max_tx_id = txs
+            .last()
+            .ok_or_else(|| test_error("empty tx batch"))?
+            .tx_id;
+        if let Some(previous_batch) = self.observed_batches.last()
+            && let Some(previous_max) = previous_batch.last()
+            && min_tx_id <= *previous_max
+        {
+            return Err(test_error(format!(
+                "projector observed late lower tx id {min_tx_id} after {previous_max}"
+            )));
+        }
+
+        let sql = format!(
+            "SELECT CAST(t._id AS BIGINT) AS tx_id, CAST(d._id AS VARCHAR) AS event_id, CAST(d.event_type AS VARCHAR) AS event_type, CAST(d.event_batch_id AS VARCHAR) AS event_batch_id, CAST(d.payload_json AS VARCHAR) AS payload_json \
+             FROM domain_events FOR ALL SYSTEM_TIME FOR ALL VALID_TIME d \
+             JOIN xt.txs t ON d._system_from = t.system_time \
+             WHERE t.committed = true AND t._id BETWEEN {min_tx_id}::BIGINT AND {max_tx_id}::BIGINT \
+             ORDER BY t._id ASC, d._id ASC;"
+        );
+        let event_rows = client.query(&sql, &[]).await.map_err(|error| {
+            test_error(format!(
+                "projector step 2 query failed: {}",
+                error_text(&error)
+            ))
+        })?;
+        let mut grouped_events: HashMap<i64, Vec<ProjectorEvent>> = HashMap::new();
+        for row in event_rows {
+            let event = ProjectorEvent {
+                tx_id: row.try_get("tx_id")?,
+                event_id: row.try_get("event_id")?,
+                event_type: row.try_get("event_type")?,
+                event_batch_id: row.try_get("event_batch_id")?,
+                payload_json: row.try_get("payload_json")?,
+            };
+            grouped_events.entry(event.tx_id).or_default().push(event);
+        }
+
+        for tx in &txs {
+            let tx_events = grouped_events.remove(&tx.tx_id).unwrap_or_default();
+            self.step2_event_counts.insert(tx.tx_id, tx_events.len());
+            if !tx_events.is_empty() {
+                if tx.committed != "true" {
+                    return Err(test_error(format!(
+                        "aborted tx {} unexpectedly owns domain_events",
+                        tx.tx_id
+                    )));
+                }
+                let metadata = tx.metadata_text.as_deref().unwrap_or("");
+                let mut batch_ids = HashSet::new();
+                for event in &tx_events {
+                    if event.event_batch_id.is_empty() || !metadata.contains(&event.event_batch_id)
+                    {
+                        return Err(test_error(format!(
+                            "tx {} event_batch_id correlation is ambiguous or missing",
+                            tx.tx_id
+                        )));
+                    }
+                    batch_ids.insert(event.event_batch_id.clone());
+                }
+                if batch_ids.len() != 1 {
+                    return Err(test_error(format!(
+                        "tx {} carries multiple event_batch_id values: {batch_ids:?}",
+                        tx.tx_id
+                    )));
+                }
+            } else if tx.committed != "true"
+                && tx.error_text.as_deref().is_none_or(|text| text.is_empty())
+            {
+                return Err(test_error(format!(
+                    "aborted tx {} has no terminal error marker",
+                    tx.tx_id
+                )));
+            }
+            self.pending_events.insert(tx.tx_id, tx_events);
+            self.pending_txs.push_back(tx.clone());
+        }
+        if !grouped_events.is_empty() {
+            return Err(test_error(format!(
+                "step 2 returned events outside selected tx prefix: {grouped_events:?}"
+            )));
+        }
+        self.last_observed = max_tx_id;
+        self.observed_batches
+            .push(txs.iter().map(|tx| tx.tx_id).collect());
+        Ok(txs.len())
+    }
+
+    fn apply(&mut self) {
+        while let Some(tx) = self.pending_txs.front().cloned() {
+            if tx.tx_id <= self.last_applied {
+                self.pending_txs.pop_front();
+                self.pending_events.remove(&tx.tx_id);
+                continue;
+            }
+            let events = self
+                .pending_events
+                .get(&tx.tx_id)
+                .cloned()
+                .unwrap_or_default();
+            let has_poison = events
+                .iter()
+                .any(|event| event.payload_json.contains("\"simulate_poison\":true"));
+            if has_poison && !self.repaired_poison {
+                self.blocked_at = Some(tx.tx_id);
+                break;
+            }
+            if !events.is_empty() {
+                self.applied_events.extend(events);
+            }
+            self.last_applied = tx.tx_id;
+            if self.blocked_at == Some(tx.tx_id) {
+                self.blocked_at = None;
+            }
+            self.applied_txs.push(tx.tx_id);
+            self.pending_txs.pop_front();
+            self.pending_events.remove(&tx.tx_id);
+        }
+    }
+}
+
+fn applied_event_count(projector: &SimulatedProjector, tx_id: i64) -> usize {
+    projector
+        .applied_events
+        .iter()
+        .filter(|event| event.tx_id == tx_id)
+        .count()
+}
+
+async fn commit_metadata_tx(
+    client: &Client,
+    request_id: &str,
+    batch_id: &str,
+    body: &str,
+) -> Result<i64, TestError> {
+    let sql = format!(
+        "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); {body} COMMIT;",
+        request_id, batch_id
+    );
+    client
+        .batch_execute(&sql)
+        .await
+        .map_err(|error| test_error(format!("metadata tx failed: {}", error_text(&error))))?;
+    let rows = query_txs_by_metadata(client, request_id).await?;
+    if rows.len() != 1 {
+        return Err(test_error(format!(
+            "expected one xt.txs row for request {request_id}, found {}",
+            rows.len()
+        )));
+    }
+    Ok(rows[0].tx_id)
+}
+
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[tokio::test]
+async fn two_step_projector_batch_integrity_watermarks_and_erase() -> TestResult {
+    const TX_BATCH_LIMIT: i64 = 4;
+    const BIG_BATCH_EVENTS: usize = 12;
+
+    let port = kafka_port();
+    let admin = connect(port, "xtdb").await?;
+    let (organization_id, database_name, prefix, client) =
+        attach_organization_database(&admin, port).await?;
+
+    client
+        .batch_execute(
+            "CREATE TABLE projector_entities (_id, organization_id, label); CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, event_type, actor_type, actor_id, payload_json, event_batch_id);",
+        )
+        .await?;
+    let first_tx_id: i64 = client
+        .query(
+            "SELECT CAST(_id AS BIGINT) AS tx_id FROM xt.txs ORDER BY _id ASC LIMIT 1;",
+            &[],
+        )
+        .await?
+        .first()
+        .ok_or_else(|| test_error("fresh organization has no xt.txs rows"))?
+        .try_get("tx_id")?;
+    assert_eq!(first_tx_id, 0);
+
+    let actor_id = Uuid::parse_str("0193f1a0-4100-7000-8000-000000000001")?;
+    let entity_one = Uuid::now_v7();
+    let entity_two = Uuid::now_v7();
+    let entity_three = Uuid::now_v7();
+
+    let tx1_batch = Uuid::now_v7().to_string();
+    let tx1_request = Uuid::now_v7().to_string();
+    let tx1_sql = format!(
+        "INSERT INTO projector_entities RECORDS {{ _id: UUID '{entity_one}', organization_id: UUID '{organization_id}', label: 'entity-one' }}; \
+         INSERT INTO domain_events RECORDS \
+         {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.created', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{}}', event_batch_id: '{tx1_batch}' }}, \
+         {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.labeled', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{}}', event_batch_id: '{tx1_batch}' }};",
+        Uuid::now_v7(),
+        Uuid::now_v7()
+    );
+    let tx1_id = commit_metadata_tx(&client, &tx1_request, &tx1_batch, &tx1_sql).await?;
+
+    let tx2_batch = Uuid::now_v7().to_string();
+    let tx2_request = Uuid::now_v7().to_string();
+    let mut big_event_values = Vec::with_capacity(BIG_BATCH_EVENTS);
+    for index in 0..BIG_BATCH_EVENTS {
+        big_event_values.push(format!(
+            "{{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.big.{index}', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{\"index\":{index}}}', event_batch_id: '{tx2_batch}' }}",
+            Uuid::now_v7()
+        ));
+    }
+    let tx2_sql = format!(
+        "INSERT INTO domain_events RECORDS {}; UPDATE projector_entities SET label = 'entity-one-big' WHERE _id = UUID '{entity_one}';",
+        big_event_values.join(", ")
+    );
+    let tx2_id = commit_metadata_tx(&client, &tx2_request, &tx2_batch, &tx2_sql).await?;
+
+    let tx3_batch = Uuid::now_v7().to_string();
+    let tx3_request = Uuid::now_v7().to_string();
+    let poison_payload = r#"{"simulate_poison":true}"#;
+    let tx3_sql = format!(
+        "INSERT INTO projector_entities RECORDS {{ _id: UUID '{entity_two}', organization_id: UUID '{organization_id}', label: 'entity-two' }}; \
+         INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_two}', event_type: 'entity.poison', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: {}, event_batch_id: '{tx3_batch}' }};",
+        Uuid::now_v7(),
+        sql_literal(poison_payload)
+    );
+    let tx3_id = commit_metadata_tx(&client, &tx3_request, &tx3_batch, &tx3_sql).await?;
+
+    let tx4_batch = Uuid::now_v7().to_string();
+    let tx4_request = Uuid::now_v7().to_string();
+    let tx4_sql = format!(
+        "INSERT INTO projector_entities RECORDS {{ _id: UUID '{entity_three}', organization_id: UUID '{organization_id}', label: 'erase-target' }}; \
+         INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_three}', event_type: 'erase_target.created', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{}}', event_batch_id: '{tx4_batch}' }};",
+        Uuid::now_v7()
+    );
+    let tx4_id = commit_metadata_tx(&client, &tx4_request, &tx4_batch, &tx4_sql).await?;
+
+    let tx5_batch = Uuid::now_v7().to_string();
+    let tx5_request = Uuid::now_v7().to_string();
+    let abort_sql = format!(
+        "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{tx5_request}', event_batch_id: '{tx5_batch}' }}); \
+         ASSERT 1 = 0, 'projector abort probe'; \
+         INSERT INTO projector_entities RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', label: 'aborted' }}; \
+         COMMIT;",
+        Uuid::now_v7()
+    );
+    let abort_error = client
+        .batch_execute(&abort_sql)
+        .await
+        .err()
+        .ok_or_else(|| test_error("aborted projector transaction unexpectedly committed"))?;
+    assert_eq!(
+        error_code(&abort_error).as_deref(),
+        Some("xtdb/assert-failed")
+    );
+    let abort_rows = query_txs_by_metadata(&client, &tx5_request).await?;
+    assert_eq!(abort_rows.len(), 1);
+    assert_eq!(abort_rows[0].committed, "false");
+    assert!(
+        abort_rows[0]
+            .error_text
+            .as_deref()
+            .is_some_and(|text| !text.is_empty())
+    );
+    let tx5_id = abort_rows[0].tx_id;
+
+    let tx6_batch = Uuid::now_v7().to_string();
+    let tx6_request = Uuid::now_v7().to_string();
+    let erase_body = format!("ERASE FROM projector_entities WHERE _id = UUID '{entity_three}';");
+    let tx6_id = commit_metadata_tx(&client, &tx6_request, &tx6_batch, &erase_body).await?;
+    let still_there = client
+        .query(
+            &format!(
+                "SELECT CAST(_id AS VARCHAR) AS id FROM projector_entities FOR ALL SYSTEM_TIME FOR ALL VALID_TIME WHERE _id = UUID '{entity_three}';"
+            ),
+            &[],
+        )
+        .await?;
+    assert!(
+        still_there.is_empty(),
+        "ERASE must remove the entity from all system/valid time"
+    );
+    let erase_events = client
+        .query(
+            &format!(
+                "SELECT CAST(t._id AS BIGINT) AS tx_id FROM domain_events FOR ALL SYSTEM_TIME FOR ALL VALID_TIME d JOIN xt.txs t ON d._system_from = t.system_time WHERE t._id = {tx6_id}::BIGINT;"
+            ),
+            &[],
+        )
+        .await?;
+    assert!(
+        erase_events.is_empty(),
+        "ERASE transaction must not create domain_events"
+    );
+
+    let tx7_batch = Uuid::now_v7().to_string();
+    let tx7_request = Uuid::now_v7().to_string();
+    let tx7_sql = format!(
+        "INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'after.erase', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{}}', event_batch_id: '{tx7_batch}' }};",
+        Uuid::now_v7()
+    );
+    let tx7_id = commit_metadata_tx(&client, &tx7_request, &tx7_batch, &tx7_sql).await?;
+
+    let all_txs_before = query_all_txs(&client).await?;
+    let all_ids_before: Vec<i64> = all_txs_before.iter().map(|tx| tx.tx_id).collect();
+    let expected_max_tx_id = *all_ids_before
+        .last()
+        .ok_or_else(|| test_error("no xt.txs rows before projector run"))?;
+
+    let mut projector = SimulatedProjector::new(TX_BATCH_LIMIT);
+    loop {
+        let observed = projector.observe(&client).await?;
+        projector.apply();
+        if observed == 0 {
+            break;
+        }
+    }
+
+    let observed_ids: Vec<i64> = projector
+        .observed_batches
+        .iter()
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(
+        observed_ids, all_ids_before,
+        "projector enumeration must cover the exact ordered xt.txs set without gaps or late lower IDs"
+    );
+    assert_eq!(projector.blocked_at, Some(tx3_id));
+    assert!(
+        projector.last_applied < tx3_id,
+        "applied watermark must not jump over the poison transaction"
+    );
+    assert!(
+        projector.last_observed >= tx7_id,
+        "observed watermark may advance while the prefix is blocked"
+    );
+    assert_eq!(projector.step2_event_counts.get(&tx1_id), Some(&2));
+    assert_eq!(
+        projector.step2_event_counts.get(&tx2_id),
+        Some(&BIG_BATCH_EVENTS)
+    );
+    assert_eq!(applied_event_count(&projector, tx1_id), 2);
+    assert_eq!(applied_event_count(&projector, tx2_id), BIG_BATCH_EVENTS);
+    assert!(!projector.applied_txs.contains(&tx3_id));
+    assert!(!projector.applied_txs.contains(&tx6_id));
+    assert!(
+        projector.last_applied < tx6_id,
+        "ERASE barrier must not be satisfied while a poison tx blocks the prefix"
+    );
+
+    projector.repaired_poison = true;
+    projector.apply();
+    assert_eq!(projector.blocked_at, None);
+    assert_eq!(projector.last_applied, projector.last_observed);
+    assert_eq!(projector.last_applied, expected_max_tx_id);
+    assert!(projector.applied_txs.contains(&tx3_id));
+    assert!(projector.applied_txs.contains(&tx4_id));
+    assert!(projector.applied_txs.contains(&tx5_id));
+    assert!(
+        projector.applied_txs.contains(&tx6_id),
+        "empty ERASE transaction must advance applied watermark"
+    );
+    assert!(projector.applied_txs.contains(&tx7_id));
+    assert_eq!(applied_event_count(&projector, tx5_id), 0);
+    assert_eq!(applied_event_count(&projector, tx6_id), 0);
+    assert_eq!(
+        projector.applied_events.len(),
+        2 + BIG_BATCH_EVENTS + 1 + 1 + 1
+    );
+    let applied_event_ids: HashSet<&str> = projector
+        .applied_events
+        .iter()
+        .map(|event| event.event_id.as_str())
+        .collect();
+    assert_eq!(applied_event_ids.len(), projector.applied_events.len());
+    assert_eq!(
+        projector
+            .applied_events
+            .iter()
+            .filter(|event| event.event_type.starts_with("entity.big."))
+            .count(),
+        BIG_BATCH_EVENTS
+    );
+    assert!(projector.last_applied >= tx6_id);
+
+    eprintln!(
+        "XF-4 projectors: tx_batch_limit={TX_BATCH_LIMIT} observed_batches={} observed_txs={} blocked_at={} max_applied={} big_tx_events={} erases_without_events=1 aborted_txs_advanced=1 applied_events={} poison_after_repair={} initial_tx_id={first_tx_id}",
+        projector.observed_batches.len(),
+        observed_ids.len(),
+        tx3_id,
+        projector.last_applied,
+        BIG_BATCH_EVENTS,
+        projector.applied_events.len(),
+        projector.repaired_poison
+    );
+
+    cleanup_database(&admin, &database_name, &prefix).await?;
+    Ok(())
+}
+
+// --- XF-4.3: XTDB_SKIP_DBS recovery runbook -------------------------------
+
+const RECOVERY_CONTAINER: &str = "xfeat-xtdb-spike-recovery";
+const RECOVERY_VOLUME: &str = "xfeat-xtdb-spike-recovery-data";
+
+fn recovery_port() -> u16 {
+    env_or("XFEAT_XTDB_SPIKE_RECOVERY_PORT", "5439")
+        .parse()
+        .unwrap_or(5439)
+}
+
+fn recovery_health_port() -> u16 {
+    env_or("XFEAT_XTDB_SPIKE_RECOVERY_HEALTH_PORT", "8089")
+        .parse()
+        .unwrap_or(8089)
+}
+
+fn recovery_image() -> String {
+    env_or(
+        "XFEAT_XTDB_SPIKE_IMAGE",
+        "ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c",
+    )
+}
+
+fn docker_command(args: &[String]) -> Result<String, TestError> {
+    let output = Command::new("docker")
+        .args(args)
+        .output()
+        .map_err(|error| test_error(format!("failed to execute docker: {error}")))?;
+    if !output.status.success() {
+        return Err(test_error(format!(
+            "docker {} failed: {}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn remove_recovery_container() {
+    let _ = Command::new("docker")
+        .args(["rm", "-f", RECOVERY_CONTAINER])
+        .output();
+}
+
+fn remove_recovery_volume() {
+    let _ = Command::new("docker")
+        .args(["volume", "rm", "-f", RECOVERY_VOLUME])
+        .output();
+}
+
+fn start_recovery_node(skip_database: Option<&str>) -> Result<(), TestError> {
+    remove_recovery_container();
+    let fixture = format!(
+        "{}/tests/fixtures/xtdb-recovery.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut args = vec![
+        "run".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        RECOVERY_CONTAINER.to_string(),
+        "--network".to_string(),
+        "xfeat-dev_default".to_string(),
+        "-p".to_string(),
+        format!("127.0.0.1:{}:5432", recovery_port()),
+        "-p".to_string(),
+        format!("127.0.0.1:{}:8080", recovery_health_port()),
+        "-v".to_string(),
+        format!("{RECOVERY_VOLUME}:/var/lib/xtdb"),
+        "-v".to_string(),
+        format!("{fixture}:/config/config.yaml:ro"),
+        "-e".to_string(),
+        "KAFKA_BOOTSTRAP_SERVERS=kafka:9092".to_string(),
+        "-e".to_string(),
+        "AWS_ACCESS_KEY_ID".to_string(),
+        "-e".to_string(),
+        "AWS_SECRET_ACCESS_KEY".to_string(),
+        "-e".to_string(),
+        "AWS_REGION=us-east-1".to_string(),
+    ];
+    if let Some(database) = skip_database {
+        args.push("-e".to_string());
+        args.push(format!("XTDB_SKIP_DBS={database}"));
+    }
+    args.push(recovery_image());
+    args.push("-f".to_string());
+    args.push("/config/config.yaml".to_string());
+    let output = Command::new("docker")
+        .args(&args)
+        .output()
+        .map_err(|error| test_error(format!("failed to start recovery XTDB container: {error}")))?;
+    if !output.status.success() {
+        return Err(test_error(format!(
+            "docker run recovery XTDB failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
+fn container_running() -> Result<bool, TestError> {
+    let output = Command::new("docker")
+        .args(["inspect", "-f", "{{.State.Running}}", RECOVERY_CONTAINER])
+        .output()
+        .map_err(|error| test_error(format!("docker inspect failed: {error}")))?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == "true")
+}
+
+fn recovery_logs() -> String {
+    Command::new("docker")
+        .args(["logs", RECOVERY_CONTAINER])
+        .output()
+        .map(|output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .unwrap_or_default()
+}
+
+async fn wait_recovery_ready(timeout: Duration) -> Result<(), TestError> {
+    let host = format!("127.0.0.1:{}", recovery_health_port());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok((200, _)) = http_request(&host, "GET", "/healthz/ready", "*/*").await {
+            return Ok(());
+        }
+        if !container_running().unwrap_or(false) {
+            return Err(test_error(format!(
+                "recovery XTDB container exited before becoming ready:\n{}",
+                recovery_logs()
+            )));
+        }
+        if Instant::now() > deadline {
+            return Err(test_error(format!(
+                "recovery XTDB did not become ready:\n{}",
+                recovery_logs()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn wait_recovery_failure(timeout: Duration) -> Result<String, TestError> {
+    let host = format!("127.0.0.1:{}", recovery_health_port());
+    let deadline = Instant::now() + timeout;
+    loop {
+        if matches!(
+            http_request(&host, "GET", "/healthz/ready", "*/*").await,
+            Ok((200, _))
+        ) {
+            return Err(test_error(
+                "recovery XTDB unexpectedly became ready with a missing org_b log",
+            ));
+        }
+        if !container_running().unwrap_or(false) {
+            return Ok(recovery_logs());
+        }
+        if Instant::now() > deadline {
+            return Err(test_error(
+                "recovery XTDB did not fail while org_b log was missing",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn recovery_kafka_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
+    SecondaryDatabaseConfig::KafkaS3(KafkaS3Config {
+        cluster_alias: "kafkaCluster".to_string(),
+        topic: format!("xtdb-spike-recovery-{organization_id}"),
+        replica_topic: format!("xtdb-spike-recovery-{organization_id}-replica"),
+        auto_create_topic: true,
+        bucket: "xfeat-xtdb".to_string(),
+        prefix: format!("spike/recovery/{organization_id}"),
+        remote_alias: "s3Remote".to_string(),
+        endpoint: "http://seaweedfs:8333".to_string(),
+        region: "us-east-1".to_string(),
+        path_style_access_enabled: true,
+    })
+}
+
+fn recovery_local_config() -> SecondaryDatabaseConfig {
+    SecondaryDatabaseConfig::Local(LocalConfig {
+        log_path: "/var/lib/xtdb/recovery/org_b_log".to_string(),
+        storage_path: "/var/lib/xtdb/recovery/org_b_storage".to_string(),
+    })
+}
+
+fn recovery_volume_operation(script: &str) -> Result<(), TestError> {
+    let args = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "-v".to_string(),
+        format!("{RECOVERY_VOLUME}:/data"),
+        "--entrypoint".to_string(),
+        "sh".to_string(),
+        recovery_image(),
+        "-c".to_string(),
+        script.to_string(),
+    ];
+    docker_command(&args).map(|_| ())
+}
+
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[tokio::test]
+async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
+    remove_recovery_container();
+    remove_recovery_volume();
+
+    let port = recovery_port();
+    let organization_a_id = Uuid::now_v7();
+    let organization_a_database = organization_database_name(organization_a_id);
+    let organization_a_prefix = format!("spike/recovery/{organization_a_id}");
+    let organization_b_id = Uuid::now_v7();
+    let organization_b_database = organization_database_name(organization_b_id);
+
+    start_recovery_node(None)?;
+    wait_recovery_ready(Duration::from_secs(45)).await?;
+    eprintln!("XF-4 recovery phase: initial node ready");
+
+    let admin = connect(port, "xtdb").await?;
+    let organization_a_config = recovery_kafka_config(organization_a_id);
+    admin
+        .batch_execute(&organization_a_config.attach_database_sql(&organization_a_database))
+        .await?;
+    admin
+        .batch_execute(&recovery_local_config().attach_database_sql(&organization_b_database))
+        .await?;
+
+    let client_a = connect(port, &organization_a_database).await?;
+    let client_b = connect(port, &organization_b_database).await?;
+    client_a
+        .batch_execute("CREATE TABLE recovery_items (_id, organization_id, label);")
+        .await?;
+    client_b
+        .batch_execute("CREATE TABLE recovery_items (_id, organization_id, label);")
+        .await?;
+    let item_a = Uuid::now_v7();
+    let item_b = Uuid::now_v7();
+    client_a
+        .batch_execute(&format!(
+            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{item_a}', organization_id: UUID '{organization_a_id}', label: 'org-a-before' }}, {{ _id: UUID '{}', organization_id: UUID '{organization_a_id}', label: 'org-a-before-2' }};",
+            Uuid::now_v7()
+        ))
+        .await?;
+    client_b
+        .batch_execute(&format!(
+            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{item_b}', organization_id: UUID '{organization_b_id}', label: 'org-b-before' }}, {{ _id: UUID '{}', organization_id: UUID '{organization_b_id}', label: 'org-b-before-2' }};",
+            Uuid::now_v7()
+        ))
+        .await?;
+    let before_b = client_b
+        .query(
+            "SELECT CAST(_id AS VARCHAR) AS id FROM recovery_items ORDER BY _id ASC;",
+            &[],
+        )
+        .await?;
+    assert_eq!(before_b.len(), 2);
+    drop(client_a);
+    drop(client_b);
+    drop(admin);
+    // Let the primary catalog block and both secondary databases flush their blocks.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+
+    remove_recovery_container();
+    recovery_volume_operation(
+        "rm -rf /data/recovery/org_b_log.backup && cp -a /data/recovery/org_b_log /data/recovery/org_b_log.backup && rm -rf /data/recovery/org_b_log",
+    )?;
+    eprintln!("XF-4 recovery phase: org_b log backed up and removed");
+
+    start_recovery_node(None)?;
+    let failure_logs = wait_recovery_failure(Duration::from_secs(45)).await?;
+    assert!(
+        failure_logs.contains(&organization_b_database)
+            || failure_logs.contains("log state")
+            || failure_logs.contains("out-of-sync"),
+        "startup failure logs did not identify the org_b log problem:\n{failure_logs}"
+    );
+    eprintln!("XF-4 recovery phase: startup without skip failed as expected");
+    remove_recovery_container();
+
+    start_recovery_node(Some(&organization_b_database))?;
+    wait_recovery_ready(Duration::from_secs(45)).await?;
+    eprintln!("XF-4 recovery phase: node ready with XTDB_SKIP_DBS");
+    let admin = connect(port, "xtdb").await?;
+    let client_a = connect(port, &organization_a_database).await?;
+    let rows_a = client_a
+        .query(
+            "SELECT CAST(label AS VARCHAR) AS label FROM recovery_items ORDER BY _id ASC;",
+            &[],
+        )
+        .await?;
+    assert_eq!(rows_a.len(), 2);
+    client_a
+        .batch_execute(&format!(
+            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_a_id}', label: 'org-a-during-skip' }};",
+            Uuid::now_v7()
+        ))
+        .await?;
+    let dormant_connect = connect(port, &organization_b_database).await;
+    assert!(
+        dormant_connect.is_err(),
+        "dormant organization_b must not accept connections while skipped"
+    );
+    let cross_query = admin
+        .query(
+            &format!("SELECT CAST(_id AS VARCHAR) AS id FROM {organization_b_database}.public.recovery_items;"),
+            &[],
+        )
+        .await;
+    assert!(
+        cross_query.is_err(),
+        "dormant organization_b must be excluded from cross-database queries"
+    );
+    drop(client_a);
+    drop(admin);
+    remove_recovery_container();
+
+    recovery_volume_operation(
+        "rm -rf /data/recovery/org_b_log && mv /data/recovery/org_b_log.backup /data/recovery/org_b_log",
+    )?;
+    eprintln!("XF-4 recovery phase: org_b log restored");
+    start_recovery_node(None)?;
+    wait_recovery_ready(Duration::from_secs(45)).await?;
+    eprintln!("XF-4 recovery phase: node ready after removing XTDB_SKIP_DBS");
+    let client_a = connect(port, &organization_a_database).await?;
+    let client_b = connect(port, &organization_b_database).await?;
+    let rows_a_after = client_a
+        .query(
+            "SELECT CAST(label AS VARCHAR) AS label FROM recovery_items ORDER BY _id ASC;",
+            &[],
+        )
+        .await?;
+    assert_eq!(rows_a_after.len(), 3);
+    let rows_b_after = client_b
+        .query(
+            "SELECT CAST(label AS VARCHAR) AS label FROM recovery_items ORDER BY _id ASC;",
+            &[],
+        )
+        .await?;
+    assert_eq!(rows_b_after.len(), 2);
+    client_b
+        .batch_execute(&format!(
+            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_b_id}', label: 'org-b-recovered' }};",
+            Uuid::now_v7()
+        ))
+        .await?;
+    let rows_b_recovered = client_b
+        .query(
+            "SELECT CAST(label AS VARCHAR) AS label FROM recovery_items ORDER BY _id ASC;",
+            &[],
+        )
+        .await?;
+    assert_eq!(rows_b_recovered.len(), 3);
+    drop(client_a);
+    drop(client_b);
+
+    remove_recovery_container();
+    remove_recovery_volume();
+    let _ = filer_delete_prefix(&organization_a_prefix).await;
+
+    eprintln!(
+        "XF-4 XTDB_SKIP_DBS: startup_without_skip=failed_as_expected skip_ready=ok org_a_writable=ok org_b_dormant=ok restore_log_and_restart=ok org_a_rows=3 org_b_rows=3 topics_cleanup=task_trap"
+    );
     Ok(())
 }
