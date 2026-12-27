@@ -14,6 +14,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detected changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      dev_stack: ${{ steps.filter.outputs.dev_stack }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check whether the dev stack changed
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] || [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "dev_stack=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- deploy mise-tasks/dev mise.toml fnox.toml .github/workflows/ci.yml; then
+            echo "dev_stack=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "dev_stack=true" >> "$GITHUB_OUTPUT"
+          fi
+
   checks:
     name: Checks (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -31,6 +60,9 @@ jobs:
 
   compose:
     name: Dev stack health (ubuntu-latest)
+    # Only when the stack definition changes; expand this list when services gain integration tests.
+    needs: changes
+    if: needs.changes.outputs.dev_stack == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
