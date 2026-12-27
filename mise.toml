@@ -1,0 +1,17 @@
+min_version = "2026.12.19"
+
+[settings]
+lockfile_platforms = ["macos-arm64", "linux-x64", "linux-arm64", "windows-x64"]
+
+[tools]
+# Stable toolchain pinned in rust-toolchain.toml; nightly is used only for xfeat-web WASM.
+rust = ["1.100.1", "nightly-2026-12-20"]
+zig = "0.17.1"
+"aqua:WebAssembly/binaryen" = "133" # provides wasm-opt
+protoc = "37.1"
+"cargo:sqlx-cli" = "0.9.1"
+cargo-deny = "0.22.3"
+fnox = "1.55.0"
+
+[env]
+RUST_BACKTRACE = "1"
