@@ -7,6 +7,7 @@ Index of the English project documentation (technical specification v1, revision
 - [Glossary and naming rules](glossary.md) — canonical full identifiers, `UserId` vs `OrganizationMemberId`, forbidden abbreviations
 - [Architecture overview](architecture/overview.md) — product scope, deployment profiles, components, protocols, NFRs
 - [Issue workflow](process/issue-workflow.md) — `XF-<N>` identifiers, milestones, labels, docs/issue synchronization
+- [Disaster Recovery Runbook](process/dr-runbook.md) — coordinated backup/restore, external Erasure Ledger replay, WORM perimeter and organization purge teardown
 
 ## Architecture
 

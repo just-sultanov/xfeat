@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Block-0 tasks `XF-1` and `XF-2` are complete: `mise`/`fnox` toolchains, the dev stack, naming lint and CI are configured, and the Cargo workspace contains the `crates/xfeat-xtdb` spike prototype. Follow `README.md` for `mise run setup`, `mise run check`, `mise run rust:check`, `mise run lint:naming`, `mise run xtdb:spike` and `mise run dev:up`; do not invent commands that do not exist.
+Block-0 tasks `XF-1` and `XF-2` are complete: `mise`/`fnox` toolchains, the dev stack, naming lint and CI are configured, and the Cargo workspace contains the `crates/xfeat-xtdb` and `crates/xfeat-store` spike prototypes. Follow `README.md` for `mise run setup`, `mise run check`, `mise run rust:check`, `mise run lint:naming`, `mise run xtdb:spike`, `mise run store:spike` and `mise run dev:up`; do not invent commands that do not exist.
 
 Entry points: `README.md`, `docs/README.md`, `docs/architecture/overview.md`.
 
