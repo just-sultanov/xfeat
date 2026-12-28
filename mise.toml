@@ -50,6 +50,10 @@ run = "hk validate"
 description = "Install the git hooks"
 run = "hk install --mise"
 
+[tasks."mise:fmt"]
+description = "Format mise configuration"
+run = "mise fmt"
+
 [tasks."mise:lint"]
 description = "Check mise configuration formatting"
 run = "mise fmt --check"
@@ -78,6 +82,10 @@ run = "git ls-files -z --cached --others --exclude-standard 'mise-tasks/**' | xa
 description = "Scan the full git history for secrets"
 run = "betterleaks git . -c .betterleaks.toml --redact --no-banner"
 
+[tasks."apm:install"]
+description = "Update the APM lockfile and materialize skills and agents"
+run = "apm install"
+
 [tasks."apm:sync"]
 description = "Materialize the locked APM skills and agents"
 run = "apm install --frozen"
@@ -88,17 +96,45 @@ description = "Verify APM lockfile, drift and content integrity"
 depends = ["apm:sync"]
 run = "apm audit --ci"
 
+[tasks."fnox:check"]
+description = "Validate fnox configuration"
+run = "fnox check --all"
+
+[tasks."dev:config"]
+description = "Validate the dev Compose model with fnox variables"
+run = "fnox exec -- docker compose -f deploy/docker-compose.dev.yml config --quiet"
+
+[tasks."rust:fmt"]
+description = "Format Rust sources"
+run = "cargo fmt --all"
+
+[tasks."rust:fmt:check"]
+description = "Check Rust formatting"
+run = "cargo fmt --all -- --check"
+
+[tasks."rust:clippy"]
+description = "Run Clippy on the workspace with warnings denied"
+run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+
+[tasks."rust:test"]
+description = "Run Rust library unit tests"
+run = "cargo test --locked --workspace --lib"
+
+[tasks."rust:build"]
+description = "Build the Rust workspace"
+run = "cargo build --locked --workspace"
+
 [tasks."rust:check"]
 description = "Check Rust formatting, lints and library unit tests"
-run = [
-  "cargo fmt --all -- --check",
-  "cargo clippy --workspace --all-targets -- -D warnings",
-  "cargo test --workspace --lib",
-]
+run = ["mise run rust:fmt:check", "mise run rust:clippy", "mise run rust:test"]
 
 [tasks.fmt]
-description = "Format Markdown and JSON"
-run = "git ls-files -z --cached --others --exclude-standard '*.md' '*.json' | xargs -0 prettier --write"
+description = "Format Markdown, JSON, Rust and mise configuration"
+run = [
+  "mise run mise:fmt",
+  "mise run rust:fmt",
+  "git ls-files -z --cached --others --exclude-standard '*.md' '*.json' | xargs -0 prettier --write",
+]
 
 [tasks.lint]
 description = "Run every lint check"
