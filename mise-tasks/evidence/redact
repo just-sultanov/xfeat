@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+#MISE description="Redact local repository, home and host paths from spike evidence logs"
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+escape_sed() {
+  printf '%s' "$1" | sed 's/[][\\.^$*+?(){}#|]/\\&/g'
+}
+
+repo_root_escaped="$(escape_sed "$repo_root")"
+repo_name="${repo_root##*/}"
+repo_name_escaped="$(escape_sed "$repo_name")"
+
+redact_args=(
+  -E
+  -e "s#${repo_root_escaped}([^[:alnum:]_-]|$)#<repo>\\1#g"
+  -e "s#/(home|Users)/[^/[:space:]]+(/[^/[:space:]]+)*/${repo_name_escaped}([^[:alnum:]_-]|$)#<repo>\\3#g"
+  -e "s#~/[^/[:space:]]+(/[^/[:space:]]+)*/${repo_name_escaped}([^[:alnum:]_-]|$)#<repo>\\2#g"
+  -e 's#/(home|Users)/[^/[:space:]]+#<home>#g'
+)
+
+home_dir="${HOME:-}"
+if [ -n "$home_dir" ] && [ "${repo_root#"$home_dir"/}" != "$repo_root" ]; then
+  repo_relative="${repo_root#"$home_dir"/}"
+  repo_relative_escaped="$(escape_sed "$repo_relative")"
+  redact_args+=(-e "s#~/${repo_relative_escaped}([^[:alnum:]_-]|$)#<repo>\\1#g")
+fi
+
+host_name="$(hostname 2>/dev/null || true)"
+if [ -n "$host_name" ] && [ "$host_name" != "localhost" ]; then
+  host_escaped="$(escape_sed "$host_name")"
+  redact_args+=(-e "s#${host_escaped}#<host>#g")
+  host_short="${host_name%%.*}"
+  if [ -n "$host_short" ] && [ "$host_short" != "$host_name" ] && [ "${#host_short}" -ge 4 ]; then
+    host_short_escaped="$(escape_sed "$host_short")"
+    redact_args+=(-e "s#${host_short_escaped}#<host>#g")
+  fi
+fi
+
+if [ "${1:-}" = "--" ]; then
+  shift
+fi
+
+if [ "$#" -eq 0 ]; then
+  sed "${redact_args[@]}"
+  exit 0
+fi
+
+for file in "$@"; do
+  if [ ! -f "$file" ]; then
+    echo "evidence:redact: file not found: $file" >&2
+    exit 1
+  fi
+  temporary="$(mktemp "${TMPDIR:-/tmp}/xfeat-redact.XXXXXX")"
+  sed "${redact_args[@]}" "$file" >"$temporary"
+  cat "$temporary" >"$file"
+  rm -f "$temporary"
+  echo "evidence:redact: redacted $file"
+done

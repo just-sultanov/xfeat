@@ -3,6 +3,9 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
+redact="$repo_root/mise-tasks/evidence/redact"
+
+main() {
 cd "$repo_root"
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
@@ -106,3 +109,6 @@ export XFEAT_SANDBOX_SPIKE_WORK_DIR="$workdir"
 
 cargo test -p xfeat-sandbox --lib
 cargo test -p xfeat-sandbox --test spike -- --ignored --test-threads=1 --nocapture
+}
+
+main "$@" 2>&1 | "$redact"
