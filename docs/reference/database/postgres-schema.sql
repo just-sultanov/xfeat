@@ -1398,6 +1398,26 @@ BEGIN
 END;
 $$;
 
+-- XF-19: one-time startup bootstrap token issuance (CLI `xfeat-server init-owner`).
+CREATE FUNCTION create_local_bootstrap_token(p_token_sha256 TEXT, p_expires_at TIMESTAMPTZ)
+RETURNS VOID LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF p_token_sha256 !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'local bootstrap token hash must be 64 lowercase hex characters' USING ERRCODE = '22023';
+    END IF;
+    IF p_expires_at <= now() OR p_expires_at > now() + interval '30 minutes' THEN
+        RAISE EXCEPTION 'local bootstrap token expiry must be in the future and at most 30 minutes' USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('xfeat_local_bootstrap'));
+    IF EXISTS (SELECT 1 FROM users WHERE oidc_issuer = 'local') THEN
+        RAISE EXCEPTION 'Local owner already initialized' USING ERRCODE = '42501';
+    END IF;
+    DELETE FROM local_bootstrap_tokens WHERE consumed_at IS NULL OR expires_at <= now();
+    INSERT INTO local_bootstrap_tokens (token_sha256, expires_at)
+    VALUES (p_token_sha256, p_expires_at);
+END;
+$$;
+
 CREATE FUNCTION resolve_local_user_credentials(p_login TEXT)
 RETURNS TABLE (user_id UUID, password_hash TEXT)
 LANGUAGE sql STRICT SECURITY DEFINER SET search_path = pg_catalog, public AS $$
@@ -1405,6 +1425,59 @@ LANGUAGE sql STRICT SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     FROM users u
     JOIN local_user_credentials c ON c.user_id = u.id
     WHERE u.oidc_issuer = 'local' AND u.oidc_subject = lower(btrim(p_login)) AND NOT u.is_disabled;
+$$;
+
+-- XF-19: credentials of the signed current user for POST /v1/auth/local/password.
+CREATE FUNCTION get_current_local_user_credentials()
+RETURNS TABLE (user_id UUID, login TEXT, password_hash TEXT)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_user_id UUID := app.tenant_user_id();
+    v_login TEXT;
+    v_password_hash TEXT;
+BEGIN
+    IF NOT app.tenant_context_is_valid()
+       OR v_user_id IS NULL
+       OR app.tenant_principal() IS DISTINCT FROM 'interactive_user' THEN
+        RAISE EXCEPTION 'a valid signed TenantTx user principal is required' USING ERRCODE = '42501';
+    END IF;
+    SELECT u.oidc_subject, c.password_hash INTO v_login, v_password_hash
+    FROM users u
+    JOIN local_user_credentials c ON c.user_id = u.id
+    WHERE u.id = v_user_id AND u.oidc_issuer = 'local' AND NOT u.is_disabled;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Local credentials not found for user' USING ERRCODE = '42501';
+    END IF;
+    RETURN QUERY SELECT v_user_id, v_login, v_password_hash;
+END;
+$$;
+
+-- XF-19: administrative CLI `xfeat-server reset-password <login>`.
+CREATE FUNCTION reset_local_user_password(p_login TEXT, p_new_password_hash TEXT)
+RETURNS UUID LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+DECLARE
+    v_login TEXT := lower(btrim(p_login));
+    v_user_id UUID;
+BEGIN
+    IF p_login IS NULL OR v_login = '' OR p_new_password_hash IS NULL OR p_new_password_hash = '' THEN
+        RAISE EXCEPTION 'Login and password hash must not be empty' USING ERRCODE = '22023';
+    END IF;
+    PERFORM pg_advisory_xact_lock(hashtext('xfeat_local_password:' || v_login));
+    SELECT u.id INTO v_user_id
+    FROM users u
+    JOIN local_user_credentials c ON c.user_id = u.id
+    WHERE u.oidc_issuer = 'local' AND u.oidc_subject = v_login
+    FOR UPDATE OF u, c;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Local credentials not found for login' USING ERRCODE = '42501';
+    END IF;
+    UPDATE local_user_credentials SET password_hash = p_new_password_hash WHERE user_id = v_user_id;
+    DELETE FROM bff_sessions WHERE user_id = v_user_id;
+    UPDATE user_device_tokens
+    SET revoked_at = now()
+    WHERE user_id = v_user_id AND revoked_at IS NULL;
+    RETURN v_user_id;
+END;
 $$;
 
 CREATE FUNCTION create_local_user_for_invitation(
@@ -1478,6 +1551,18 @@ BEGIN
     IF v_user_id IS NULL THEN
         RAISE EXCEPTION 'a valid signed TenantTx context with user principal is required' USING ERRCODE = '42501';
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM users WHERE id = v_user_id AND NOT is_disabled) THEN
+        RAISE EXCEPTION 'User is disabled or not found' USING ERRCODE = '42501';
+    END IF;
+    IF p_id IS NULL OR p_token_sha256 IS NULL OR p_token_sha256 !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'invalid device token id or hash' USING ERRCODE = '22023';
+    END IF;
+    IF p_label IS NULL OR btrim(p_label) = '' OR char_length(p_label) > 128 THEN
+        RAISE EXCEPTION 'device token label must be 1..128 characters' USING ERRCODE = '22023';
+    END IF;
+    IF p_expires_at IS NOT NULL AND p_expires_at <= now() THEN
+        RAISE EXCEPTION 'device token expiry must be in the future' USING ERRCODE = '22023';
+    END IF;
     INSERT INTO user_device_tokens (id, token_sha256, user_id, label, expires_at)
     VALUES (p_id, p_token_sha256, v_user_id, p_label, p_expires_at);
     RETURN p_id;
@@ -1487,11 +1572,15 @@ $$;
 CREATE FUNCTION list_user_device_tokens()
 RETURNS TABLE (id UUID, label TEXT, expires_at TIMESTAMPTZ, last_used_at TIMESTAMPTZ, revoked_at TIMESTAMPTZ, created_at TIMESTAMPTZ)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+#variable_conflict use_column
 DECLARE
     v_user_id UUID := app.tenant_user_id();
 BEGIN
     IF v_user_id IS NULL THEN
         RAISE EXCEPTION 'a valid signed TenantTx context with user principal is required' USING ERRCODE = '42501';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM users WHERE id = v_user_id AND NOT is_disabled) THEN
+        RAISE EXCEPTION 'User is disabled or not found' USING ERRCODE = '42501';
     END IF;
     RETURN QUERY
     SELECT t.id, t.label, t.expires_at, t.last_used_at, t.revoked_at, t.created_at
@@ -1507,8 +1596,56 @@ BEGIN
     IF v_user_id IS NULL THEN
         RAISE EXCEPTION 'a valid signed TenantTx context with user principal is required' USING ERRCODE = '42501';
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM users WHERE id = v_user_id AND NOT is_disabled) THEN
+        RAISE EXCEPTION 'User is disabled or not found' USING ERRCODE = '42501';
+    END IF;
     UPDATE user_device_tokens SET revoked_at = now()
     WHERE id = p_token_id AND user_id = v_user_id AND revoked_at IS NULL;
+    RETURN FOUND;
+END;
+$$;
+
+
+-- XF-19: narrow SECURITY DEFINER session rotation/deletion (xfeat_app has no SELECT on bff_sessions).
+CREATE FUNCTION rotate_bff_session(
+    p_old_session_id_sha256 TEXT,
+    p_new_session_id_sha256 TEXT,
+    p_refresh_token_enc BYTEA,
+    p_refresh_token_nonce BYTEA,
+    p_key_version INT,
+    p_expires_at TIMESTAMPTZ
+) RETURNS BOOLEAN LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF p_old_session_id_sha256 IS NULL OR p_new_session_id_sha256 IS NULL
+       OR p_old_session_id_sha256 !~ '^[0-9a-f]{64}$'
+       OR p_new_session_id_sha256 !~ '^[0-9a-f]{64}$'
+       OR p_old_session_id_sha256 = p_new_session_id_sha256
+       OR p_key_version IS NULL OR p_key_version < 1
+       OR p_expires_at IS NULL OR p_expires_at <= now() THEN
+        RAISE EXCEPTION 'invalid BFF session rotation parameters' USING ERRCODE = '22023';
+    END IF;
+    IF p_refresh_token_enc IS NOT NULL AND p_refresh_token_nonce IS NOT NULL AND octet_length(p_refresh_token_nonce) <> 12 THEN
+        RAISE EXCEPTION 'refresh token nonce must be 12 bytes' USING ERRCODE = '22023';
+    END IF;
+    UPDATE bff_sessions
+    SET session_id_sha256 = p_new_session_id_sha256,
+        refresh_token_enc = p_refresh_token_enc,
+        refresh_token_nonce = p_refresh_token_nonce,
+        key_version = p_key_version,
+        expires_at = p_expires_at,
+        last_seen_at = now()
+    WHERE session_id_sha256 = p_old_session_id_sha256 AND expires_at > now();
+    RETURN FOUND;
+END;
+$$;
+
+CREATE FUNCTION delete_bff_session(p_session_id_sha256 TEXT)
+RETURNS BOOLEAN LANGUAGE plpgsql STRICT SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF p_session_id_sha256 !~ '^[0-9a-f]{64}$' THEN
+        RAISE EXCEPTION 'invalid BFF session hash' USING ERRCODE = '22023';
+    END IF;
+    DELETE FROM bff_sessions WHERE session_id_sha256 = p_session_id_sha256;
     RETURN FOUND;
 END;
 $$;
@@ -2162,7 +2299,10 @@ GRANT EXECUTE ON FUNCTION
     runtime_isolation_tier(TEXT), isolation_tier_rank(TEXT), immutable_text_array_to_string(TEXT[], TEXT),
     resolve_or_create_user_by_oidc(TEXT, TEXT, UUID),
     consume_local_bootstrap_and_create_owner(TEXT, UUID, TEXT, TEXT),
+    create_local_bootstrap_token(TEXT, TIMESTAMPTZ),
     resolve_local_user_credentials(TEXT),
+    get_current_local_user_credentials(),
+    reset_local_user_password(TEXT, TEXT),
     create_local_user_for_invitation(TEXT, UUID, TEXT, TEXT),
     update_local_user_password(TEXT, TEXT),
     authenticate_device_token(TEXT),
@@ -2170,6 +2310,8 @@ GRANT EXECUTE ON FUNCTION
     list_user_device_tokens(),
     revoke_user_device_token(UUID),
     get_active_bff_session(TEXT),
+    rotate_bff_session(TEXT, TEXT, BYTEA, BYTEA, INT, TIMESTAMPTZ),
+    delete_bff_session(TEXT),
     resolve_join_token_organization(TEXT),
     resolve_inbound_webhook_organization(TEXT),
     resolve_invitation_token_organization(TEXT),

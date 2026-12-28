@@ -8,15 +8,26 @@
 //! gate, `/readyz` + `/metrics`, and leader-gated background loops including
 //! `WormAuditExporter`.
 
+pub mod auth;
 pub mod background;
 pub mod http;
 pub mod leader;
 pub mod metrics;
 pub mod projector;
 pub mod reconciler;
+pub mod run_jwt;
 pub mod stale_read;
 pub mod worm_audit;
 
+pub use auth::{
+    AuthError, AuthFuture, AuthMethod, AuthMode, AuthProvider, AuthRateLimiter, AuthServerHandle,
+    AuthService, AuthServiceConfig, AuthenticatedIdentity, BffCallbackRequest, BffLoginStart,
+    BffSessionRecord, DeviceTokenIssueRequest, IssuedDeviceTokenResponse, LocalAuthProvider,
+    LogoutResponse, OidcAuthProvider, OidcClaims, OidcConfig, PasswordChangeResponse,
+    ProviderRefresh, ProviderSession, RateLimitPolicy, RefreshResponse, SessionConfig,
+    SessionIssued, SessionMaterial, SessionResponse, WsTicketResponse, auth_router,
+    spawn_auth_server,
+};
 pub use background::{BackgroundError, BackgroundRuntime, BackgroundRuntimeHandle};
 pub use http::{HttpError, HttpServerHandle, spawn_http_server};
 pub use leader::{
@@ -35,6 +46,10 @@ pub use reconciler::{
     DailyReconcileReport, DailyReconcilerReport, RECONCILER_DAILY_INTERVAL,
     RECONCILER_DAILY_SECTION_TXS, RECONCILER_INTERVAL, RECONCILER_WINDOW, ReconcileMismatch,
     Reconciler, ReconcilerConfig, ReconcilerReport, WindowReconcileCheck,
+};
+pub use run_jwt::{
+    RUN_SCOPED_JWT_ALGORITHM, RUN_SCOPED_JWT_AUDIENCE, RUN_SCOPED_JWT_ISSUER, RunJwtError,
+    RunScopedJwtClaims, RunScopedJwtKeyRing, VerifiedRunScopedJwt, intersect_permissions,
 };
 pub use stale_read::{
     DEFAULT_STALE_READ_TIMEOUT, MAX_STALE_READ_TIMEOUT, STALE_READ_RETRY_AFTER_SECONDS,
