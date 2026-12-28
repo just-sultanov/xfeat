@@ -53,7 +53,7 @@ cargo test -p xfeat-secrets --lib
 cargo test -p xfeat-secrets --test egress_spike -- --ignored --test-threads=1 --nocapture
 ```
 
-The implementation lives in [`crates/xfeat-secrets`](../../crates/xfeat-secrets): `src/dns.rs` (strict `is_global` filter and IP pinning), `src/tls.rs` (rustls client with hostname/certificate validation), `src/proxy.rs` (`base_url_rewrite` Secretless Proxy), `src/mitm.rs` (optional `ephemeral_ca_mitm`), and `tests/egress_spike.rs` (DoD integration tests). The full redacted run log is committed at [`docs/spikes/evidence/XF-6/spike-run.log`](evidence/XF-6/spike-run.log).
+The implementation lives in [`crates/xfeat-secrets`](../../crates/xfeat-secrets): `src/dns.rs` (strict `is_global` filter and IP pinning), `src/tls.rs` (rustls client with hostname/certificate validation), `src/proxy.rs` (`base_url_rewrite` Secretless Proxy), `src/mitm.rs` (optional `ephemeral_ca_mitm`), and `tests/egress_spike.rs` (DoD integration tests).
 
 ## Evidence
 

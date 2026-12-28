@@ -8,7 +8,7 @@ redact="$repo_root/mise-tasks/evidence/redact"
 main() {
 cd "$repo_root"
 
-evidence_dir="$repo_root/docs/spikes/evidence/XF-10"
+evidence_dir="$repo_root/target/xf10-web/evidence"
 log="$evidence_dir/ui-spike.log"
 mkdir -p "$evidence_dir"
 : > "$log"

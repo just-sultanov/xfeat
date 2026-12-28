@@ -53,7 +53,7 @@ cargo test -p xfeat-store --test spike organization_purge_and_async_detach -- --
 cargo test -p xfeat-store --test spike backup_restore_erasure_ledger_replay -- --ignored --exact --nocapture
 ```
 
-Full stdout/stderr of the clean run is committed at [`docs/spikes/evidence/XF-9/spike-run.log`](evidence/XF-9/spike-run.log). The operational procedure is in the [Disaster Recovery Runbook](../process/dr-runbook.md).
+The key output excerpts are below and the run is reproducible with `mise run store:spike`. The operational procedure is in the [Disaster Recovery Runbook](../process/dr-runbook.md).
 
 ## Evidence
 

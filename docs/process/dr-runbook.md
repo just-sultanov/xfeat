@@ -1,6 +1,6 @@
 # Disaster Recovery Runbook
 
-Operational procedure for coordinated backup and restore of the XFeat stores, the external Erasure Ledger replay, organization purge teardown, and the WORM audit perimeter. Validated on the pinned stack by the Block 0 spike [`XF-9`](../spikes/XF-9.md).
+Operational procedure for coordinated backup and restore of the XFeat stores, the external Erasure Ledger replay, organization purge teardown, and the WORM audit perimeter. Validated on the pinned stack by the reproducible `mise run store:spike` drill.
 
 ## Backup and restore perimeter
 
@@ -34,7 +34,7 @@ The external Erasure Ledger and the WORM audit bucket are outside the restorable
 Do not open user traffic until every step below completes and verification passes.
 
 1. **Restore the data object store (SeaweedFS `xfeat-blobs` and `xfeat-xtdb`)** to `T_s3 >= T_xtdb`. Verify bucket object listings and object checksums.
-2. **Restore Kafka and XTDB `2.2.1`** from the backed-up log topics and `xfeat-xtdb` storage to `T_xtdb`. Verify `/healthz/ready`, that the primary `xtdb` database and expected `organization_<uuid_with_underscores>` databases attach, and that queries return the expected snapshot. If the XTDB log and Arrow blocks disagree, reindex from the log before opening traffic; `XTDB_SKIP_DBS` is only a scoped recovery tool for a failed per-organization log (see [`XF-4`](../spikes/XF-4.md)), not a general restore bypass.
+2. **Restore Kafka and XTDB `2.2.1`** from the backed-up log topics and `xfeat-xtdb` storage to `T_xtdb`. Verify `/healthz/ready`, that the primary `xtdb` database and expected `organization_<uuid_with_underscores>` databases attach, and that queries return the expected snapshot. If the XTDB log and Arrow blocks disagree, reindex from the log before opening traffic; `XTDB_SKIP_DBS` is only a scoped recovery tool for a failed per-organization log (see the `XTDB_SKIP_DBS` procedure), not a general restore bypass.
 3. **Restore PostgreSQL `19` by PITR** from the base backup and WAL archive to `T_pg >= T_xtdb` (`recovery_target_time`, `recovery_target_action = 'promote'`). Verify `pg_is_in_recovery() = false`, `organizations`, `secrets`, `budgets`, `subject_s3_keys`, projections and the PITR target probe row. Confirm the WAL archive used for recovery contains only WAL through the chosen target, not later erase transactions.
 4. **Read and replay the external Erasure Ledger** from the live independent WORM bucket before opening traffic:
    - List segment objects under `organizations/<organization_id>/erasure/segments/`; ignore the `.sig.json` sidecars in the event list and fetch each sidecar with its segment.
@@ -72,4 +72,4 @@ Use the signed `organization_purge` service principal through the reference Post
 
 ## Validation
 
-The reproducible drill is `mise run store:spike` (see [`XF-9`](../spikes/XF-9.md)). It validates Object Lock behavior and signed segment verification, organization purge with async `DETACH` teardown and neighbor isolation, and a full `ERASE` → old backup restore → external ledger replay with PITR, crypto-shredding and no resurrection. Run `mise run fmt` and `mise run check` after editing this runbook.
+The reproducible drill is `mise run store:spike`. It validates Object Lock behavior and signed segment verification, organization purge with async `DETACH` teardown and neighbor isolation, and a full `ERASE` → old backup restore → external ledger replay with PITR, crypto-shredding and no resurrection. Run `mise run fmt` and `mise run check` after editing this runbook.

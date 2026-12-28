@@ -59,7 +59,7 @@ The implementation lives in:
 - [`crates/xfeat-worker`](../../crates/xfeat-worker): `src/pause.rs` (worker ordering, per-subject encryption/decryption, compensation, observer seam), `src/control_plane.rs` (XTDB/PG prototypes for `PauseRunForHuman`, approval resume, `ClaimRun`, `PrepareRunContext`, Projector fallback, active lease verification), `src/gvisor.rs` (real gVisor sandbox driver over the per-sandbox host Unix socket), `guest/xf8_session.c` (guest session helper), `tests/pause_resume_spike.rs`, `tests/fixtures/xtdb-xf8.yaml`;
 - [`mise-tasks/runtime/spike`](../../mise-tasks/runtime/spike) — pinned stack and reproduction task.
 
-The full redacted run log is committed at [`docs/spikes/evidence/XF-8/spike-run.log`](evidence/XF-8/spike-run.log).
+The key output excerpts are below; the run is reproducible with `mise run runtime:spike`.
 
 ## Evidence
 

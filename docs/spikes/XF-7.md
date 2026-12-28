@@ -66,7 +66,7 @@ The implementation lives in:
 - [`crates/xfeat-git/tests/gateway_spike.rs`](../../crates/xfeat-git/tests/gateway_spike.rs), [`crates/xfeat-git/tests/sandbox_spike.rs`](../../crates/xfeat-git/tests/sandbox_spike.rs) and [`crates/xfeat-secrets/tests/ssh_signing_spike.rs`](../../crates/xfeat-secrets/tests/ssh_signing_spike.rs);
 - [`crates/xfeat-git/guest/xf7_vsock_client.c`](../../crates/xfeat-git/guest/xf7_vsock_client.c) and `xf7_vsock_bridge.c` (static musl helpers for the Kata `vsock` transport).
 
-The full redacted run log is committed at [`docs/spikes/evidence/XF-7/spike-run.log`](evidence/XF-7/spike-run.log).
+The key output excerpts are below; the run is reproducible with `mise run git:spike`.
 
 ## Evidence
 

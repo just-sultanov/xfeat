@@ -582,7 +582,7 @@ CREATE INDEX idx_run_leases_node ON run_leases (organization_id, node_id);
 
 CREATE TABLE sync_watermarks (
     organization_id       UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
-    last_observed_tx_id   BIGINT NOT NULL DEFAULT -1, -- last fully read/enumerated XTDB tx; -1 is below the first xt.txs._id (which starts at 0, verified in XF-4)
+    last_observed_tx_id   BIGINT NOT NULL DEFAULT -1, -- last fully read/enumerated XTDB tx; -1 is below the first xt.txs._id (which starts at 0, verified on XTDB 2.2.1)
     last_applied_tx_id    BIGINT NOT NULL DEFAULT -1, -- only the contiguous prefix of tx fully applied in PG; -1 until tx 0 is applied
     blocked_at_tx_id      BIGINT,                    -- first unresolved poison transaction; NULL if the prefix is intact
     last_system_from      TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01T00:00:00Z',
