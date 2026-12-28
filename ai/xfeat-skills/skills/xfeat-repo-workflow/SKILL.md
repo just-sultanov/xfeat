@@ -7,7 +7,7 @@ description: Use when working on, editing, reviewing, or starting any task in th
 
 ## Orient before changing anything
 
-1. Check the current repository state (`git status`, root listing). `XF-1` bootstrapped the toolchain, dev stack, naming lint and CI, and `XF-2` added the first crate `crates/xfeat-xtdb` with the `xtdb:spike` task. Use `mise run setup`, `mise run check`, `mise run rust:check`, `mise run lint:naming`, `mise run xtdb:spike`, `mise run store:spike` and `mise run dev:up`; do not run or invent commands that do not exist.
+1. Check the current repository state (`git status`, root listing). `XF-1` bootstrapped the toolchain, dev stack, naming lint and CI, and `XF-2` added the first crate `crates/xfeat-xtdb` with the `xtdb:spike` task. Use `mise run setup`, `mise run check`, `mise run rust:check`, `mise run lint:naming`, `mise run xtdb:spike`, `mise run store:spike`, `mise run sandbox:spike` and `mise run dev:up`; do not run or invent commands that do not exist.
 2. Read the relevant sources instead of guessing:
    - `AGENTS.md` — compact repository guidance.
    - `docs/README.md` and `docs/architecture/overview.md` — entry points.
