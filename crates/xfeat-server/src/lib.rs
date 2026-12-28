@@ -2,12 +2,44 @@
 
 //! XFeat Control Plane library core.
 //!
-//! `XF-17` provides the idempotent `WormAuditExporter` and its signed segment /
-//! hash-chain verifier. Scheduling under `leader_leases` and the other
-//! background loops are wired by `XF-18`.
+//! `XF-18` provides the unified `leader_leases` controller and epoch fencing,
+//! the base two-step `Projector` with an extensible handler registry and
+//! dead-letter quarantine, the base `Reconciler`, the `X-Min-Tx-Id` stale-read
+//! gate, `/readyz` + `/metrics`, and leader-gated background loops including
+//! `WormAuditExporter`.
 
+pub mod background;
+pub mod http;
+pub mod leader;
+pub mod metrics;
+pub mod projector;
+pub mod reconciler;
+pub mod stale_read;
 pub mod worm_audit;
 
+pub use background::{BackgroundError, BackgroundRuntime, BackgroundRuntimeHandle};
+pub use http::{HttpError, HttpServerHandle, spawn_http_server};
+pub use leader::{
+    LEADER_LEASE_HEARTBEAT_INTERVAL, LEADER_LEASE_NAME, LEADER_LEASE_TTL, LeaderError, LeaderFence,
+    LeaderLease, LeaderLeaseController, verify_leader_epoch,
+};
+pub use metrics::Metrics;
+pub use projector::{
+    DomainEventRecord, HandlerError, HandlerFuture, HandlerOutcome, HandlerRegistry,
+    OrgProjectionReport, PROJECTOR_BATCH_MAX_RETRIES, PROJECTOR_EVENT_MAX_ATTEMPTS,
+    PROJECTOR_ORG_CONCURRENCY, PROJECTOR_POLL_INTERVAL, PROJECTOR_STATEMENT_TIMEOUT_MS,
+    PROJECTOR_TX_BATCH_LIMIT, ProjectionHandler, Projector, ProjectorConfig, ProjectorCycleReport,
+    ProjectorError, is_serialization_failure,
+};
+pub use reconciler::{
+    DailyReconcileReport, DailyReconcilerReport, RECONCILER_DAILY_INTERVAL,
+    RECONCILER_DAILY_SECTION_TXS, RECONCILER_INTERVAL, RECONCILER_WINDOW, ReconcileMismatch,
+    Reconciler, ReconcilerConfig, ReconcilerReport, WindowReconcileCheck,
+};
+pub use stale_read::{
+    DEFAULT_STALE_READ_TIMEOUT, MAX_STALE_READ_TIMEOUT, STALE_READ_RETRY_AFTER_SECONDS,
+    STALE_READ_TIMEOUT_HTTP_STATUS, StaleReadError, StaleReadOutcome, WatermarkGate,
+};
 pub use worm_audit::{
     AUDIT_CHAIN_SCHEMA_VERSION, AUDIT_GENESIS_HASH, AUDIT_SEGMENT_MAX_EVENTS, AUDIT_WORM_BUCKET,
     AuditChainEvent, AuditChainRecord, AuditError, AuditExportPass, AuditExportReport,

@@ -29,7 +29,11 @@ impl fmt::Display for XtdbError {
             }
             Self::Config(reason) => write!(formatter, "XTDB configuration error: {reason}"),
             Self::Pool(reason) => write!(formatter, "XTDB connection pool error: {reason}"),
-            Self::Postgres(error) => write!(formatter, "XTDB pgwire error: {error}"),
+            Self::Postgres(error) => write!(
+                formatter,
+                "XTDB pgwire error: {}",
+                xtdb_error_message(error)
+            ),
             Self::Provisioning(reason) => write!(formatter, "XTDB provisioning error: {reason}"),
             Self::AssertConflict(reason) => write!(formatter, "XTDB assertion conflict: {reason}"),
             Self::Validation(reason) => {
