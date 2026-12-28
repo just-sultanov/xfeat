@@ -1,0 +1,655 @@
+//! Router and shared helpers for the `XF-21` domain REST surface.
+
+pub mod agents_tasks;
+pub mod organizations;
+pub mod projects;
+pub mod runs;
+
+use std::net::SocketAddr;
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use hmac::{Hmac, KeyInit, Mac};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use sha2::Sha256;
+use sqlx::PgConnection;
+use uuid::Uuid;
+use xfeat_core::{OrganizationId, UserId};
+use xfeat_pg::{TenantPrincipal, TenantTx};
+use xfeat_xtdb::{AuditEventInput, DomainEventInput, XtdbClient, XtdbError, XtdbTenantRouter};
+
+use crate::auth::AuthError;
+use crate::auth_context::{AuthContext, list_user_organizations};
+use crate::iam::IamService;
+use crate::iam::http::{
+    MutationStart, OrganizationView, begin_tenant_mutation, fetch_organization_summary,
+    idempotency_key, load_context, map_db_error, parse_json, parse_organization_id, reply_response,
+};
+use crate::idempotency::{
+    DEFAULT_IDEMPOTENCY_TTL, HttpReply, IdempotentDomainOutcome, IdempotentOutcome,
+    begin_bootstrap_pg_idempotency, build_domain_idempotency_request, execute_domain_idempotent,
+    validate_idempotency_key,
+};
+
+const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
+
+pub fn domain_router(service: IamService) -> Router {
+    Router::new()
+        .route(
+            "/v1/organizations",
+            post(organizations::bootstrap_organization).get(organizations::list_organizations),
+        )
+        .route(
+            "/v1/organizations/{organization_id}",
+            get(organizations::get_organization).patch(crate::iam::http::update_organization),
+        )
+        .route(
+            "/v1/organizations/{organization_id}/children",
+            post(organizations::create_child_organization)
+                .get(organizations::list_child_organizations),
+        )
+        .route(
+            "/v1/organizations/{organization_id}/policy-floor",
+            patch(organizations::update_child_policy_floor),
+        )
+        .route(
+            "/v1/organizations/{organization_id}/invitations",
+            post(crate::iam::http::create_invitation)
+                .get(organizations::list_invitations)
+                .delete(organizations::delete_invitation),
+        )
+        .route(
+            "/v1/invitations/{token}/accept",
+            post(organizations::accept_invitation),
+        )
+        .route(
+            "/v1/projects",
+            post(projects::create_project).get(projects::list_projects),
+        )
+        .route(
+            "/v1/projects/{project_id}",
+            get(projects::get_project)
+                .patch(projects::update_project)
+                .delete(projects::delete_project),
+        )
+        .route(
+            "/v1/projects/{project_id}/effective-policy",
+            get(projects::get_project_effective_policy),
+        )
+        .route(
+            "/v1/teams",
+            post(projects::create_team).get(projects::list_teams),
+        )
+        .route(
+            "/v1/teams/{team_id}",
+            get(projects::get_team).patch(projects::update_team),
+        )
+        .route(
+            "/v1/teams/{team_id}/members",
+            get(projects::list_team_members)
+                .post(projects::add_team_member)
+                .delete(projects::remove_team_member),
+        )
+        .route(
+            "/v1/agents",
+            post(agents_tasks::create_agent).get(agents_tasks::list_agents),
+        )
+        .route(
+            "/v1/agents/{agent_id}",
+            get(agents_tasks::get_agent)
+                .patch(agents_tasks::update_agent)
+                .delete(agents_tasks::delete_agent),
+        )
+        .route(
+            "/v1/tasks",
+            post(agents_tasks::create_task).get(agents_tasks::list_tasks),
+        )
+        .route(
+            "/v1/tasks/{task_id}",
+            get(agents_tasks::get_task)
+                .patch(agents_tasks::update_task)
+                .delete(agents_tasks::delete_task),
+        )
+        .route(
+            "/v1/tasks/{task_id}/dependencies",
+            post(agents_tasks::add_task_dependency),
+        )
+        .route(
+            "/v1/tasks/{task_id}/dependencies/{blocked_by_task_id}",
+            delete(agents_tasks::remove_task_dependency),
+        )
+        .route(
+            "/v1/tasks/{task_id}/runs",
+            post(runs::create_task_run).get(runs::list_task_runs),
+        )
+        .route("/v1/runs", get(runs::list_runs))
+        .route("/v1/runs/{run_id}", get(runs::get_run))
+        .route("/v1/runs/{run_id}/cancel", post(runs::cancel_run))
+        .route("/v1/runs/{run_id}/replay", post(runs::replay_run))
+        .route("/v1/runs/{run_id}/manifest", get(runs::get_run_manifest))
+        .route("/v1/audit-events", get(runs::list_audit_events))
+        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
+        .with_state(service.clone())
+        .layer(middleware::from_fn_with_state(
+            service,
+            domain_min_tx_id_middleware,
+        ))
+}
+
+async fn domain_min_tx_id_middleware(
+    State(service): State<IamService>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    crate::iam::http::min_tx_id_middleware(State(service), request, next).await
+}
+
+pub(super) fn parse_json_body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
+    parse_json(bytes)
+}
+
+pub(super) fn idempotency_key_header(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
+    idempotency_key(headers)
+}
+
+pub(super) fn parse_org_uuid(uuid: Uuid) -> Result<OrganizationId, AuthError> {
+    parse_organization_id(uuid)
+}
+
+pub(super) fn map_sql_error(error: sqlx::Error) -> AuthError {
+    map_db_error(error)
+}
+
+pub(super) fn validate_slug(value: &str) -> Result<String, AuthError> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 100 {
+        return Err(AuthError::validation("slug must be 1..=100 characters"));
+    }
+    if value.chars().any(|character| {
+        !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+    }) {
+        return Err(AuthError::validation(
+            "slug may contain only ASCII letters, digits, '.', '_' and '-'",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+pub(super) fn validate_display_name(value: &str) -> Result<String, AuthError> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 200 {
+        return Err(AuthError::validation(
+            "display_name must be 1..=200 characters",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+pub(super) fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+pub(super) fn uuid_literal(value: Uuid) -> String {
+    format!("UUID '{value}'")
+}
+
+pub(super) fn optional_uuid_literal(value: Option<Uuid>) -> String {
+    value
+        .map(uuid_literal)
+        .unwrap_or_else(|| "NULL".to_string())
+}
+
+pub(super) fn hex_encode(bytes: &[u8]) -> String {
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
+}
+
+pub(super) fn audit_ip_hmac(service: &IamService, peer: &SocketAddr) -> String {
+    let ip = peer.ip().to_string();
+    let key = service.audit_ip_hmac_key;
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(&key) else {
+        return "hmac-sha256:invalid-key".to_string();
+    };
+    mac.update(ip.as_bytes());
+    format!("hmac-sha256:{}", hex_encode(&mac.finalize().into_bytes()))
+}
+
+pub(super) fn map_xtdb_error(error: XtdbError) -> AuthError {
+    match error {
+        XtdbError::DagCycle => AuthError::new(
+            422,
+            "DAG_CYCLE",
+            "the task dependency would create a DAG cycle",
+        ),
+        XtdbError::NotFound(reason) => AuthError::new(404, "NOT_FOUND", reason),
+        XtdbError::Validation(reason) => AuthError::validation(reason),
+        XtdbError::AssertConflict(_) => AuthError::conflict(
+            "RESOURCE_CONFLICT",
+            "the XTDB mutation conflicted with concurrent state",
+        ),
+        XtdbError::SqlValidation { reason, .. } => {
+            AuthError::internal(format!("XTDB SQL validation failed: {reason}"))
+        }
+        other => AuthError::unavailable(other.to_string()),
+    }
+}
+
+pub(super) async fn xtdb_client_for(
+    service: &IamService,
+    organization_id: Uuid,
+) -> Result<XtdbClient, AuthError> {
+    let router: &XtdbTenantRouter = service.xtdb.as_ref().ok_or_else(|| {
+        AuthError::unavailable("XTDB tenant router is not configured on this server")
+    })?;
+    match router.client_for(organization_id).await {
+        Ok(client) => Ok(client),
+        Err(XtdbError::Config(_)) => {
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT xtdb_cluster_id, xtdb_database_name FROM organizations WHERE id = $1::UUID",
+            )
+            .bind(organization_id)
+            .fetch_optional(service.pools.admin())
+            .await
+            .map_err(map_sql_error)?;
+            let Some((cluster_id, database_name)) = row else {
+                return Err(AuthError::not_found("organization not found"));
+            };
+            router
+                .register_organization(organization_id, &cluster_id, &database_name)
+                .map_err(map_xtdb_error)?;
+            router
+                .client_for(organization_id)
+                .await
+                .map_err(map_xtdb_error)
+        }
+        Err(error) => Err(map_xtdb_error(error)),
+    }
+}
+
+pub(super) async fn load_context_snapshot(
+    service: &IamService,
+    user_id: UserId,
+    organization_id: OrganizationId,
+) -> Result<AuthContext, AuthError> {
+    let mut tx = service
+        .pools
+        .begin_tenant_tx(
+            organization_id,
+            TenantPrincipal::InteractiveUser(user_id),
+            &service.signer,
+        )
+        .await?;
+    let ctx = load_context(&mut tx, user_id, organization_id).await?;
+    tx.rollback().await?;
+    Ok(ctx)
+}
+
+pub(super) async fn load_org_snapshot(
+    service: &IamService,
+    user_id: UserId,
+    organization_id: OrganizationId,
+) -> Result<(AuthContext, OrganizationView), AuthError> {
+    let mut tx = service
+        .pools
+        .begin_tenant_tx(
+            organization_id,
+            TenantPrincipal::InteractiveUser(user_id),
+            &service.signer,
+        )
+        .await?;
+    let ctx = load_context(&mut tx, user_id, organization_id).await?;
+    let summary = fetch_organization_summary(tx.connection()).await?;
+    tx.rollback().await?;
+    Ok((ctx, summary))
+}
+
+pub(super) async fn resolve_single_organization(
+    service: &IamService,
+    user_id: UserId,
+    requested: Option<Uuid>,
+) -> Result<OrganizationId, AuthError> {
+    if let Some(uuid) = requested {
+        return parse_organization_id(uuid);
+    }
+    let organizations = list_user_organizations(&service.pools, &service.signer, user_id).await?;
+    match organizations.as_slice() {
+        [only] => Ok(only.organization_id),
+        [] => Err(AuthError::forbidden(
+            "NOT_ORGANIZATION_MEMBER",
+            "the authenticated user has no organization memberships",
+        )),
+        _ => Err(AuthError::validation(
+            "organization_id is required when the user belongs to multiple organizations",
+        )),
+    }
+}
+
+pub(crate) async fn find_record_organization(
+    service: &IamService,
+    user_id: UserId,
+    table: &str,
+    record_id: Uuid,
+) -> Result<Option<(OrganizationId, XtdbClient)>, AuthError> {
+    for entry in list_user_organizations(&service.pools, &service.signer, user_id).await? {
+        let Ok(client) = xtdb_client_for(service, entry.organization_id.as_uuid()).await else {
+            continue;
+        };
+        let sql = format!("SELECT CAST(_id AS VARCHAR) AS id FROM {table} WHERE _id = $1::UUID");
+        let rows = match client.query(&sql, &[&record_id.to_string()]).await {
+            Ok(rows) => rows,
+            Err(XtdbError::Postgres(_)) => continue,
+            Err(error) => return Err(map_xtdb_error(error)),
+        };
+        if !rows.is_empty() {
+            return Ok(Some((entry.organization_id, client)));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn json_response(
+    status: u16,
+    body: Value,
+    replayed: bool,
+    tx_id: Option<i64>,
+) -> Response {
+    let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = if status_code == StatusCode::NO_CONTENT {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (status_code, Json(body)).into_response()
+    };
+    if replayed {
+        response.headers_mut().insert(
+            HeaderName::from_static("idempotency-replayed"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    if let Some(tx_id) = tx_id
+        && let Ok(value) = HeaderValue::from_str(&tx_id.to_string())
+    {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-tx-id"), value);
+    }
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+pub(super) fn bootstrap_replay_response(reply: HttpReply, replayed: bool) -> Response {
+    json_response(reply.status, reply.body, replayed, None)
+}
+
+pub(super) fn response_for_tenant_mutation(reply: HttpReply, replayed: bool) -> Response {
+    let mut response = reply_response(IdempotentOutcome::Executed(reply));
+    if replayed {
+        response.headers_mut().insert(
+            HeaderName::from_static("idempotency-replayed"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    response
+}
+
+pub(super) fn row_text(row: &tokio_postgres::Row, column: &str) -> Result<String, AuthError> {
+    row.try_get::<_, String>(column)
+        .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))
+}
+
+pub(super) fn row_opt_text(
+    row: &tokio_postgres::Row,
+    column: &str,
+) -> Result<Option<String>, AuthError> {
+    row.try_get::<_, Option<String>>(column)
+        .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))
+}
+
+pub(super) fn row_i64(row: &tokio_postgres::Row, column: &str) -> Result<i64, AuthError> {
+    row.try_get::<_, i64>(column)
+        .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))
+}
+
+pub(super) fn parse_uuid_text(text: &str, field: &str) -> Result<Uuid, AuthError> {
+    Uuid::parse_str(text)
+        .map_err(|error| AuthError::internal(format!("invalid {field} UUID '{text}': {error}")))
+}
+
+pub(super) fn parse_optional_uuid_text(
+    text: Option<String>,
+    field: &str,
+) -> Result<Option<Uuid>, AuthError> {
+    text.map(|text| parse_uuid_text(&text, field)).transpose()
+}
+
+pub(super) fn parse_optional_i64_text(
+    text: Option<String>,
+    field: &str,
+) -> Result<Option<i64>, AuthError> {
+    text.map(|text| {
+        text.parse::<i64>().map_err(|error| {
+            AuthError::internal(format!("invalid {field} integer '{text}': {error}"))
+        })
+    })
+    .transpose()
+}
+
+pub(super) fn parse_bool_text(text: &str, field: &str) -> Result<bool, AuthError> {
+    match text {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(AuthError::internal(format!(
+            "invalid {field} boolean '{text}'"
+        ))),
+    }
+}
+
+pub(super) fn parse_json_text(text: &str, field: &str) -> Result<Value, AuthError> {
+    serde_json::from_str(text)
+        .map_err(|error| AuthError::internal(format!("invalid {field} JSON: {error}")))
+}
+
+pub(super) fn parse_json_or_null(text: Option<String>, field: &str) -> Result<Value, AuthError> {
+    match text {
+        Some(text) if !text.is_empty() && text != "null" => parse_json_text(&text, field),
+        _ => Ok(Value::Null),
+    }
+}
+
+pub(super) fn sandbox_policy_from_json(
+    value: &Value,
+    field: &str,
+) -> Result<xfeat_core::SandboxPolicy, AuthError> {
+    serde_json::from_value(value.clone()).map_err(|error| {
+        AuthError::validation(format!("{field} is not a valid SandboxPolicy: {error}"))
+    })
+}
+
+pub(super) fn organization_sandbox_policy(
+    policy_json: &Value,
+) -> Result<xfeat_core::SandboxPolicy, AuthError> {
+    match policy_json.get("sandbox_policy") {
+        Some(value) => sandbox_policy_from_json(value, "organizations.policy_json.sandbox_policy"),
+        None => Ok(xfeat_core::SandboxPolicy::default()),
+    }
+}
+
+pub(super) fn policy_floor(
+    parent_policy_floor_json: &Value,
+) -> Result<xfeat_core::SandboxPolicy, AuthError> {
+    sandbox_policy_from_json(parent_policy_floor_json, "parent_policy_floor_json")
+}
+
+pub(super) fn map_policy_error(error: xfeat_core::AppError) -> AuthError {
+    AuthError::new(
+        error.http_status(),
+        error.code().to_string(),
+        error.message().to_string(),
+    )
+}
+
+pub(super) fn idempotency_ttl_chrono(service: &IamService) -> Result<chrono::Duration, AuthError> {
+    chrono::Duration::from_std(if service.idempotency_ttl.is_zero() {
+        DEFAULT_IDEMPOTENCY_TTL
+    } else {
+        service.idempotency_ttl
+    })
+    .map_err(|error| AuthError::validation(format!("invalid idempotency TTL: {error}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_domain_mutation_http(
+    service: &IamService,
+    client: &XtdbClient,
+    organization_id: Uuid,
+    actor_organization_member_id: Uuid,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    request_body: &[u8],
+    entity_type: &str,
+    entity_id: Uuid,
+    response_status: u16,
+    response_body: &Value,
+    conflict_code: &str,
+    conflict_message: &str,
+    domain_sql: String,
+    domain_events: Vec<DomainEventInput>,
+    audit_events: Vec<AuditEventInput>,
+) -> Result<Response, AuthError> {
+    let response_json = serde_json::to_string(response_body)?;
+    let key = idempotency_key_header(headers)?;
+    if let Some(key) = key.as_deref() {
+        validate_idempotency_key(key)?;
+        let expires_at = Utc::now() + idempotency_ttl_chrono(service)?;
+        let request = build_domain_idempotency_request(
+            format!("member:{actor_organization_member_id}"),
+            method,
+            path,
+            key,
+            request_body,
+            entity_type,
+            entity_id,
+            response_status,
+            response_json,
+            expires_at,
+        );
+        let outcome = match execute_domain_idempotent(
+            client,
+            organization_id,
+            &request,
+            &domain_sql,
+            &domain_events,
+            &audit_events,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(XtdbError::AssertConflict(_)) => {
+                return Err(AuthError::conflict(conflict_code, conflict_message));
+            }
+            Err(error) => return Err(map_xtdb_error(error)),
+        };
+        return match outcome {
+            IdempotentDomainOutcome::Committed {
+                tx_id,
+                status,
+                body_json,
+            } => {
+                let body: Value = serde_json::from_str(&body_json).unwrap_or_else(|_| Value::Null);
+                Ok(json_response(status, body, false, Some(tx_id)))
+            }
+            IdempotentDomainOutcome::Replayed { status, body_json } => {
+                let body: Value = serde_json::from_str(&body_json).unwrap_or_else(|_| Value::Null);
+                Ok(json_response(status, body, true, None))
+            }
+            IdempotentDomainOutcome::Conflict409 => Err(AuthError::conflict(
+                "IDEMPOTENCY_KEY_MISMATCH",
+                "Idempotency-Key was reused with a different request body",
+            )),
+        };
+    }
+    let tx_id = match xfeat_xtdb::execute_domain_operation(
+        client,
+        organization_id,
+        &domain_sql,
+        &domain_events,
+        &audit_events,
+    )
+    .await
+    {
+        Ok(tx_id) => tx_id,
+        Err(XtdbError::AssertConflict(_)) => {
+            return Err(AuthError::conflict(conflict_code, conflict_message));
+        }
+        Err(error) => return Err(map_xtdb_error(error)),
+    };
+    Ok(json_response(
+        response_status,
+        response_body.clone(),
+        false,
+        Some(tx_id),
+    ))
+}
+
+pub(super) async fn begin_tenant_pg_mutation(
+    service: &IamService,
+    identity_user_id: UserId,
+    organization_id: OrganizationId,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<MutationStart, AuthError> {
+    begin_tenant_mutation(
+        service,
+        identity_user_id,
+        organization_id,
+        method,
+        path,
+        headers,
+        body,
+    )
+    .await
+}
+
+pub(super) async fn finish_tenant_pg_mutation(
+    tx: &mut TenantTx,
+    pending: &Option<crate::idempotency::PendingTenantIdempotency>,
+    reply: &HttpReply,
+) -> Result<(), AuthError> {
+    crate::idempotency::finish_tenant_pg_idempotency(tx, pending, reply).await
+}
+
+// Re-exported for handlers that build a `TenantTx` directly.
+pub(super) async fn begin_bootstrap_idempotency_for_tx(
+    connection: &mut PgConnection,
+    principal_id: &str,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    request_body: &[u8],
+) -> Result<crate::idempotency::BootstrapIdempotencyStart, AuthError> {
+    begin_bootstrap_pg_idempotency(
+        connection,
+        principal_id,
+        method,
+        path,
+        key,
+        request_body,
+        DEFAULT_IDEMPOTENCY_TTL,
+    )
+    .await
+}

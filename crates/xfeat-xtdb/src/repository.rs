@@ -380,6 +380,33 @@ pub async fn execute_domain_mutation(
     }
 }
 
+/// Atomic domain operation without a transactional idempotency record.
+/// Use this for callers that did not supply an `Idempotency-Key`; it still
+/// records mandatory `domain_events` and append-only `audit_events` and
+/// returns the committed `tx_id` (`X-Tx-Id`).
+pub async fn execute_domain_operation(
+    client: &XtdbClient,
+    organization_id: Uuid,
+    domain_sql: &str,
+    domain_events: &[DomainEventInput],
+    audit_events: &[AuditEventInput],
+) -> Result<i64, XtdbError> {
+    let pieces = build_transaction(
+        organization_id,
+        domain_sql,
+        None,
+        domain_events,
+        audit_events,
+    )?;
+    match client.batch_execute(&pieces.transaction_sql).await {
+        Ok(()) => lookup_tx_id(client, pieces.request_id).await,
+        Err(XtdbError::Postgres(error)) if is_assert_failed(&error) => {
+            Err(XtdbError::AssertConflict(xtdb_error_message(&error)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunTransitionRequest {
     pub organization_id: Uuid,
@@ -729,6 +756,390 @@ pub async fn add_task_dependency(
             }
             Err(XtdbError::Postgres(error)) if is_assert_failed(&error) => {
                 conflicts = conflicts.saturating_add(1);
+                if attempts >= MAX_DAG_CAS_ATTEMPTS {
+                    return Err(XtdbError::AssertConflict(format!(
+                        "dag_versions CAS did not converge after {attempts} attempts: {}",
+                        xtdb_error_message(&error)
+                    )));
+                }
+                retry = retry.saturating_add(1);
+                let seed = Uuid::from_u128(
+                    (request.task_id.as_u128()) ^ ((request.blocked_by_task_id.as_u128()) << 1),
+                );
+                tokio::time::sleep(jittered_backoff(seed, retry)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotentTaskDependencyOutcome {
+    Committed {
+        tx_id: i64,
+        resulting_version: i64,
+        attempts: u32,
+        conflicts: u32,
+    },
+    AlreadyExists {
+        version: i64,
+    },
+    Replayed {
+        status: i32,
+        body_json: String,
+    },
+    Conflict409,
+}
+
+async fn replay_idempotency(
+    client: &XtdbClient,
+    organization_id: Uuid,
+    idempotency: &IdempotencyRequest,
+) -> Result<Option<IdempotentTaskDependencyOutcome>, XtdbError> {
+    let record_id = idempotency.record_id(organization_id);
+    let Some((stored_hash, status, body_json)) =
+        lookup_idempotency_record(client, &record_id).await?
+    else {
+        return Ok(None);
+    };
+    if stored_hash != idempotency.request_hash {
+        return Ok(Some(IdempotentTaskDependencyOutcome::Conflict409));
+    }
+    Ok(Some(IdempotentTaskDependencyOutcome::Replayed {
+        status,
+        body_json,
+    }))
+}
+
+/// Idempotent variant of `add_task_dependency`: the `idempotency_records`
+/// row is written in the same XTDB transaction as the DAG edge and version
+/// CAS. Replays return the stored response and a different request hash
+/// returns `Conflict409`.
+pub async fn add_task_dependency_idempotent(
+    client: &XtdbClient,
+    request: &TaskDependencyRequest,
+    idempotency: &IdempotencyRequest,
+) -> Result<IdempotentTaskDependencyOutcome, XtdbError> {
+    if let Some(outcome) = replay_idempotency(client, request.organization_id, idempotency).await? {
+        return Ok(outcome);
+    }
+    let scope_id = format!("project:{}", request.project_id);
+    let new_edge = Edge {
+        task_id: request.task_id,
+        blocked_by_task_id: request.blocked_by_task_id,
+    };
+    let mut attempts = 0_u32;
+    let mut conflicts = 0_u32;
+    let mut retry = 0_u32;
+    loop {
+        let (version, edges) = read_dag_snapshot(client, &scope_id, request.project_id).await?;
+        if edges.contains(&new_edge) {
+            return Ok(IdempotentTaskDependencyOutcome::AlreadyExists { version });
+        }
+        if has_reverse_path(&edges, request.task_id, request.blocked_by_task_id) {
+            return Err(XtdbError::DagCycle);
+        }
+        attempts = attempts.saturating_add(1);
+        let edge_id = format!("{}:{}", request.task_id, request.blocked_by_task_id);
+        let domain_sql = format!(
+            "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}::BIGINT), 'dag version conflict'; \
+             INSERT INTO task_dependencies RECORDS {{ _id: {}, organization_id: {}, project_id: {}, task_id: {}, blocked_by_task_id: {} }}; \
+             UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
+            sql_literal(&scope_id),
+            version,
+            sql_literal(&edge_id),
+            uuid_literal(request.organization_id),
+            uuid_literal(request.project_id),
+            uuid_literal(request.task_id),
+            uuid_literal(request.blocked_by_task_id),
+            sql_literal(&scope_id),
+        );
+        let payload_json = serde_json::json!({
+            "project_id": request.project_id.to_string(),
+            "task_id": request.task_id.to_string(),
+            "blocked_by_task_id": request.blocked_by_task_id.to_string(),
+            "resulting_version": version + 1,
+        })
+        .to_string();
+        let metadata_json = serde_json::json!({
+            "project_id": request.project_id.to_string(),
+            "blocked_by_task_id": request.blocked_by_task_id.to_string(),
+        })
+        .to_string();
+        let domain_events = vec![DomainEventInput::for_organization_member(
+            "task",
+            request.task_id,
+            "task.dependency_added",
+            request.actor_organization_member_id,
+            payload_json,
+        )];
+        let audit_events = vec![AuditEventInput::allow(
+            request.actor_organization_member_id,
+            "task.dependency_added",
+            "task",
+            request.task_id,
+            request.client_ip_hmac.clone(),
+            metadata_json,
+        )];
+        let record_id = idempotency.record_id(request.organization_id);
+        let pieces = build_transaction(
+            request.organization_id,
+            &domain_sql,
+            Some((&record_id, idempotency)),
+            &domain_events,
+            &audit_events,
+        )?;
+        match client.batch_execute(&pieces.transaction_sql).await {
+            Ok(()) => {
+                let tx_id = lookup_tx_id(client, pieces.request_id).await?;
+                return Ok(IdempotentTaskDependencyOutcome::Committed {
+                    tx_id,
+                    resulting_version: version + 1,
+                    attempts,
+                    conflicts,
+                });
+            }
+            Err(XtdbError::Postgres(error)) if is_assert_failed(&error) => {
+                if let Some(outcome) =
+                    replay_idempotency(client, request.organization_id, idempotency).await?
+                {
+                    return Ok(outcome);
+                }
+                conflicts = conflicts.saturating_add(1);
+                if attempts >= MAX_DAG_CAS_ATTEMPTS {
+                    return Err(XtdbError::AssertConflict(format!(
+                        "dag_versions CAS did not converge after {attempts} attempts: {}",
+                        xtdb_error_message(&error)
+                    )));
+                }
+                retry = retry.saturating_add(1);
+                let seed = Uuid::from_u128(
+                    (request.task_id.as_u128()) ^ ((request.blocked_by_task_id.as_u128()) << 1),
+                );
+                tokio::time::sleep(jittered_backoff(seed, retry)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDependencyRemovalRequest {
+    pub organization_id: Uuid,
+    pub actor_organization_member_id: Uuid,
+    pub client_ip_hmac: String,
+    pub project_id: Uuid,
+    pub task_id: Uuid,
+    pub blocked_by_task_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskDependencyRemovalOutcome {
+    Removed { tx_id: i64, resulting_version: i64 },
+    NotFound,
+}
+
+/// Removes a task dependency with optimistic CAS on the project scope's
+/// `dag_versions` row and records mandatory events in the same transaction.
+pub async fn remove_task_dependency(
+    client: &XtdbClient,
+    request: &TaskDependencyRemovalRequest,
+) -> Result<TaskDependencyRemovalOutcome, XtdbError> {
+    let scope_id = format!("project:{}", request.project_id);
+    let edge_id = format!("{}:{}", request.task_id, request.blocked_by_task_id);
+    let mut attempts = 0_u32;
+    let mut retry = 0_u32;
+    loop {
+        let (version, edges) = read_dag_snapshot(client, &scope_id, request.project_id).await?;
+        let edge = Edge {
+            task_id: request.task_id,
+            blocked_by_task_id: request.blocked_by_task_id,
+        };
+        if !edges.contains(&edge) {
+            return Ok(TaskDependencyRemovalOutcome::NotFound);
+        }
+        attempts = attempts.saturating_add(1);
+        let domain_sql = format!(
+            "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}::BIGINT), 'dag version conflict'; \
+             ASSERT EXISTS (SELECT 1 FROM task_dependencies WHERE _id = {}), 'dependency not found'; \
+             DELETE FROM task_dependencies WHERE _id = {}; \
+             UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
+            sql_literal(&scope_id),
+            version,
+            sql_literal(&edge_id),
+            sql_literal(&edge_id),
+            sql_literal(&scope_id),
+        );
+        let payload_json = serde_json::json!({
+            "project_id": request.project_id.to_string(),
+            "task_id": request.task_id.to_string(),
+            "blocked_by_task_id": request.blocked_by_task_id.to_string(),
+            "resulting_version": version + 1,
+        })
+        .to_string();
+        let metadata_json = serde_json::json!({
+            "project_id": request.project_id.to_string(),
+            "blocked_by_task_id": request.blocked_by_task_id.to_string(),
+        })
+        .to_string();
+        let domain_events = vec![DomainEventInput::for_organization_member(
+            "task",
+            request.task_id,
+            "task.dependency_removed",
+            request.actor_organization_member_id,
+            payload_json,
+        )];
+        let audit_events = vec![AuditEventInput::allow(
+            request.actor_organization_member_id,
+            "task.dependency_removed",
+            "task",
+            request.task_id,
+            request.client_ip_hmac.clone(),
+            metadata_json,
+        )];
+        let pieces = build_transaction(
+            request.organization_id,
+            &domain_sql,
+            None,
+            &domain_events,
+            &audit_events,
+        )?;
+        match client.batch_execute(&pieces.transaction_sql).await {
+            Ok(()) => {
+                let tx_id = lookup_tx_id(client, pieces.request_id).await?;
+                return Ok(TaskDependencyRemovalOutcome::Removed {
+                    tx_id,
+                    resulting_version: version + 1,
+                });
+            }
+            Err(XtdbError::Postgres(error)) if is_assert_failed(&error) => {
+                if attempts >= MAX_DAG_CAS_ATTEMPTS {
+                    return Err(XtdbError::AssertConflict(format!(
+                        "dag_versions CAS did not converge after {attempts} attempts: {}",
+                        xtdb_error_message(&error)
+                    )));
+                }
+                retry = retry.saturating_add(1);
+                let seed = Uuid::from_u128(
+                    (request.task_id.as_u128()) ^ ((request.blocked_by_task_id.as_u128()) << 1),
+                );
+                tokio::time::sleep(jittered_backoff(seed, retry)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotentTaskDependencyRemovalOutcome {
+    Removed { tx_id: i64, resulting_version: i64 },
+    NotFound,
+    Replayed { status: i32, body_json: String },
+    Conflict409,
+}
+
+async fn removal_replay(
+    client: &XtdbClient,
+    organization_id: Uuid,
+    idempotency: &IdempotencyRequest,
+) -> Result<Option<IdempotentTaskDependencyRemovalOutcome>, XtdbError> {
+    let record_id = idempotency.record_id(organization_id);
+    let Some((stored_hash, status, body_json)) =
+        lookup_idempotency_record(client, &record_id).await?
+    else {
+        return Ok(None);
+    };
+    if stored_hash != idempotency.request_hash {
+        return Ok(Some(IdempotentTaskDependencyRemovalOutcome::Conflict409));
+    }
+    Ok(Some(IdempotentTaskDependencyRemovalOutcome::Replayed {
+        status,
+        body_json,
+    }))
+}
+
+pub async fn remove_task_dependency_idempotent(
+    client: &XtdbClient,
+    request: &TaskDependencyRemovalRequest,
+    idempotency: &IdempotencyRequest,
+) -> Result<IdempotentTaskDependencyRemovalOutcome, XtdbError> {
+    if let Some(outcome) = removal_replay(client, request.organization_id, idempotency).await? {
+        return Ok(outcome);
+    }
+    let scope_id = format!("project:{}", request.project_id);
+    let edge_id = format!("{}:{}", request.task_id, request.blocked_by_task_id);
+    let mut attempts = 0_u32;
+    let mut retry = 0_u32;
+    loop {
+        let (version, edges) = read_dag_snapshot(client, &scope_id, request.project_id).await?;
+        let edge = Edge {
+            task_id: request.task_id,
+            blocked_by_task_id: request.blocked_by_task_id,
+        };
+        if !edges.contains(&edge) {
+            return Ok(IdempotentTaskDependencyRemovalOutcome::NotFound);
+        }
+        attempts = attempts.saturating_add(1);
+        let domain_sql = format!(
+            "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}::BIGINT), 'dag version conflict'; \
+             ASSERT EXISTS (SELECT 1 FROM task_dependencies WHERE _id = {}), 'dependency not found'; \
+             DELETE FROM task_dependencies WHERE _id = {}; \
+             UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
+            sql_literal(&scope_id),
+            version,
+            sql_literal(&edge_id),
+            sql_literal(&edge_id),
+            sql_literal(&scope_id),
+        );
+        let payload_json = serde_json::json!({
+            "project_id": request.project_id.to_string(),
+            "task_id": request.task_id.to_string(),
+            "blocked_by_task_id": request.blocked_by_task_id.to_string(),
+            "resulting_version": version + 1,
+        })
+        .to_string();
+        let metadata_json = serde_json::json!({
+            "project_id": request.project_id.to_string(),
+            "blocked_by_task_id": request.blocked_by_task_id.to_string(),
+        })
+        .to_string();
+        let domain_events = vec![DomainEventInput::for_organization_member(
+            "task",
+            request.task_id,
+            "task.dependency_removed",
+            request.actor_organization_member_id,
+            payload_json,
+        )];
+        let audit_events = vec![AuditEventInput::allow(
+            request.actor_organization_member_id,
+            "task.dependency_removed",
+            "task",
+            request.task_id,
+            request.client_ip_hmac.clone(),
+            metadata_json,
+        )];
+        let record_id = idempotency.record_id(request.organization_id);
+        let pieces = build_transaction(
+            request.organization_id,
+            &domain_sql,
+            Some((&record_id, idempotency)),
+            &domain_events,
+            &audit_events,
+        )?;
+        match client.batch_execute(&pieces.transaction_sql).await {
+            Ok(()) => {
+                let tx_id = lookup_tx_id(client, pieces.request_id).await?;
+                return Ok(IdempotentTaskDependencyRemovalOutcome::Removed {
+                    tx_id,
+                    resulting_version: version + 1,
+                });
+            }
+            Err(XtdbError::Postgres(error)) if is_assert_failed(&error) => {
+                if let Some(outcome) =
+                    removal_replay(client, request.organization_id, idempotency).await?
+                {
+                    return Ok(outcome);
+                }
                 if attempts >= MAX_DAG_CAS_ATTEMPTS {
                     return Err(XtdbError::AssertConflict(format!(
                         "dag_versions CAS did not converge after {attempts} attempts: {}",

@@ -363,13 +363,45 @@ async fn local_login(
 async fn local_accept_invitation(
     State(service): State<AuthService>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     payload: Result<Json<LocalAcceptInvitationRequest>, JsonRejection>,
 ) -> Result<Response, AuthError> {
     let Json(payload) = payload.map_err(reject_json)?;
-    let issued = service
-        .local_accept_invitation(&peer_ip(peer), &payload.token, &payload.password)
+    let idempotency_key = headers
+        .get("Idempotency-Key")
+        .map(|value| {
+            value
+                .to_str()
+                .map(str::to_string)
+                .map_err(|_| AuthError::validation("Idempotency-Key header is not valid ASCII"))
+        })
+        .transpose()?;
+    let outcome = service
+        .local_accept_invitation(
+            &peer_ip(peer),
+            &payload.token,
+            &payload.password,
+            idempotency_key.as_deref(),
+        )
         .await?;
-    Ok(session_response(&service, issued, StatusCode::OK))
+    match outcome {
+        super::service::LocalAcceptInvitationResult::Issued(issued) => {
+            Ok(session_response(&service, issued, StatusCode::OK))
+        }
+        super::service::LocalAcceptInvitationResult::Replayed(reply) => {
+            let status =
+                StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut response = (status, Json(reply.body)).into_response();
+            response.headers_mut().insert(
+                axum::http::HeaderName::from_static("idempotency-replayed"),
+                HeaderValue::from_static("true"),
+            );
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            Ok(response)
+        }
+    }
 }
 
 async fn local_password(

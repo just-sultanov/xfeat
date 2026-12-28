@@ -17,6 +17,7 @@ base64.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 ed25519-dalek.workspace = true
 getrandom.workspace = true
+hmac.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
 serde.workspace = true

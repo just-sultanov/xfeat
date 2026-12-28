@@ -17,9 +17,12 @@ pub use client::{
 pub use pgwire_router::{DatabaseAllowlist, PgwireRouter};
 pub use repository::{
     AuditEventInput, DomainEventInput, DomainMutationOutcome, DomainMutationRequest,
-    IdempotencyRequest, RunTransitionOutcome, RunTransitionRequest, TaskDependencyOutcome,
-    TaskDependencyRequest, add_task_dependency, execute_domain_mutation, idempotency_record_id,
-    lookup_idempotency_record, record_run_transition,
+    IdempotencyRequest, IdempotentTaskDependencyOutcome, IdempotentTaskDependencyRemovalOutcome,
+    RunTransitionOutcome, RunTransitionRequest, TaskDependencyOutcome,
+    TaskDependencyRemovalOutcome, TaskDependencyRemovalRequest, TaskDependencyRequest,
+    add_task_dependency, add_task_dependency_idempotent, execute_domain_mutation,
+    execute_domain_operation, idempotency_record_id, lookup_idempotency_record,
+    record_run_transition, remove_task_dependency, remove_task_dependency_idempotent,
 };
 pub use router::{
     AttachOutcome, IsolationMode, KafkaClusterSettings, LocalClusterSettings, LogBackend,

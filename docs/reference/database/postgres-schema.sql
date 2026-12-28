@@ -311,7 +311,8 @@ CREATE TABLE bff_sessions (
     key_version           INT NOT NULL DEFAULT 1,
     expires_at            TIMESTAMPTZ NOT NULL,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_seen_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+    last_seen_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    user_email            TEXT CHECK (user_email IS NULL OR user_email <> '') -- verified OIDC claim email or normalized local email login (XF-21)
 );
 CREATE INDEX idx_bff_sessions_expiry ON bff_sessions (expires_at);
 CREATE INDEX idx_bff_sessions_user ON bff_sessions (user_id);
@@ -1653,10 +1654,12 @@ $$;
 CREATE FUNCTION get_active_bff_session(p_session_id_sha256 TEXT)
 RETURNS TABLE (
     session_id_sha256 TEXT, user_id UUID, csrf_token_sha256 TEXT,
-    refresh_token_enc BYTEA, refresh_token_nonce BYTEA, key_version INT, expires_at TIMESTAMPTZ
+    refresh_token_enc BYTEA, refresh_token_nonce BYTEA, key_version INT,
+    expires_at TIMESTAMPTZ, user_email TEXT
 ) LANGUAGE sql STRICT SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     SELECT s.session_id_sha256, s.user_id, s.csrf_token_sha256,
-           s.refresh_token_enc, s.refresh_token_nonce, s.key_version, s.expires_at
+           s.refresh_token_enc, s.refresh_token_nonce, s.key_version,
+           s.expires_at, s.user_email
     FROM bff_sessions s
     JOIN users u ON u.id = s.user_id
     WHERE s.session_id_sha256 = p_session_id_sha256

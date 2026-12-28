@@ -11,6 +11,7 @@
 pub mod auth;
 pub mod auth_context;
 pub mod background;
+pub mod domain;
 pub mod http;
 pub mod iam;
 pub mod idempotency;
@@ -35,7 +36,10 @@ pub use auth_context::{
     AuthContext, OrganizationRole, ProjectRole, UserOrganizationEntry, list_user_organizations,
     resolve_project_organization, resolve_run_organization,
 };
-pub use iam::{ApiServerHandle, IamService, api_router, iam_router, spawn_api_server};
+pub use domain::http::domain_router;
+pub use iam::{
+    ApiServerHandle, BootstrapPolicy, IamService, api_router, iam_router, spawn_api_server,
+};
 pub use idempotency::{
     BootstrapIdempotencyStart, DEFAULT_IDEMPOTENCY_TTL, HttpReply, IdempotentDomainOutcome,
     IdempotentOutcome, MAX_IDEMPOTENCY_KEY_LENGTH, PendingBootstrapIdempotency,

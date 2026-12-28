@@ -291,6 +291,7 @@ impl AuthProvider for LocalAuthProvider {
                 user_id,
                 mode: AuthMode::Local,
                 method: AuthMethod::DeviceToken,
+                email: None,
             })
         })
     }
