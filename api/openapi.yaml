@@ -15,6 +15,23 @@ paths:
   /v1/organizations/{organization_id}:
     parameters:
       - $ref: "#/components/parameters/organization_id"
+    get:
+      operationId: getOrganization
+      summary: Read an organization summary
+      description: Any active member of the organization can read its summary.
+      responses:
+        "200":
+          description: Organization summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Organization"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
     patch:
       operationId: updateOrganization
       summary: Update organization settings
@@ -179,14 +196,31 @@ paths:
   /v1/organizations/{organization_id}/invitations:
     parameters:
       - $ref: "#/components/parameters/organization_id"
+    get:
+      operationId: listInvitations
+      summary: List organization invitations
+      description: |
+        `organization_admin+` lists invitations without token hashes or raw
+        tokens. Auditors are read-only and denied.
+      responses:
+        "200":
+          description: Invitation list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvitationListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
     post:
       operationId: createInvitation
       summary: Create an organization invitation
       description: |
         `organization_admin+` may invite non-owner roles. Only
         `organization_owner` may invite with `organization_owner`
-        (`403 ORGANIZATION_OWNER_REQUIRED`). Full invitation acceptance
-        lifecycle is extended by `XF-21`.
+        (`403 ORGANIZATION_OWNER_REQUIRED`). The raw token is returned once;
+        only its SHA-256 is stored.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -210,6 +244,38 @@ paths:
           $ref: "#/components/responses/IdempotencyConflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: deleteInvitation
+      summary: Delete an organization invitation
+      description: |
+        Deletes an unredeemed invitation (`invitation_id` query or JSON body);
+        the invitation token lookup row is removed by trigger. An
+        `organization_admin` cannot delete an `organization_owner` invitation.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+        - name: invitation_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteInvitationRequest"
+      responses:
+        "204":
+          description: Invitation deleted.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
   /v1/projects/{project_id}/memberships:
     parameters:
       - $ref: "#/components/parameters/project_id"
@@ -466,12 +532,31 @@ paths:
       - $ref: "#/components/parameters/run_id"
     post:
       operationId: replayRun
-      summary: Authorize an explicit run replay
+      summary: Create a replay run
       description: |
         `auditor` and project `viewer` receive `403 RUN_REPLAY_FORBIDDEN`
-        because replay creates a run and sandbox. Actual replay execution is
-        extended by `XF-21`.
+        because replay creates a run and sandbox. Creates a new queued run with
+        `replay_of_run_id`, `replay_mode` (`frozen_context` default or
+        `fresh_context`) and the source effective selector. An erased source
+        returns `410 FROZEN_ARTIFACT_ERASED`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReplayRunRequest"
       responses:
+        "201":
+          description: Replay run created in queued status.
+          headers:
+            X-Tx-Id:
+              $ref: "#/components/headers/X-Tx-Id"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
         "403":
           description: Role is read-only and cannot replay runs.
           content:
@@ -480,12 +565,1045 @@ paths:
                 $ref: "#/components/schemas/ErrorEnvelope"
         "404":
           $ref: "#/components/responses/NotFound"
-        "501":
-          description: Replay execution is scheduled with XF-21.
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "410":
+          description: Frozen artifacts were erased.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorEnvelope"
+  /v1/organizations:
+    get:
+      operationId: listOrganizations
+      summary: List organizations of the authenticated user
+      description: |
+        Lists only organizations with an explicit membership for the caller;
+        parent-child hierarchy never grants implicit access.
+      responses:
+        "200":
+          description: Organization list with the caller's organization role.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      operationId: bootstrapOrganization
+      summary: Bootstrap a root organization
+      description: |
+        Allowed only when `XFEAT_ALLOW_SELF_SERVE_ORG_CREATION=true` or the
+        authenticated email is in `XFEAT_BOOTSTRAP_ADMIN_EMAILS`, otherwise
+        `403 ORGANIZATION_BOOTSTRAP_FORBIDDEN`. Runs the provisioning saga
+        `provisioning -> active | provisioning_failed` selecting an active
+        `xtdb_clusters` row (`422 NO_ACTIVE_XTDB_CLUSTER` when absent),
+        creates the organization_owner profile/membership and attaches the
+        organization XTDB database. Idempotency uses the global
+        `bootstrap_idempotency_keys` table; a different body returns `409`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BootstrapOrganizationRequest"
+      responses:
+        "201":
+          description: Organization provisioned and active.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Organization"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Slug conflict, provisioning_failed retry or Idempotency-Key mismatch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "503":
+          description: Retryable provisioning failure.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /v1/organizations/{organization_id}/children:
+    parameters:
+      - $ref: "#/components/parameters/organization_id"
+    get:
+      operationId: listChildOrganizations
+      summary: List child organizations of the parent organization
+      description: Parent `organization_owner` only.
+      responses:
+        "200":
+          description: Child organization list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChildOrganizationListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: createChildOrganization
+      summary: Create a child organization
+      description: |
+        Parent `organization_owner` only; appoints the child primary owner
+        (`owner_user_id`, default caller) and optionally sets an initial
+        `policy_floor_json`. The child is isolated by its own tenant rows and
+        XTDB database; no membership is granted to other parent members.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateChildOrganizationRequest"
+      responses:
+        "201":
+          description: Child organization provisioned and active.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Organization"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/organizations/{organization_id}/policy-floor:
+    parameters:
+      - $ref: "#/components/parameters/organization_id"
+    patch:
+      operationId: updateChildPolicyFloor
+      summary: Update the parent policy floor of a child organization
+      description: |
+        `{organization_id}` is the child organization. The parent
+        `organization_owner` updates `parent_policy_floor_json` via
+        `update_child_policy_floor()`. Weakening an existing floor returns
+        `422 SANDBOX_POLICY_WEAKENING`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePolicyFloorRequest"
+      responses:
+        "200":
+          description: Policy floor updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyFloorResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/invitations/{token}/accept:
+    parameters:
+      - $ref: "#/components/parameters/invitation_token"
+    post:
+      operationId: acceptInvitation
+      summary: Accept an invitation as an authenticated user
+      description: |
+        In `oidc` mode the normalized verified-claim email must match
+        `invited_email` case-insensitively, otherwise `403
+        INVITATION_EMAIL_MISMATCH` (or `INVITATION_EMAIL_UNVERIFIED` when the
+        identity has no email claim). A single PostgreSQL transaction claims
+        global `bootstrap_idempotency_keys`, sets `accepted_at`, creates
+        `organization_user_profiles`, `organization_memberships` and initial
+        `organization_membership_projects`. Reuse of a redeemed token is
+        rejected with `401 INVALID_INVITATION_TOKEN`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "200":
+          description: Invitation accepted and membership created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvitationAccepted"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/projects:
+    get:
+      operationId: listProjects
+      summary: List projects accessible to the caller
+      parameters:
+        - $ref: "#/components/parameters/scope_organization_id_query"
+      responses:
+        "200":
+          description: Project list filtered by project RBAC.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: createProject
+      summary: Create a project
+      description: |
+        Requires `organization_admin+`. Uniqueness of `slug` is checked inside
+        the XTDB DML transaction with `ASSERT NOT EXISTS` (`409
+        SLUG_ALREADY_EXISTS`). The same transaction creates
+        `dag_versions(project:<id>, version=0)`. The project policy must not
+        weaken the parent/organization floor (`422 SANDBOX_POLICY_WEAKENING`).
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateProjectRequest"
+      responses:
+        "201":
+          description: Project created.
+          headers:
+            X-Tx-Id:
+              $ref: "#/components/headers/X-Tx-Id"
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Project"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Duplicate slug or Idempotency-Key mismatch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/projects/{project_id}:
+    parameters:
+      - $ref: "#/components/parameters/project_id"
+    get:
+      operationId: getProject
+      summary: Read a project
+      responses:
+        "200":
+          description: Project.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Project"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: updateProject
+      summary: Update project settings or SandboxPolicy
+      description: |
+        Requires `project_admin+` on the project or `organization_admin+`.
+        Weakening the effective policy floor returns `422
+        SANDBOX_POLICY_WEAKENING`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateProjectRequest"
+      responses:
+        "200":
+          description: Project updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Project"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: archiveProject
+      summary: Archive a project
+      description: Sets project status to `archived` (`204`).
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "204":
+          description: Project archived.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+  /v1/projects/{project_id}/effective-policy:
+    parameters:
+      - $ref: "#/components/parameters/project_id"
+    get:
+      operationId: getProjectEffectivePolicy
+      summary: Compute the effective SandboxPolicy of a project
+      description: |
+        Merges `parent_organization floor -> organization sandbox_policy ->
+        project sandbox_policy` strictly as strengthening. Any role with read
+        access to the project (`viewer+` or `auditor`) may read it.
+      responses:
+        "200":
+          description: Effective SandboxPolicy.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SandboxPolicy"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/teams:
+    get:
+      operationId: listTeams
+      summary: List teams of an organization
+      parameters:
+        - $ref: "#/components/parameters/scope_organization_id_query"
+      responses:
+        "200":
+          description: Team list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: createTeam
+      summary: Create a team
+      description: |
+        Requires `organization_admin+`. `slug` uniqueness uses `ASSERT NOT
+        EXISTS` in XTDB (`409 SLUG_ALREADY_EXISTS`) and increments the
+        `dag_versions(teams:<organization_id>)` scope after optional
+        `parent_team_id` validation (depth <= 4 edges, no cycles).
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTeamRequest"
+      responses:
+        "201":
+          description: Team created.
+          headers:
+            X-Tx-Id:
+              $ref: "#/components/headers/X-Tx-Id"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/teams/{team_id}:
+    parameters:
+      - $ref: "#/components/parameters/team_id"
+    get:
+      operationId: getTeam
+      summary: Read a team
+      responses:
+        "200":
+          description: Team.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: updateTeam
+      summary: Update a team and optional parent_team_id
+      description: |
+        Requires `organization_admin+`. Re-parenting validates cycles and the
+        5-level depth using the `dag_versions(teams:<organization_id>)` CAS
+        scope; a concurrent conflict returns `409 TEAM_DAG_CONFLICT`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTeamRequest"
+      responses:
+        "200":
+          description: Team updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/teams/{team_id}/members:
+    parameters:
+      - $ref: "#/components/parameters/team_id"
+    get:
+      operationId: listTeamMembers
+      summary: List team memberships
+      description: Requires `organization_admin+` or a `lead` of the given team.
+      responses:
+        "200":
+          description: Team membership list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMemberListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: addTeamMember
+      summary: Add or update a team membership
+      description: |
+        Requires `organization_admin+` or team `lead`. Stores `team_role IN
+        ('lead','member')` in `team_memberships` under `FORCE RLS`; auditors
+        cannot hold team roles.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertTeamMemberRequest"
+      responses:
+        "200":
+          description: Existing team membership updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMember"
+        "201":
+          description: Team membership created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TeamMember"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: removeTeamMember
+      summary: Remove a team membership
+      description: |
+        Removes `team_memberships` row (`user_id` query or JSON body).
+        Requires `organization_admin+` or team `lead`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+        - name: user_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RemoveTeamMemberRequest"
+      responses:
+        "204":
+          description: Team membership removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+  /v1/agents:
+    get:
+      operationId: listAgents
+      summary: List agent profiles
+      parameters:
+        - $ref: "#/components/parameters/scope_organization_id_query"
+      responses:
+        "200":
+          description: Agent list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    post:
+      operationId: createAgent
+      summary: Create an agent profile
+      description: |
+        Project profile requires `project_admin+`; team-wide profile requires
+        `organization_admin+` or a `lead` of `owner_team_id`. The agent policy
+        must not weaken the organization floor; `delegation_policy=auto_accept`
+        requires a non-empty `allowed_caller_project_ids` allowlist.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAgentRequest"
+      responses:
+        "201":
+          description: Agent profile created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/agents/{agent_id}:
+    parameters:
+      - $ref: "#/components/parameters/agent_id"
+    get:
+      operationId: getAgent
+      summary: Read an agent profile
+      responses:
+        "200":
+          description: Agent profile.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: updateAgent
+      summary: Update an agent profile
+      description: Increments `profile_version`; same authorization and policy rules as create.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateAgentRequest"
+      responses:
+        "200":
+          description: Agent updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Agent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: deactivateAgent
+      summary: Deactivate an agent profile
+      description: Marks `is_active=false` (`204`).
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "204":
+          description: Agent deactivated.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+  /v1/tasks:
+    get:
+      operationId: listTasks
+      summary: List tasks
+      parameters:
+        - $ref: "#/components/parameters/scope_organization_id_query"
+        - $ref: "#/components/parameters/scope_project_id_query"
+      responses:
+        "200":
+          description: Task list filtered by project read access.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: createTask
+      summary: Create a task
+      description: |
+        Requires `member+` on the project (`project_admin`, `member`) or
+        `organization_admin+`. `retry_on_agent_error` defaults to `false`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTaskRequest"
+      responses:
+        "201":
+          description: Task created.
+          headers:
+            X-Tx-Id:
+              $ref: "#/components/headers/X-Tx-Id"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/tasks/{task_id}:
+    parameters:
+      - $ref: "#/components/parameters/task_id"
+    get:
+      operationId: getTask
+      summary: Read a task
+      responses:
+        "200":
+          description: Task.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    patch:
+      operationId: updateTask
+      summary: Update a task
+      description: |
+        Supports `description_md`, `retry_on_agent_error`, status transitions
+        per the task FSM and related references; increments `version`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTaskRequest"
+      responses:
+        "200":
+          description: Task updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Task"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: deleteTask
+      summary: Delete a task
+      description: Deletes the task and its incident dependency edges, incrementing the project DAG version.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "204":
+          description: Task deleted.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+  /v1/tasks/{task_id}/dependencies:
+    parameters:
+      - $ref: "#/components/parameters/task_id"
+    post:
+      operationId: addTaskDependency
+      summary: Add a task dependency edge
+      description: |
+        Adds `task_dependencies(task_id, blocked_by_task_id)` via optimistic
+        CAS on `dag_versions(project:<project_id>)` with bounded retry. Both
+        tasks must belong to the same project (`422
+        CROSS_PROJECT_DEPENDENCY`); acyclic check rejects cycles with `422
+        DAG_CYCLE`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddTaskDependencyRequest"
+      responses:
+        "200":
+          description: Dependency edge already exists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskDependencyResponse"
+        "201":
+          description: Dependency edge added.
+          headers:
+            X-Tx-Id:
+              $ref: "#/components/headers/X-Tx-Id"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskDependencyResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/tasks/{task_id}/dependencies/{blocked_by_task_id}:
+    parameters:
+      - $ref: "#/components/parameters/task_id"
+      - $ref: "#/components/parameters/blocked_by_task_id"
+    delete:
+      operationId: removeTaskDependency
+      summary: Remove a task dependency edge
+      description: |
+        Removes the edge with CAS on the project `dag_versions` scope and
+        records domain/audit events; cross-project references are `422`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "200":
+          description: Dependency edge removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TaskDependencyResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/tasks/{task_id}/runs:
+    parameters:
+      - $ref: "#/components/parameters/task_id"
+    get:
+      operationId: listTaskRuns
+      summary: List runs of a task
+      responses:
+        "200":
+          description: Run list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: createTaskRun
+      summary: Create a queued run for a task
+      description: |
+        Requires `member+` on the project. Computes and stores
+        `effective_node_selector_json` from `parent_organization ->
+        organization -> project -> agent -> task`; an empty runtime
+        intersection or conflicting selector returns `422`. Records
+        `run.queued` domain event and audit event and returns `X-Tx-Id`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRunRequest"
+      responses:
+        "201":
+          description: Run created in `queued` status.
+          headers:
+            X-Tx-Id:
+              $ref: "#/components/headers/X-Tx-Id"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/runs:
+    get:
+      operationId: listRuns
+      summary: List runs
+      parameters:
+        - $ref: "#/components/parameters/scope_organization_id_query"
+        - $ref: "#/components/parameters/scope_project_id_query"
+        - $ref: "#/components/parameters/scope_task_id_query"
+      responses:
+        "200":
+          description: Run list filtered by project read access.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/runs/{run_id}:
+    parameters:
+      - $ref: "#/components/parameters/run_id"
+    get:
+      operationId: getRun
+      summary: Read a run
+      responses:
+        "200":
+          description: Run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /v1/runs/{run_id}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/run_id"
+    post:
+      operationId: cancelRun
+      summary: Cancel a non-terminal run
+      description: |
+        Requires `member+` on the run project. Transitions any non-terminal
+        run to `cancelled`, bumps `fencing_token`, writes a `run_transitions`
+        journal entry, domain event and audit event. Terminal transitions
+        return `409 INVALID_STATE_TRANSITION`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "200":
+          description: Run cancelled.
+          headers:
+            X-Tx-Id:
+              $ref: "#/components/headers/X-Tx-Id"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+  /v1/runs/{run_id}/manifest:
+    parameters:
+      - $ref: "#/components/parameters/run_id"
+    get:
+      operationId: getRunManifest
+      summary: Read the basic run context manifest
+      description: |
+        Reads `context_manifests` by `_id = run_id` from XTDB. Returns `404
+        CONTEXT_MANIFEST_NOT_AVAILABLE` before manifest finalization and `410
+        FROZEN_ARTIFACT_ERASED` when the source artifacts were erased.
+      responses:
+        "200":
+          description: Context manifest.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ContextManifest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          description: Frozen artifacts were erased.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /v1/audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: List append-only audit events
+      description: |
+        Requires `auditor` or `organization_admin+`. Reads directly from
+        XTDB `audit_events` (best-effort, append-only without synchronous
+        chaining; WormAuditExporter chains segments later).
+      parameters:
+        - $ref: "#/components/parameters/scope_organization_id_query"
+        - name: action
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: resource_type
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: resource_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+      responses:
+        "200":
+          description: Audit event list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditEventListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -547,6 +1665,66 @@ components:
         format: uuid
     agent_grants_organization_id_query:
       name: organization_id
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    invitation_token:
+      name: token
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+    team_id:
+      name: team_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    agent_id:
+      name: agent_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    task_id:
+      name: task_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    blocked_by_task_id:
+      name: blocked_by_task_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    scope_organization_id_query:
+      name: organization_id
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    scope_project_id_query:
+      name: project_id
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    scope_task_id_query:
+      name: task_id
       in: query
       required: false
       schema:
@@ -1011,3 +2189,987 @@ components:
         expires_at:
           type: string
           format: date-time
+    BootstrapOrganizationRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, display_name]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 100
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        xtdb_cluster_id:
+          type: [string, "null"]
+        xtdb_isolation_mode:
+          type: [string, "null"]
+          enum: [shared_cluster, dedicated_cluster, null]
+        retention_days:
+          type: integer
+          minimum: 1
+          default: 90
+        policy_json:
+          type: object
+    OrganizationListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/Organization"
+              - type: object
+                required: [role]
+                properties:
+                  role:
+                    $ref: "#/components/schemas/OrganizationRole"
+    CreateChildOrganizationRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, display_name]
+      properties:
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 100
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        owner_user_id:
+          type: [string, "null"]
+          format: uuid
+        owner_email:
+          type: [string, "null"]
+        owner_display_name:
+          type: [string, "null"]
+        xtdb_cluster_id:
+          type: [string, "null"]
+        xtdb_isolation_mode:
+          type: [string, "null"]
+          enum: [shared_cluster, dedicated_cluster, null]
+        retention_days:
+          type: integer
+          minimum: 1
+        policy_json:
+          type: object
+        policy_floor_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+    ChildOrganization:
+      type: object
+      required:
+        - id
+        - parent_organization_id
+        - slug
+        - display_name
+        - provisioning_status
+        - parent_policy_floor_json
+      properties:
+        id:
+          type: string
+          format: uuid
+        parent_organization_id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        display_name:
+          type: string
+        provisioning_status:
+          type: string
+          enum: [provisioning, active, provisioning_failed, purging]
+        parent_policy_floor_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+    ChildOrganizationListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChildOrganization"
+    UpdatePolicyFloorRequest:
+      type: object
+      additionalProperties: false
+      required: [policy_floor_json]
+      properties:
+        policy_floor_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+        child_organization_id:
+          type: [string, "null"]
+          format: uuid
+          description: Optional child id when the path organization is the parent.
+    PolicyFloorResponse:
+      type: object
+      required: [child_organization_id, parent_policy_floor_json]
+      properties:
+        child_organization_id:
+          type: string
+          format: uuid
+        parent_policy_floor_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+    DeleteInvitationRequest:
+      type: object
+      additionalProperties: false
+      required: [invitation_id]
+      properties:
+        invitation_id:
+          type: string
+          format: uuid
+    Invitation:
+      type: object
+      required:
+        - id
+        - organization_id
+        - invited_email
+        - role
+        - initial_project_roles_json
+        - invited_by_user_id
+        - expires_at
+        - accepted_at
+        - accepted_by_user_id
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        invited_email:
+          type: string
+        role:
+          $ref: "#/components/schemas/OrganizationRole"
+        initial_project_roles_json:
+          type: array
+        invited_by_user_id:
+          type: string
+          format: uuid
+        expires_at:
+          type: string
+          format: date-time
+        accepted_at:
+          type: [string, "null"]
+          format: date-time
+        accepted_by_user_id:
+          type: [string, "null"]
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+    InvitationListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Invitation"
+    InvitationAccepted:
+      type: object
+      required:
+        - organization_id
+        - invitation_id
+        - user_id
+        - organization_member_id
+        - role
+        - project_roles
+        - accepted_at
+      properties:
+        organization_id:
+          type: string
+          format: uuid
+        invitation_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        organization_member_id:
+          type: string
+          format: uuid
+        role:
+          $ref: "#/components/schemas/OrganizationRole"
+        project_roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProjectRoleAssignment"
+        accepted_at:
+          type: string
+          format: date-time
+    SandboxPolicy:
+      type: object
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          enum: [1]
+        isolation:
+          type: object
+          properties:
+            required_isolation_tier:
+              type: string
+              enum: [microvm, userspace_kernel]
+            allow_nested_docker:
+              type: boolean
+        filesystem:
+          type: object
+        network:
+          type: object
+          properties:
+            default:
+              type: string
+              enum: [deny]
+            egress_allowlist:
+              type: array
+              items:
+                type: string
+            secret_proxy_bindings:
+              type: array
+              items:
+                type: object
+        resources:
+          type: object
+        approvals:
+          type: object
+        require_attested_sandbox:
+          type: boolean
+    Project:
+      type: object
+      required:
+        - id
+        - organization_id
+        - owner_team_id
+        - slug
+        - display_name
+        - status
+        - require_attested_sandbox
+        - sandbox_policy_json
+        - created_by_organization_member_id
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        owner_team_id:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        display_name:
+          type: string
+        status:
+          type: string
+          enum: [active, archived]
+        require_attested_sandbox:
+          type: boolean
+        sandbox_policy_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+        created_by_organization_member_id:
+          type: string
+          format: uuid
+    ProjectListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Project"
+    CreateProjectRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, display_name]
+      properties:
+        organization_id:
+          type: [string, "null"]
+          format: uuid
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 100
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        owner_team_id:
+          type: [string, "null"]
+          format: uuid
+        require_attested_sandbox:
+          type: [boolean, "null"]
+        sandbox_policy_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+    UpdateProjectRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: [string, "null"]
+        owner_team_id:
+          type: [string, "null"]
+          format: uuid
+        status:
+          type: [string, "null"]
+          enum: [active, archived, null]
+        require_attested_sandbox:
+          type: [boolean, "null"]
+        sandbox_policy_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+    Team:
+      type: object
+      required:
+        - id
+        - organization_id
+        - parent_team_id
+        - slug
+        - display_name
+        - default_skill_bundles_json
+        - approval_escalation_timeout_sec
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        parent_team_id:
+          type: [string, "null"]
+          format: uuid
+        slug:
+          type: string
+        display_name:
+          type: string
+        default_skill_bundles_json:
+          type: array
+        approval_escalation_timeout_sec:
+          type: [integer, "null"]
+    TeamListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Team"
+    CreateTeamRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, display_name]
+      properties:
+        organization_id:
+          type: [string, "null"]
+          format: uuid
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 100
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        parent_team_id:
+          type: [string, "null"]
+          format: uuid
+        default_skill_bundles_json:
+          type: array
+        approval_escalation_timeout_sec:
+          type: [integer, "null"]
+    UpdateTeamRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: [string, "null"]
+        parent_team_id:
+          type: [string, "null"]
+          format: uuid
+        default_skill_bundles_json:
+          type: array
+        approval_escalation_timeout_sec:
+          type: [integer, "null"]
+    TeamMember:
+      type: object
+      required: [team_id, user_id, team_role, created_at]
+      properties:
+        team_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        team_role:
+          type: string
+          enum: [lead, member]
+        created_at:
+          type: string
+          format: date-time
+    TeamMemberListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TeamMember"
+    UpsertTeamMemberRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, team_role]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        team_role:
+          type: string
+          enum: [lead, member]
+    RemoveTeamMemberRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+    Agent:
+      type: object
+      required:
+        - id
+        - organization_id
+        - owner_team_id
+        - project_id
+        - name
+        - profile_version
+        - gitops_source_url
+        - agent_runtime_kind
+        - model_id
+        - sandbox_image
+        - node_selector_json
+        - sandbox_policy_json
+        - skills_refs_json
+        - skills_lock_sha256
+        - default_repositories_json
+        - capabilities_json
+        - delegation_policy
+        - allowed_caller_project_ids
+        - system_prompt_sha256
+        - is_active
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        owner_team_id:
+          type: string
+          format: uuid
+        project_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: string
+        profile_version:
+          type: integer
+        gitops_source_url:
+          type: [string, "null"]
+        agent_runtime_kind:
+          type: string
+          enum:
+            - claude_code_cli
+            - codex_cli
+            - opencode_cli
+            - pi_cli
+            - antigravity_cli
+            - acp_generic
+            - mock_deterministic
+        model_id:
+          type: [string, "null"]
+        sandbox_image:
+          type: [string, "null"]
+        node_selector_json:
+          type: object
+        sandbox_policy_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+        skills_refs_json:
+          type: array
+        skills_lock_sha256:
+          type: [string, "null"]
+        default_repositories_json:
+          type: array
+        capabilities_json:
+          type: object
+        delegation_policy:
+          type: string
+          enum: [auto_accept, require_team_approval, team_only]
+        allowed_caller_project_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        system_prompt_sha256:
+          type: [string, "null"]
+        is_active:
+          type: boolean
+    AgentListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Agent"
+    CreateAgentRequest:
+      type: object
+      additionalProperties: false
+      required: [owner_team_id, name, agent_runtime_kind]
+      properties:
+        organization_id:
+          type: [string, "null"]
+          format: uuid
+        owner_team_id:
+          type: string
+          format: uuid
+        project_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        gitops_source_url:
+          type: [string, "null"]
+        agent_runtime_kind:
+          type: string
+          enum:
+            - claude_code_cli
+            - codex_cli
+            - opencode_cli
+            - pi_cli
+            - antigravity_cli
+            - acp_generic
+            - mock_deterministic
+        model_id:
+          type: [string, "null"]
+        sandbox_image:
+          type: [string, "null"]
+        node_selector_json:
+          type: object
+        sandbox_policy_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+        skills_refs_json:
+          type: array
+        skills_lock_sha256:
+          type: [string, "null"]
+        default_repositories_json:
+          type: array
+        capabilities_json:
+          type: object
+        delegation_policy:
+          type: [string, "null"]
+          enum: [auto_accept, require_team_approval, team_only, null]
+        allowed_caller_project_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        system_prompt_sha256:
+          type: [string, "null"]
+        is_active:
+          type: [boolean, "null"]
+    UpdateAgentRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        project_id:
+          type: [string, "null"]
+          format: uuid
+        name:
+          type: [string, "null"]
+        gitops_source_url:
+          type: [string, "null"]
+        agent_runtime_kind:
+          type: [string, "null"]
+        model_id:
+          type: [string, "null"]
+        sandbox_image:
+          type: [string, "null"]
+        node_selector_json:
+          type: object
+        sandbox_policy_json:
+          $ref: "#/components/schemas/SandboxPolicy"
+        skills_refs_json:
+          type: array
+        skills_lock_sha256:
+          type: [string, "null"]
+        default_repositories_json:
+          type: array
+        capabilities_json:
+          type: object
+        delegation_policy:
+          type: [string, "null"]
+        allowed_caller_project_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        system_prompt_sha256:
+          type: [string, "null"]
+        is_active:
+          type: [boolean, "null"]
+    Task:
+      type: object
+      required:
+        - id
+        - organization_id
+        - project_id
+        - parent_task_id
+        - title
+        - description_md
+        - status
+        - priority
+        - assigned_agent_id
+        - node_selector_json
+        - retry_on_agent_error
+        - created_by_organization_member_id
+        - version
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        parent_task_id:
+          type: [string, "null"]
+          format: uuid
+        title:
+          type: string
+        description_md:
+          type: [string, "null"]
+        status:
+          type: string
+          enum:
+            - draft
+            - ready
+            - in_progress
+            - blocked
+            - in_review
+            - failed
+            - done
+            - cancelled
+        priority:
+          type: integer
+        assigned_agent_id:
+          type: [string, "null"]
+          format: uuid
+        node_selector_json:
+          type: object
+        retry_on_agent_error:
+          type: boolean
+        created_by_organization_member_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+    TaskListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Task"
+    CreateTaskRequest:
+      type: object
+      additionalProperties: false
+      required: [project_id, title]
+      properties:
+        project_id:
+          type: string
+          format: uuid
+        parent_task_id:
+          type: [string, "null"]
+          format: uuid
+        title:
+          type: string
+          minLength: 1
+          maxLength: 500
+        description_md:
+          type: [string, "null"]
+        status:
+          type: [string, "null"]
+        priority:
+          type: [integer, "null"]
+        assigned_agent_id:
+          type: [string, "null"]
+          format: uuid
+        node_selector_json:
+          type: object
+        retry_on_agent_error:
+          type: [boolean, "null"]
+          default: false
+    UpdateTaskRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        parent_task_id:
+          type: [string, "null"]
+          format: uuid
+        title:
+          type: [string, "null"]
+        description_md:
+          type: [string, "null"]
+        status:
+          type: [string, "null"]
+        priority:
+          type: [integer, "null"]
+        assigned_agent_id:
+          type: [string, "null"]
+          format: uuid
+        node_selector_json:
+          type: object
+        retry_on_agent_error:
+          type: [boolean, "null"]
+    AddTaskDependencyRequest:
+      type: object
+      additionalProperties: false
+      required: [blocked_by_task_id]
+      properties:
+        blocked_by_task_id:
+          type: string
+          format: uuid
+    TaskDependencyResponse:
+      type: object
+      required: [task_id, blocked_by_task_id, project_id, dag_version]
+      properties:
+        task_id:
+          type: string
+          format: uuid
+        blocked_by_task_id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        dag_version:
+          type: integer
+        already_exists:
+          type: boolean
+    Run:
+      type: object
+      required:
+        - id
+        - organization_id
+        - project_id
+        - task_id
+        - agent_id
+        - triggered_by_organization_member_id
+        - assigned_node_id
+        - selected_sandbox_runtime
+        - effective_node_selector_json
+        - execution_mode
+        - replay_of_run_id
+        - replay_mode
+        - source_erased
+        - status
+        - fencing_token
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        task_id:
+          type: string
+          format: uuid
+        agent_id:
+          type: string
+          format: uuid
+        triggered_by_organization_member_id:
+          type: string
+          format: uuid
+        assigned_node_id:
+          type: [string, "null"]
+          format: uuid
+        selected_sandbox_runtime:
+          type: [string, "null"]
+        effective_node_selector_json:
+          type: object
+        execution_mode:
+          type: string
+          enum: [remote_team, hybrid_local_node, standalone_local]
+        replay_of_run_id:
+          type: [string, "null"]
+          format: uuid
+        replay_mode:
+          type: [string, "null"]
+          enum: [frozen_context, fresh_context, null]
+        source_erased:
+          type: boolean
+        status:
+          type: string
+          enum:
+            - queued
+            - leased
+            - running
+            - waiting_human
+            - succeeded
+            - failed
+            - cancelled
+            - timed_out
+        fencing_token:
+          type: integer
+    RunListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Run"
+    CreateRunRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        execution_mode:
+          type: [string, "null"]
+          enum: [remote_team, hybrid_local_node, standalone_local, null]
+    ReplayRunRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        replay_mode:
+          type: [string, "null"]
+          enum: [frozen_context, fresh_context, null]
+        execution_mode:
+          type: [string, "null"]
+          enum: [remote_team, hybrid_local_node, standalone_local, null]
+    ContextManifest:
+      type: object
+      required:
+        - id
+        - organization_id
+        - run_id
+        - required_isolation_tier
+        - selected_sandbox_runtime
+        - sandbox_attestation_status
+        - task_version
+        - agent_profile_version
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        assigned_node_id:
+          type: [string, "null"]
+          format: uuid
+        snapshot_system_time:
+          type: [string, "null"]
+        snapshot_valid_time:
+          type: [string, "null"]
+        snapshot_tx_id:
+          type: [integer, "null"]
+        task_version:
+          type: integer
+        agent_profile_version:
+          type: integer
+        skill_bundles_pinned_json:
+          type: array
+        skills_lock_sha256:
+          type: [string, "null"]
+        agent_config_snapshot_s3_key:
+          type: [string, "null"]
+        agent_config_sha256:
+          type: [string, "null"]
+        required_isolation_tier:
+          type: string
+        selected_sandbox_runtime:
+          type: string
+        sandbox_attestation_status:
+          type: string
+        effective_sandbox_policy_s3_key:
+          type: [string, "null"]
+        sandbox_policy_sha256:
+          type: [string, "null"]
+        workspace_repositories_json:
+          type: array
+        sandbox_image_digest:
+          type: [string, "null"]
+        memory_refs_json:
+          type: array
+        secret_ids_bound:
+          type: array
+        secret_names_bound:
+          type: [string, "null"]
+        prompt_bundle_s3_key:
+          type: [string, "null"]
+        prompt_bundle_sha256:
+          type: [string, "null"]
+        prompt_bundle_size_bytes:
+          type: [integer, "null"]
+    AuditEvent:
+      type: object
+      required:
+        - id
+        - organization_id
+        - actor_type
+        - actor_id
+        - action
+        - resource_type
+        - resource_id
+        - decision
+        - client_ip_hmac
+        - metadata_json
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        actor_type:
+          type: string
+        actor_id:
+          type: [string, "null"]
+          format: uuid
+        action:
+          type: string
+        resource_type:
+          type: string
+        resource_id:
+          type: [string, "null"]
+          format: uuid
+        decision:
+          type: string
+        client_ip_hmac:
+          type: string
+        metadata_json:
+          type: object
+        recorded_system_from:
+          type: [string, "null"]
+    AuditEventListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AuditEvent"

@@ -44,20 +44,12 @@ const X_ALLOW_STALE_READ_HEADER: &str = "X-Allow-Stale-Read";
 pub fn iam_router(service: IamService) -> Router {
     Router::new()
         .route(
-            "/v1/organizations/{organization_id}",
-            patch(update_organization),
-        )
-        .route(
             "/v1/organizations/{organization_id}/memberships",
             post(create_organization_membership).get(list_organization_memberships),
         )
         .route(
             "/v1/organizations/{organization_id}/memberships/{user_id}",
             patch(update_organization_membership).delete(delete_organization_membership),
-        )
-        .route(
-            "/v1/organizations/{organization_id}/invitations",
-            post(create_invitation),
         )
         .route(
             "/v1/projects/{project_id}/memberships",
@@ -76,7 +68,6 @@ pub fn iam_router(service: IamService) -> Router {
             post(create_agent_grant).get(list_agent_grants),
         )
         .route("/v1/agent-grants/{grant_id}", delete(delete_agent_grant))
-        .route("/v1/runs/{run_id}/replay", post(replay_run_guard))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(service.clone())
         .layer(middleware::from_fn_with_state(
@@ -87,7 +78,9 @@ pub fn iam_router(service: IamService) -> Router {
 
 /// Combined `/v1/auth/*` + IAM router for the Control Plane.
 pub fn api_router(auth: AuthService, iam: IamService) -> Router {
-    auth_router(auth).merge(iam_router(iam))
+    auth_router(auth)
+        .merge(iam_router(iam.clone()))
+        .merge(crate::domain::http::domain_router(iam))
 }
 
 pub struct ApiServerHandle {
@@ -139,7 +132,7 @@ pub async fn spawn_api_server(
     })
 }
 
-fn reply_response(outcome: IdempotentOutcome) -> Response {
+pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
     let replayed = outcome.replayed();
     let reply = outcome.into_reply();
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -157,12 +150,12 @@ fn reply_response(outcome: IdempotentOutcome) -> Response {
     response
 }
 
-fn parse_json<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
+pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
     serde_json::from_slice(bytes.as_ref())
         .map_err(|error| AuthError::validation(format!("invalid JSON request body: {error}")))
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
     let Some(value) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
         return Ok(None);
     };
@@ -172,12 +165,12 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
     Ok(Some(value.to_string()))
 }
 
-fn parse_organization_id(uuid: Uuid) -> Result<OrganizationId, AuthError> {
+pub(crate) fn parse_organization_id(uuid: Uuid) -> Result<OrganizationId, AuthError> {
     OrganizationId::from_uuid(uuid)
         .map_err(|error| AuthError::validation(format!("invalid organization_id: {error}")))
 }
 
-fn map_db_error(error: sqlx::Error) -> AuthError {
+pub(crate) fn map_db_error(error: sqlx::Error) -> AuthError {
     if let Some(code) = error
         .as_database_error()
         .and_then(|database_error| database_error.code())
@@ -195,7 +188,7 @@ fn map_db_error(error: sqlx::Error) -> AuthError {
     AuthError::from(error)
 }
 
-enum MutationStart {
+pub(crate) enum MutationStart {
     Execute {
         tx: TenantTx,
         pending: Option<crate::idempotency::PendingTenantIdempotency>,
@@ -203,7 +196,7 @@ enum MutationStart {
     Replayed(Response),
 }
 
-async fn begin_tenant_mutation(
+pub(crate) async fn begin_tenant_mutation(
     service: &IamService,
     identity_user_id: UserId,
     organization_id: OrganizationId,
@@ -244,7 +237,7 @@ async fn begin_tenant_mutation(
     Ok(MutationStart::Execute { tx, pending })
 }
 
-async fn load_context(
+pub(crate) async fn load_context(
     tx: &mut TenantTx,
     user_id: UserId,
     organization_id: OrganizationId,
@@ -266,19 +259,19 @@ fn require_membership_reader(ctx: &AuthContext) -> Result<(), AuthError> {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct OrganizationView {
-    id: Uuid,
-    parent_organization_id: Option<Uuid>,
-    slug: String,
-    display_name: String,
-    xtdb_isolation_mode: String,
-    xtdb_cluster_id: String,
-    xtdb_database_name: String,
-    provisioning_status: String,
-    retention_days: i32,
-    active_embedding_model: String,
-    parent_policy_floor_json: Value,
-    policy_json: Value,
+pub(crate) struct OrganizationView {
+    pub(crate) id: Uuid,
+    pub(crate) parent_organization_id: Option<Uuid>,
+    pub(crate) slug: String,
+    pub(crate) display_name: String,
+    pub(crate) xtdb_isolation_mode: String,
+    pub(crate) xtdb_cluster_id: String,
+    pub(crate) xtdb_database_name: String,
+    pub(crate) provisioning_status: String,
+    pub(crate) retention_days: i32,
+    pub(crate) active_embedding_model: String,
+    pub(crate) parent_policy_floor_json: Value,
+    pub(crate) policy_json: Value,
 }
 
 type OrganizationRow = (
@@ -296,7 +289,7 @@ type OrganizationRow = (
     Value,
 );
 
-async fn fetch_organization_summary(
+pub(crate) async fn fetch_organization_summary(
     connection: &mut PgConnection,
 ) -> Result<OrganizationView, AuthError> {
     let row: OrganizationRow = sqlx::query_as(
@@ -336,7 +329,7 @@ struct UpdateOrganizationRequest {
     retention_days: Option<i32>,
 }
 
-async fn update_organization(
+pub(crate) async fn update_organization(
     State(service): State<IamService>,
     headers: HeaderMap,
     Path(organization_uuid): Path<Uuid>,
@@ -361,6 +354,7 @@ async fn update_organization(
     };
     let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
     ctx.require_organization_admin()?;
+    let current_summary = fetch_organization_summary(tx.connection()).await?;
     if let Some(display_name) = request.display_name.as_deref()
         && (display_name.trim().is_empty() || display_name.chars().count() > 200)
     {
@@ -393,6 +387,24 @@ async fn update_organization(
             .as_object_mut()
             .ok_or_else(|| AuthError::validation("policy_json must be a JSON object"))?;
         object.insert("internal_egress_allowlist".to_string(), allowlist);
+    }
+    if let Some(sandbox_policy) = policy_json
+        .as_ref()
+        .and_then(|policy| policy.get("sandbox_policy"))
+    {
+        let proposed: xfeat_core::SandboxPolicy = serde_json::from_value(sandbox_policy.clone())
+            .map_err(|error| AuthError::validation(format!("invalid sandbox_policy: {error}")))?;
+        let floor: xfeat_core::SandboxPolicy = serde_json::from_value(
+            current_summary.parent_policy_floor_json.clone(),
+        )
+        .map_err(|error| AuthError::validation(format!("invalid parent policy floor: {error}")))?;
+        floor.merge_floor(&proposed).map_err(|error| {
+            AuthError::new(
+                error.http_status(),
+                error.code().to_string(),
+                error.message().to_string(),
+            )
+        })?;
     }
     if let Some(policy) = policy_json.as_ref()
         && let Some(new_value) = policy.get("allow_self_approval")
@@ -1691,7 +1703,7 @@ fn validate_initial_project_roles(
     Ok(value)
 }
 
-async fn create_invitation(
+pub(crate) async fn create_invitation(
     State(service): State<IamService>,
     headers: HeaderMap,
     Path(organization_uuid): Path<Uuid>,
@@ -1767,35 +1779,6 @@ async fn create_invitation(
     Ok(reply_response(IdempotentOutcome::Executed(reply)))
 }
 
-async fn replay_run_guard(
-    State(service): State<IamService>,
-    headers: HeaderMap,
-    Path(run_id): Path<Uuid>,
-) -> Result<Response, AuthError> {
-    let identity = service.auth.authenticate_mutation(&headers).await?;
-    let Some((organization_id, project_id)) =
-        resolve_run_organization(&service.pools, &service.signer, identity.user_id, run_id).await?
-    else {
-        return Err(AuthError::not_found("run not found"));
-    };
-    let mut tx = service
-        .pools
-        .begin_tenant_tx(
-            organization_id,
-            TenantPrincipal::InteractiveUser(identity.user_id),
-            &service.signer,
-        )
-        .await?;
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
-    ctx.require_can_replay_run(project_id)?;
-    tx.rollback().await?;
-    Err(AuthError::new(
-        501,
-        "REPLAY_NOT_IMPLEMENTED",
-        "run replay execution is scheduled with XF-21",
-    ))
-}
-
 fn header_u64_to_i64(headers: &HeaderMap, name: &str) -> Result<Option<i64>, AuthError> {
     let Some(value) = headers.get(name) else {
         return Ok(None);
@@ -1834,18 +1817,41 @@ async fn resolve_middleware_organization(
         return Ok(Some(parse_organization_id(uuid)?));
     }
     if let Some(uuid) = parse_path_uuid(path, "/v1/projects/") {
+        if let Some((organization_id, _)) =
+            resolve_project_organization(&service.pools, &service.signer, user_id, uuid).await?
+        {
+            return Ok(Some(organization_id));
+        }
+        return Ok(crate::domain::http::find_record_organization(
+            service, user_id, "projects", uuid,
+        )
+        .await?
+        .map(|(organization_id, _)| organization_id));
+    }
+    if let Some(uuid) = parse_path_uuid(path, "/v1/runs/") {
+        if let Some((organization_id, _)) =
+            resolve_run_organization(&service.pools, &service.signer, user_id, uuid).await?
+        {
+            return Ok(Some(organization_id));
+        }
         return Ok(
-            resolve_project_organization(&service.pools, &service.signer, user_id, uuid)
+            crate::domain::http::find_record_organization(service, user_id, "runs", uuid)
                 .await?
                 .map(|(organization_id, _)| organization_id),
         );
     }
-    if let Some(uuid) = parse_path_uuid(path, "/v1/runs/") {
-        return Ok(
-            resolve_run_organization(&service.pools, &service.signer, user_id, uuid)
-                .await?
-                .map(|(organization_id, _)| organization_id),
-        );
+    for (prefix, table) in [
+        ("/v1/tasks/", "tasks"),
+        ("/v1/teams/", "teams"),
+        ("/v1/agents/", "agents"),
+    ] {
+        if let Some(uuid) = parse_path_uuid(path, prefix) {
+            return Ok(crate::domain::http::find_record_organization(
+                service, user_id, table, uuid,
+            )
+            .await?
+            .map(|(organization_id, _)| organization_id));
+        }
     }
     if let Some(query) = query {
         for pair in query.split('&') {
@@ -1859,7 +1865,7 @@ async fn resolve_middleware_organization(
     Ok(None)
 }
 
-async fn min_tx_id_middleware(
+pub(crate) async fn min_tx_id_middleware(
     State(service): State<IamService>,
     request: Request,
     next: Next,

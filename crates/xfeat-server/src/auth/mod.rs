@@ -28,7 +28,8 @@ pub use provider::{
 };
 pub use rate_limit::{AuthRateLimiter, RateLimitPolicy};
 pub use service::{
-    AuthService, DeviceTokenIssueRequest, IssuedDeviceTokenResponse, LogoutResponse,
-    PasswordChangeResponse, RefreshResponse, SessionIssued, SessionResponse, WsTicketResponse,
+    AuthService, DeviceTokenIssueRequest, IssuedDeviceTokenResponse, LocalAcceptInvitationResult,
+    LogoutResponse, PasswordChangeResponse, RefreshResponse, SessionIssued, SessionResponse,
+    WsTicketResponse,
 };
 pub use session::{BffSessionRecord, SessionMaterial};

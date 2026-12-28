@@ -34,6 +34,9 @@ pub struct AuthenticatedIdentity {
     pub user_id: UserId,
     pub mode: AuthMode,
     pub method: AuthMethod,
+    /// Verified OIDC claim email or the normalized local login when it is an
+    /// email address. Used for bootstrap-admin policy and invitation matching.
+    pub email: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,6 +55,7 @@ pub struct ProviderSession {
     pub user_id: UserId,
     pub refresh_token: Option<String>,
     pub expires_in: Option<Duration>,
+    pub email: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

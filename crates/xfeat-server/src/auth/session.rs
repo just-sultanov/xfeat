@@ -49,6 +49,7 @@ pub struct BffSessionRecord {
     pub refresh_token_nonce: Option<Vec<u8>>,
     pub key_version: i32,
     pub expires_at: DateTime<Utc>,
+    pub user_email: Option<String>,
 }
 
 impl BffSessionRecord {
@@ -194,6 +195,7 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Result<Option<String>, AuthE
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn row_to_session(
     session_id_sha256: String,
     user_id: Uuid,
@@ -202,6 +204,7 @@ fn row_to_session(
     refresh_token_nonce: Option<Vec<u8>>,
     key_version: i32,
     expires_at: DateTime<Utc>,
+    user_email: Option<String>,
 ) -> Result<BffSessionRecord, AuthError> {
     let user_id =
         UserId::from_uuid(user_id).map_err(|error| AuthError::internal(error.to_string()))?;
@@ -213,6 +216,7 @@ fn row_to_session(
         refresh_token_nonce,
         key_version,
         expires_at,
+        user_email,
     })
 }
 
@@ -224,6 +228,7 @@ type SessionRow = (
     Option<Vec<u8>>,
     i32,
     DateTime<Utc>,
+    Option<String>,
 );
 
 pub async fn fetch_active_bff_session(
@@ -232,7 +237,7 @@ pub async fn fetch_active_bff_session(
 ) -> Result<Option<BffSessionRecord>, AuthError> {
     let row: Option<SessionRow> = sqlx::query_as(
         "SELECT session_id_sha256, user_id, csrf_token_sha256, \
-                    refresh_token_enc, refresh_token_nonce, key_version, expires_at \
+                    refresh_token_enc, refresh_token_nonce, key_version, expires_at, user_email \
              FROM get_active_bff_session($1)",
     )
     .bind(session_id_sha256)
@@ -247,6 +252,7 @@ pub async fn fetch_active_bff_session(
             refresh_token_nonce,
             key_version,
             expires_at,
+            user_email,
         )) => Ok(Some(row_to_session(
             session_id_sha256,
             user_id,
@@ -255,6 +261,7 @@ pub async fn fetch_active_bff_session(
             refresh_token_nonce,
             key_version,
             expires_at,
+            user_email,
         )?)),
         None => Ok(None),
     }
@@ -266,6 +273,7 @@ pub async fn insert_bff_session(
     material: &SessionMaterial,
     refresh_token_encrypted: Option<(&[u8], &[u8], i32)>,
     expires_at: DateTime<Utc>,
+    user_email: Option<&str>,
 ) -> Result<(), AuthError> {
     let (enc, nonce, key_version) = match refresh_token_encrypted {
         Some((enc, nonce, key_version)) => (Some(enc), Some(nonce), key_version),
@@ -274,8 +282,8 @@ pub async fn insert_bff_session(
     sqlx::query(
         "INSERT INTO bff_sessions \
          (session_id_sha256, user_id, csrf_token_sha256, refresh_token_enc, \
-          refresh_token_nonce, key_version, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+          refresh_token_nonce, key_version, expires_at, user_email) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&material.session_id_sha256)
     .bind(user_id.as_uuid())
@@ -284,6 +292,7 @@ pub async fn insert_bff_session(
     .bind(nonce)
     .bind(key_version)
     .bind(expires_at)
+    .bind(user_email)
     .execute(connection)
     .await?;
     Ok(())

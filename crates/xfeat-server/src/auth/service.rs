@@ -66,6 +66,12 @@ impl SessionIssued {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum LocalAcceptInvitationResult {
+    Issued(SessionIssued),
+    Replayed(crate::idempotency::HttpReply),
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct RefreshResponse {
     pub user_id: UserId,
@@ -303,6 +309,7 @@ impl AuthService {
         user_id: UserId,
         refresh_token: Option<&str>,
         expires_at: DateTime<Utc>,
+        user_email: Option<&str>,
     ) -> Result<SessionMaterial, AuthError> {
         let material = SessionMaterial::generate()?;
         let encrypted = match refresh_token.filter(|token| !token.is_empty()) {
@@ -317,7 +324,15 @@ impl AuthService {
         let encrypted_refs = encrypted.as_ref().map(|(ciphertext, nonce, version)| {
             (ciphertext.as_slice(), nonce.as_slice(), *version)
         });
-        insert_bff_session(connection, user_id, &material, encrypted_refs, expires_at).await?;
+        insert_bff_session(
+            connection,
+            user_id,
+            &material,
+            encrypted_refs,
+            expires_at,
+            user_email,
+        )
+        .await?;
         Ok(material)
     }
 
@@ -325,11 +340,12 @@ impl AuthService {
         &self,
         user_id: UserId,
         refresh_token: Option<&str>,
+        user_email: Option<&str>,
     ) -> Result<SessionIssued, AuthError> {
         let expires_at = self.session_expiry()?;
         let mut tx = self.pools.app().begin().await?;
         let material = self
-            .insert_session_on_connection(&mut tx, user_id, refresh_token, expires_at)
+            .insert_session_on_connection(&mut tx, user_id, refresh_token, expires_at, user_email)
             .await?;
         tx.commit().await?;
         Ok(SessionIssued {
@@ -383,6 +399,7 @@ impl AuthService {
             user_id: session.user_id,
             mode: self.config.mode,
             method: AuthMethod::BffSession,
+            email: session.user_email.clone(),
         })
     }
 
@@ -401,6 +418,7 @@ impl AuthService {
             user_id: session.user_id,
             mode: self.config.mode,
             method: AuthMethod::BffSession,
+            email: session.user_email.clone(),
         })
     }
 
@@ -459,8 +477,15 @@ impl AuthService {
             let _ = tx.rollback().await;
             return Err(AuthError::internal("bootstrap returned unexpected user id"));
         }
+        let session_email = local_login_email(login);
         let material = self
-            .insert_session_on_connection(&mut tx, user_id, None, expires_at)
+            .insert_session_on_connection(
+                &mut tx,
+                user_id,
+                None,
+                expires_at,
+                session_email.as_deref(),
+            )
             .await?;
         tx.commit().await?;
         self.reset_login(login);
@@ -491,7 +516,9 @@ impl AuthService {
             return Err(AuthError::invalid_credentials());
         };
         self.reset_login(login);
-        self.create_session(user_id, None).await
+        let session_email = local_login_email(login);
+        self.create_session(user_id, None, session_email.as_deref())
+            .await
     }
 
     /// POST /v1/auth/local/accept-invitation (auth_mode = local only).
@@ -500,7 +527,8 @@ impl AuthService {
         ip: &str,
         invitation_token: &str,
         password: &str,
-    ) -> Result<SessionIssued, AuthError> {
+        idempotency_key: Option<&str>,
+    ) -> Result<LocalAcceptInvitationResult, AuthError> {
         self.require_mode(AuthMode::Local)?;
         self.check_ip(ip)?;
         let local = self
@@ -541,6 +569,24 @@ impl AuthService {
                 self.signer.as_ref(),
             )
             .await?;
+        let idempotency_body = format!("{token_hash}:{password}");
+        let pending = match crate::idempotency::begin_bootstrap_pg_idempotency(
+            tx.connection(),
+            &format!("local_invitation:{token_hash}"),
+            "POST",
+            "/v1/auth/local/accept-invitation",
+            idempotency_key,
+            idempotency_body.as_bytes(),
+            crate::idempotency::DEFAULT_IDEMPOTENCY_TTL,
+        )
+        .await?
+        {
+            crate::idempotency::BootstrapIdempotencyStart::Execute(pending) => pending,
+            crate::idempotency::BootstrapIdempotencyStart::Replayed(reply) => {
+                tx.rollback().await?;
+                return Ok(LocalAcceptInvitationResult::Replayed(reply));
+            }
+        };
         let invitation_row =
             sqlx::query_as::<_, (String, String, Value, Option<DateTime<Utc>>, DateTime<Utc>)>(
                 "SELECT invited_email, role, initial_project_roles_json, accepted_at, expires_at \
@@ -675,15 +721,28 @@ impl AuthService {
             }
         }
         let material = self
-            .insert_session_on_connection(tx.connection(), user_id, None, expires_at)
+            .insert_session_on_connection(
+                tx.connection(),
+                user_id,
+                None,
+                expires_at,
+                Some(login.as_str()),
+            )
             .await?;
-        tx.commit().await?;
-        self.reset_login(&login);
-        Ok(SessionIssued {
+        let issued = SessionIssued {
             material,
             user_id,
             expires_at,
-        })
+        };
+        let reply = crate::idempotency::HttpReply {
+            status: 200,
+            body: serde_json::to_value(issued.response(AuthMode::Local))?,
+        };
+        crate::idempotency::finish_bootstrap_pg_idempotency(tx.connection(), &pending, &reply)
+            .await?;
+        tx.commit().await?;
+        self.reset_login(&login);
+        Ok(LocalAcceptInvitationResult::Issued(issued))
     }
 
     /// POST /v1/auth/local/password: verifies the current password, stores the
@@ -768,6 +827,7 @@ impl AuthService {
         self.create_session(
             provider_session.user_id,
             provider_session.refresh_token.as_deref(),
+            provider_session.email.as_deref(),
         )
         .await
     }
@@ -960,6 +1020,12 @@ impl AuthError {
 }
 
 /// OIDC JIT helper exposed for SQL/API boundary tests.
+fn local_login_email(login: &str) -> Option<String> {
+    let normalized = normalize_login(login);
+    (normalized.contains('@') && !normalized.starts_with('@') && !normalized.ends_with('@'))
+        .then_some(normalized)
+}
+
 pub async fn jit_resolve_oidc_for_service(
     oidc: &OidcAuthProvider,
     issuer: Option<&str>,

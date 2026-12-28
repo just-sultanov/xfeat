@@ -7788,6 +7788,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "hmac",
  "jsonwebtoken",
  "reqwest",
  "serde",

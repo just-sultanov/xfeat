@@ -198,6 +198,13 @@ struct TokenResponse {
     token_type: Option<String>,
 }
 
+fn normalize_claim_email(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(|email| email.to_lowercase())
+}
+
 pub struct OidcAuthProvider {
     config: OidcConfig,
     pools: Arc<PgPools>,
@@ -448,6 +455,7 @@ impl AuthProvider for OidcAuthProvider {
                 user_id,
                 mode: AuthMode::Oidc,
                 method: AuthMethod::OidcJwt,
+                email: normalize_claim_email(claims.email.as_deref()),
             })
         })
     }
@@ -522,6 +530,7 @@ impl AuthProvider for OidcAuthProvider {
                 user_id,
                 refresh_token: tokens.refresh_token,
                 expires_in: tokens.expires_in.map(Duration::from_secs),
+                email: normalize_claim_email(claims.email.as_deref()),
             })
         })
     }
