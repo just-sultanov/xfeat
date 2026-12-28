@@ -1,0 +1,564 @@
+XF10 toolchain
+rustc 1.100.1 (20ddd0171 2026-11-25)
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+wasm-bindgen 0.2.131
+wasm-opt version 133 (version_133)
+v2.11.9 h1:bhZtcRKQOq0fuLvEgCdPYvUxXyGn9kzjG4lh2332DTE=
+v26.15.1
+Version 1.66.1
+brotli 1.2.1
+XF10 shared crate tests (Desktop keyboard/focus/clipboard + AccessKit tree)
+   Compiling gpui_platform_apple v0.3.0
+   Compiling gpui_platform_macos v0.3.0
+   Compiling gpui_platform v0.3.0
+   Compiling xfeat-ui v0.1.0 (<repo>/crates/xfeat-ui)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.19s
+     Running unittests src/lib.rs (target/debug/build/xfeat-ui/2108adfb0594ed80/out/xfeat_ui-2108adfb0594ed80)
+
+running 2 tests
+test tests::model_transitions_cover_500_rows_and_keyboard_slots ... ok
+XF10_A11Y_TREE {
+  "root": "x",
+  "gpui_focus": "e",
+  "active_descendant_focus": null,
+  "frame": {
+    "rendered_at": "2026-12-28T04:08:25.423+03:00",
+    "frame_number": 2,
+    "window_title": null,
+    "node_count": 24,
+    "tab_stop_count": 3,
+    "viewport_size": {
+      "width": 1920.0,
+      "height": 1080.0
+    },
+    "scale_factor": 2.0
+  },
+  "nodes": {
+    "a": {
+      "accesskit_id": "17884851642543504269",
+      "element_id": "Name(\"spike-heading\")",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:359:17",
+      "aria": {
+        "role": "Heading",
+        "label": "XFeat GPUI 0.3.0 spike",
+        "level": 1
+      }
+    },
+    "b": {
+      "accesskit_id": "18359799480611192120",
+      "element_id": "Name(\"spike-status\")",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:369:17",
+      "aria": {
+        "role": "Label",
+        "label": "focus=input | selected=1 | activated=none | reset_count=0"
+      }
+    },
+    "c": {
+      "accesskit_id": "714746742765179291",
+      "element_id": "Name(\"spike-benchmark\")",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:380:17",
+      "aria": {
+        "role": "Label",
+        "label": "500 rows available; Tab / Shift-Tab focus, Enter activates, Esc clears"
+      }
+    },
+    "d": {
+      "accesskit_id": "14981258740015176355",
+      "element_id": "Name(\"spike-input-label\")",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:393:25",
+      "aria": {
+        "role": "Label",
+        "label": "Text input"
+      }
+    },
+    "e": {
+      "accesskit_id": "14452381093440993352",
+      "element_id": "Name(\"spike-input\")",
+      "source_location": "crates/xfeat-ui/src/adapter/text_input.rs:685:9",
+      "aria": {
+        "role": "TextInput",
+        "on_action": [
+          "Focus"
+        ],
+        "label": "Spike text input",
+        "description": "Cyrillic, IME and clipboard probe field"
+      }
+    },
+    "f": {
+      "accesskit_id": "18344498239763369424",
+      "element_id": "NamedInteger(\"spike-row\", 0)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0001 - XFeat spike item",
+        "selected": true,
+        "position_in_set": 1,
+        "size_of_set": 500
+      }
+    },
+    "g": {
+      "accesskit_id": "12055655285313020860",
+      "element_id": "NamedInteger(\"spike-row\", 1)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0002 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 2,
+        "size_of_set": 500
+      }
+    },
+    "h": {
+      "accesskit_id": "5766812330862672296",
+      "element_id": "NamedInteger(\"spike-row\", 2)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0003 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 3,
+        "size_of_set": 500
+      }
+    },
+    "i": {
+      "accesskit_id": "17924713450121875347",
+      "element_id": "NamedInteger(\"spike-row\", 3)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0004 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 4,
+        "size_of_set": 500
+      }
+    },
+    "j": {
+      "accesskit_id": "11635870495671526783",
+      "element_id": "NamedInteger(\"spike-row\", 4)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0005 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 5,
+        "size_of_set": 500
+      }
+    },
+    "k": {
+      "accesskit_id": "5347027541221178219",
+      "element_id": "NamedInteger(\"spike-row\", 5)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0006 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 6,
+        "size_of_set": 500
+      }
+    },
+    "l": {
+      "accesskit_id": "17504928660480381270",
+      "element_id": "NamedInteger(\"spike-row\", 6)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0007 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 7,
+        "size_of_set": 500
+      }
+    },
+    "m": {
+      "accesskit_id": "11216085706030032706",
+      "element_id": "NamedInteger(\"spike-row\", 7)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0008 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 8,
+        "size_of_set": 500
+      }
+    },
+    "n": {
+      "accesskit_id": "4927242751579684142",
+      "element_id": "NamedInteger(\"spike-row\", 8)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0009 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 9,
+        "size_of_set": 500
+      }
+    },
+    "o": {
+      "accesskit_id": "17085143870838887193",
+      "element_id": "NamedInteger(\"spike-row\", 9)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0010 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 10,
+        "size_of_set": 500
+      }
+    },
+    "p": {
+      "accesskit_id": "10796300916388538629",
+      "element_id": "NamedInteger(\"spike-row\", 10)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0011 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 11,
+        "size_of_set": 500
+      }
+    },
+    "q": {
+      "accesskit_id": "4507457961938190065",
+      "element_id": "NamedInteger(\"spike-row\", 11)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0012 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 12,
+        "size_of_set": 500
+      }
+    },
+    "r": {
+      "accesskit_id": "16665359081197393116",
+      "element_id": "NamedInteger(\"spike-row\", 12)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0013 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 13,
+        "size_of_set": 500
+      }
+    },
+    "s": {
+      "accesskit_id": "10376516126747044552",
+      "element_id": "NamedInteger(\"spike-row\", 13)",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:435:41",
+      "aria": {
+        "role": "ListItem",
+        "on_action": [
+          "Click"
+        ],
+        "label": "Row 0014 - XFeat spike item",
+        "selected": false,
+        "position_in_set": 14,
+        "size_of_set": 500
+      }
+    },
+    "t": {
+      "accesskit_id": "8975973191405723106",
+      "children": [
+        "f",
+        "g",
+        "h",
+        "i",
+        "j",
+        "k",
+        "l",
+        "m",
+        "n",
+        "o",
+        "p",
+        "q",
+        "r",
+        "s"
+      ],
+      "element_id": "Name(\"spike-list\")",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:402:17",
+      "aria": {
+        "role": "List",
+        "on_action": [
+          "Click",
+          "Focus"
+        ],
+        "label": "500 row virtualized list"
+      }
+    },
+    "u": {
+      "accesskit_id": "13508586219714882804",
+      "element_id": "Name(\"spike-reset\")",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:479:25",
+      "aria": {
+        "role": "Button",
+        "on_action": [
+          "Click",
+          "Focus"
+        ],
+        "label": "Reset spike state"
+      }
+    },
+    "v": {
+      "accesskit_id": "2036815713795403435",
+      "element_id": "Name(\"spike-focus-note\")",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:502:25",
+      "aria": {
+        "role": "Label",
+        "label": "Keyboard help"
+      }
+    },
+    "w": {
+      "accesskit_id": "11285385410060847827",
+      "children": [
+        "a",
+        "b",
+        "c",
+        "d",
+        "e",
+        "t",
+        "u",
+        "v"
+      ],
+      "element_id": "Name(\"spike-root\")",
+      "view": "xfeat_ui::adapter::screen::SpikeScreen",
+      "source_location": "crates/xfeat-ui/src/adapter/screen.rs:339:9",
+      "aria": {
+        "role": "Application",
+        "label": "XFeat XF-10 GPUI spike"
+      }
+    },
+    "x": {
+      "accesskit_id": "0",
+      "children": [
+        "w"
+      ],
+      "aria": {
+        "role": "Window"
+      }
+    }
+  }
+}
+test tests::shared_screen_keyboard_focus_a11y_and_clipboard ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+XF10 Desktop visual typing screenshot (Metal offscreen)
+{"focus":"input","selected_row":0,"activated_row":null,"status":"tab: focus input","input_text":"Привет, XFeat","reset_count":0,"row_count":500,"render_count":18,"benchmark":{"active":false,"done":false,"frames":0,"elapsed_ms":0,"fps":0.0,"last_index":0,"row_count":500,"min_fps":30.0,"passed":false}}
+XF10 Desktop 500-row list benchmark (3 runs)
+desktop_run=1
+{"focus":"list","selected_row":169,"activated_row":null,"status":"selected row 170","input_text":"","reset_count":0,"row_count":500,"render_count":153,"benchmark":{"active":false,"done":true,"frames":153,"elapsed_ms":3007,"fps":50.881277020286,"last_index":169,"row_count":500,"min_fps":30.0,"passed":true}}
+desktop_run=2
+{"focus":"list","selected_row":220,"activated_row":null,"status":"selected row 221","input_text":"","reset_count":0,"row_count":500,"render_count":162,"benchmark":{"active":false,"done":true,"frames":162,"elapsed_ms":3009,"fps":53.83848454636092,"last_index":220,"row_count":500,"min_fps":30.0,"passed":true}}
+desktop_run=3
+{"focus":"list","selected_row":237,"activated_row":null,"status":"selected row 238","input_text":"","reset_count":0,"row_count":500,"render_count":162,"benchmark":{"active":false,"done":true,"frames":162,"elapsed_ms":3004,"fps":53.92809587217044,"last_index":237,"row_count":500,"min_fps":30.0,"passed":true}}
+XF10 Web WASM build
+   Compiling gpui_platform v0.3.0
+   Compiling xfeat-ui v0.1.0 (<repo>/crates/xfeat-ui)
+   Compiling xfeat-web v0.1.0 (<repo>/crates/xfeat-web)
+    Finished `release` profile [optimized] target(s) in 2.05s
+wasm_opt_bytes=7726043
+brotli_bytes=2101572
+wasm_budget_bytes=10000000
+     644 <repo>/target/xf10-web/dist/index.html
+ 7726043 <repo>/target/xf10-web/dist/xfeat_web_bg.wasm
+ 2101572 <repo>/target/xf10-web/dist/xfeat_web_bg.wasm.br
+  169690 <repo>/target/xf10-web/dist/xfeat_web.js
+ 9997949 total
+XF10 Web browser spike (Chrome + Firefox)
+XF10_WEB_RESULT
+{
+  "url": "http://127.0.0.1:8787/index.html",
+  "results": [
+    {
+      "browser": "chromium",
+      "headers": {
+        "document": {
+          "coop": "same-origin",
+          "coep": "require-corp"
+        },
+        "wasm": {
+          "coop": "same-origin",
+          "coep": "require-corp",
+          "cor": "same-origin"
+        }
+      },
+      "isolation": {
+        "cross_origin_isolated": true,
+        "shared_array_buffer": true,
+        "dom_controls": 0,
+        "canvas_count": 1,
+        "textarea_count": 1,
+        "canvas_aria_label": null,
+        "body_text": ""
+      },
+      "keyboard": {
+        "focus_cycle": "list -> input -> reset_button -> input -> reset_button -> input",
+        "reset_count": 1,
+        "activated_row": 2,
+        "escape": {
+          "selected_row": 0,
+          "activated_row": null
+        }
+      },
+      "cyrillic": "Привет, мир",
+      "ime_composition": "Привет, мир日本",
+      "clipboard": {
+        "copy": "Привет, мир日本",
+        "paste": "Вставка XFeat"
+      },
+      "page_errors": [],
+      "console_fallback_warning": false,
+      "graphics_logs": [
+        "warning: [WARN] gpui_platform_web::platform: WebGPU initialization failed; falling back to WebGL2: browser WebGPU probe did not return a usable adapter",
+        "info: [INFO] gpui_renderer_wgpu::wgpu_context: Browser graphics initialized: requested=WebGl, selected=Gl, adapter=\"ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver)\", limits=Limits { max_texture_dimension_1d: 8192, max_texture_dimension_2d: 8192, max_texture_dimension_3d: 2048, max_texture_array_layers: 256, max_bind_groups: 4, max_bind_groups_plus_vertex_buffers: 24, max_bindings_per_bind_group: 1000, max_dynamic_uniform_buffers_per_pipeline_layout: 8, max_dynamic_storage_buffers_per_pipeline_layout: 0, max_sampled_textures_per_shader_stage: 16, max_samplers_per_shader_stage: 16, max_storage_buffers_per_shader_stage: 0, max_storage_buffers_in_vertex_stage: 0, max_storage_buffers_in_fragment_stage: 0, max_storage_textures_per_shader_stage: 0, max_storage_textures_in_vertex_stage: 0, max_storage_textures_in_fragment_stage: 0, max_uniform_buffers_per_shader_stage: 11, max_binding_array_elements_per_shader_stage: 0, max_binding_array_acceleration_structure_elements_per_shader_stage: 0, max_binding_array_sampler_elements_per_shader_stage: 0, max_uniform_buffer_binding_size: 16384, max_storage_buffer_binding_size: 0, max_vertex_buffers: 8, max_buffer_size: 268435456, max_vertex_attributes: 16, max_vertex_buffer_array_stride: 255, max_inter_stage_shader_variables: 15, min_uniform_buffer_offset_alignment: 256, min_storage_buffer_offset_alignment: 256, max_color_attachments: 4, max_color_attachment_bytes_per_sample: 32, max_compute_workgroup_storage_size: 0, max_compute_invocations_per_workgroup: 0, max_compute_workgroup_size_x: 0, max_compute_workgroup_size_y: 0, max_compute_workgroup_size_z: 0, max_compute_workgroups_per_dimension: 0, max_immediate_size: 0, max_non_sampler_bindings: 1000000, max_task_workgroup_total_count: 0, max_task_workgroups_per_dimension: 0, max_mesh_workgroup_total_count: 0, max_mesh_workgroups_per_dimension: 0, max_task_invocations_per_workgroup: 0, max_task_invocations_per_dimension: 0, max_mesh_invocations_per_workgroup: 0, max_mesh_invocations_per_dimension: 0, max_task_payload_size: 0, max_mesh_output_vertices: 0, max_mesh_output_primitives: 0, max_mesh_output_layers: 0, max_mesh_multiview_view_count: 0, max_blas_primitive_count: 0, max_blas_geometry_count: 0, max_tlas_instance_count: 0, max_acceleration_structures_per_shader_stage: 0, max_buffers_and_acceleration_structures_per_shader_stage: 19, max_multiview_view_count: 0, max_ray_dispatch_count: 0, max_ray_recursion_depth: 0 }, dual_source_blending=false",
+        "info: [INFO] gpui_platform_web::platform: Browser graphics initialized successfully with Gl",
+        "warning: [WARN] gpui_platform_web::platform: WebGPU initialization failed; falling back to WebGL2: browser WebGPU probe did not return a usable adapter",
+        "info: [INFO] gpui_renderer_wgpu::wgpu_context: Browser graphics initialized: requested=WebGl, selected=Gl, adapter=\"ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (LLVM 10.0.0) (0x0000C0DE)), SwiftShader driver)\", limits=Limits { max_texture_dimension_1d: 8192, max_texture_dimension_2d: 8192, max_texture_dimension_3d: 2048, max_texture_array_layers: 256, max_bind_groups: 4, max_bind_groups_plus_vertex_buffers: 24, max_bindings_per_bind_group: 1000, max_dynamic_uniform_buffers_per_pipeline_layout: 8, max_dynamic_storage_buffers_per_pipeline_layout: 0, max_sampled_textures_per_shader_stage: 16, max_samplers_per_shader_stage: 16, max_storage_buffers_per_shader_stage: 0, max_storage_buffers_in_vertex_stage: 0, max_storage_buffers_in_fragment_stage: 0, max_storage_textures_per_shader_stage: 0, max_storage_textures_in_vertex_stage: 0, max_storage_textures_in_fragment_stage: 0, max_uniform_buffers_per_shader_stage: 11, max_binding_array_elements_per_shader_stage: 0, max_binding_array_acceleration_structure_elements_per_shader_stage: 0, max_binding_array_sampler_elements_per_shader_stage: 0, max_uniform_buffer_binding_size: 16384, max_storage_buffer_binding_size: 0, max_vertex_buffers: 8, max_buffer_size: 268435456, max_vertex_attributes: 16, max_vertex_buffer_array_stride: 255, max_inter_stage_shader_variables: 15, min_uniform_buffer_offset_alignment: 256, min_storage_buffer_offset_alignment: 256, max_color_attachments: 4, max_color_attachment_bytes_per_sample: 32, max_compute_workgroup_storage_size: 0, max_compute_invocations_per_workgroup: 0, max_compute_workgroup_size_x: 0, max_compute_workgroup_size_y: 0, max_compute_workgroup_size_z: 0, max_compute_workgroups_per_dimension: 0, max_immediate_size: 0, max_non_sampler_bindings: 1000000, max_task_workgroup_total_count: 0, max_task_workgroups_per_dimension: 0, max_mesh_workgroup_total_count: 0, max_mesh_workgroups_per_dimension: 0, max_task_invocations_per_workgroup: 0, max_task_invocations_per_dimension: 0, max_mesh_invocations_per_workgroup: 0, max_mesh_invocations_per_dimension: 0, max_task_payload_size: 0, max_mesh_output_vertices: 0, max_mesh_output_primitives: 0, max_mesh_output_layers: 0, max_mesh_multiview_view_count: 0, max_blas_primitive_count: 0, max_blas_geometry_count: 0, max_tlas_instance_count: 0, max_acceleration_structures_per_shader_stage: 0, max_buffers_and_acceleration_structures_per_shader_stage: 19, max_multiview_view_count: 0, max_ray_dispatch_count: 0, max_ray_recursion_depth: 0 }, dual_source_blending=false",
+        "info: [INFO] gpui_platform_web::platform: Browser graphics initialized successfully with Gl"
+      ],
+      "benchmark": {
+        "active": false,
+        "done": true,
+        "frames": 159,
+        "elapsed_ms": 3017,
+        "fps": 52.70135896586013,
+        "last_index": 390,
+        "row_count": 500,
+        "min_fps": 30,
+        "passed": true
+      },
+      "raf_probe": {
+        "frames": 77,
+        "elapsed_ms": 1516,
+        "fps": 50.79457223687845
+      },
+      "screenshot": "<repo>/docs/spikes/evidence/XF-10/web-chromium.png"
+    },
+    {
+      "browser": "firefox",
+      "headers": {
+        "document": {
+          "coop": "same-origin",
+          "coep": "require-corp"
+        },
+        "wasm": {
+          "coop": "same-origin",
+          "coep": "require-corp",
+          "cor": "same-origin"
+        }
+      },
+      "isolation": {
+        "cross_origin_isolated": true,
+        "shared_array_buffer": true,
+        "dom_controls": 0,
+        "canvas_count": 1,
+        "textarea_count": 1,
+        "canvas_aria_label": null,
+        "body_text": ""
+      },
+      "keyboard": {
+        "focus_cycle": "list -> input -> reset_button -> input -> reset_button -> input",
+        "reset_count": 1,
+        "activated_row": 2,
+        "escape": {
+          "selected_row": 0,
+          "activated_row": null
+        }
+      },
+      "cyrillic": "Привет, мир",
+      "ime_composition": "Привет, мир日本",
+      "clipboard": {
+        "copy": "Привет, мир日本",
+        "paste": "Вставка XFeat"
+      },
+      "page_errors": [],
+      "console_fallback_warning": false,
+      "graphics_logs": [
+        "warning: [WARN] gpui_platform_web::platform: WebGPU initialization failed; falling back to WebGL2: browser WebGPU probe did not return a usable adapter",
+        "info: [INFO] gpui_renderer_wgpu::wgpu_context: Browser graphics initialized: requested=WebGl, selected=Gl, adapter=\"ANGLE (Apple, ANGLE Metal Renderer: Apple M1), or similar\", limits=Limits { max_texture_dimension_1d: 8192, max_texture_dimension_2d: 8192, max_texture_dimension_3d: 2048, max_texture_array_layers: 256, max_bind_groups: 4, max_bind_groups_plus_vertex_buffers: 24, max_bindings_per_bind_group: 1000, max_dynamic_uniform_buffers_per_pipeline_layout: 8, max_dynamic_storage_buffers_per_pipeline_layout: 0, max_sampled_textures_per_shader_stage: 16, max_samplers_per_shader_stage: 16, max_storage_buffers_per_shader_stage: 0, max_storage_buffers_in_vertex_stage: 0, max_storage_buffers_in_fragment_stage: 0, max_storage_textures_per_shader_stage: 0, max_storage_textures_in_vertex_stage: 0, max_storage_textures_in_fragment_stage: 0, max_uniform_buffers_per_shader_stage: 11, max_binding_array_elements_per_shader_stage: 0, max_binding_array_acceleration_structure_elements_per_shader_stage: 0, max_binding_array_sampler_elements_per_shader_stage: 0, max_uniform_buffer_binding_size: 16384, max_storage_buffer_binding_size: 0, max_vertex_buffers: 8, max_buffer_size: 268435456, max_vertex_attributes: 16, max_vertex_buffer_array_stride: 255, max_inter_stage_shader_variables: 15, min_uniform_buffer_offset_alignment: 32, min_storage_buffer_offset_alignment: 256, max_color_attachments: 4, max_color_attachment_bytes_per_sample: 32, max_compute_workgroup_storage_size: 0, max_compute_invocations_per_workgroup: 0, max_compute_workgroup_size_x: 0, max_compute_workgroup_size_y: 0, max_compute_workgroup_size_z: 0, max_compute_workgroups_per_dimension: 0, max_immediate_size: 0, max_non_sampler_bindings: 1000000, max_task_workgroup_total_count: 0, max_task_workgroups_per_dimension: 0, max_mesh_workgroup_total_count: 0, max_mesh_workgroups_per_dimension: 0, max_task_invocations_per_workgroup: 0, max_task_invocations_per_dimension: 0, max_mesh_invocations_per_workgroup: 0, max_mesh_invocations_per_dimension: 0, max_task_payload_size: 0, max_mesh_output_vertices: 0, max_mesh_output_primitives: 0, max_mesh_output_layers: 0, max_mesh_multiview_view_count: 0, max_blas_primitive_count: 0, max_blas_geometry_count: 0, max_tlas_instance_count: 0, max_acceleration_structures_per_shader_stage: 0, max_buffers_and_acceleration_structures_per_shader_stage: 19, max_multiview_view_count: 0, max_ray_dispatch_count: 0, max_ray_recursion_depth: 0 }, dual_source_blending=false",
+        "info: [INFO] gpui_platform_web::platform: Browser graphics initialized successfully with Gl",
+        "warning: [WARN] gpui_platform_web::platform: WebGPU initialization failed; falling back to WebGL2: browser WebGPU probe did not return a usable adapter",
+        "info: [INFO] gpui_renderer_wgpu::wgpu_context: Browser graphics initialized: requested=WebGl, selected=Gl, adapter=\"ANGLE (Apple, ANGLE Metal Renderer: Apple M1), or similar\", limits=Limits { max_texture_dimension_1d: 8192, max_texture_dimension_2d: 8192, max_texture_dimension_3d: 2048, max_texture_array_layers: 256, max_bind_groups: 4, max_bind_groups_plus_vertex_buffers: 24, max_bindings_per_bind_group: 1000, max_dynamic_uniform_buffers_per_pipeline_layout: 8, max_dynamic_storage_buffers_per_pipeline_layout: 0, max_sampled_textures_per_shader_stage: 16, max_samplers_per_shader_stage: 16, max_storage_buffers_per_shader_stage: 0, max_storage_buffers_in_vertex_stage: 0, max_storage_buffers_in_fragment_stage: 0, max_storage_textures_per_shader_stage: 0, max_storage_textures_in_vertex_stage: 0, max_storage_textures_in_fragment_stage: 0, max_uniform_buffers_per_shader_stage: 11, max_binding_array_elements_per_shader_stage: 0, max_binding_array_acceleration_structure_elements_per_shader_stage: 0, max_binding_array_sampler_elements_per_shader_stage: 0, max_uniform_buffer_binding_size: 16384, max_storage_buffer_binding_size: 0, max_vertex_buffers: 8, max_buffer_size: 268435456, max_vertex_attributes: 16, max_vertex_buffer_array_stride: 255, max_inter_stage_shader_variables: 15, min_uniform_buffer_offset_alignment: 32, min_storage_buffer_offset_alignment: 256, max_color_attachments: 4, max_color_attachment_bytes_per_sample: 32, max_compute_workgroup_storage_size: 0, max_compute_invocations_per_workgroup: 0, max_compute_workgroup_size_x: 0, max_compute_workgroup_size_y: 0, max_compute_workgroup_size_z: 0, max_compute_workgroups_per_dimension: 0, max_immediate_size: 0, max_non_sampler_bindings: 1000000, max_task_workgroup_total_count: 0, max_task_workgroups_per_dimension: 0, max_mesh_workgroup_total_count: 0, max_mesh_workgroups_per_dimension: 0, max_task_invocations_per_workgroup: 0, max_task_invocations_per_dimension: 0, max_mesh_invocations_per_workgroup: 0, max_mesh_invocations_per_dimension: 0, max_task_payload_size: 0, max_mesh_output_vertices: 0, max_mesh_output_primitives: 0, max_mesh_output_layers: 0, max_mesh_multiview_view_count: 0, max_blas_primitive_count: 0, max_blas_geometry_count: 0, max_tlas_instance_count: 0, max_acceleration_structures_per_shader_stage: 0, max_buffers_and_acceleration_structures_per_shader_stage: 19, max_multiview_view_count: 0, max_ray_dispatch_count: 0, max_ray_recursion_depth: 0 }, dual_source_blending=false",
+        "info: [INFO] gpui_platform_web::platform: Browser graphics initialized successfully with Gl"
+      ],
+      "benchmark": {
+        "active": false,
+        "done": true,
+        "frames": 184,
+        "elapsed_ms": 3005,
+        "fps": 61.23128119800333,
+        "last_index": 77,
+        "row_count": 500,
+        "min_fps": 30,
+        "passed": true
+      },
+      "raf_probe": {
+        "frames": 218,
+        "elapsed_ms": 1507,
+        "fps": 144.69666799415901
+      },
+      "screenshot": "<repo>/docs/spikes/evidence/XF-10/web-firefox.png"
+    }
+  ],
+  "failures": []
+}
+ui:spike: ok

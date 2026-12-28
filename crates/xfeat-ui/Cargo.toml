@@ -1,0 +1,34 @@
+[package]
+name = "xfeat-ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+unicode-segmentation = "1.12.0"
+web-time = "1.1.0"
+
+[features]
+visual-test = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
+
+[[example]]
+name = "desktop_visual"
+required-features = ["visual-test"]
+
+[dependencies.image]
+version = "0.25.10"
+optional = true
+default-features = false
+features = ["png"]
+
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
