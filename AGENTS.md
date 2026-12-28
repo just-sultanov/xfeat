@@ -10,6 +10,10 @@ For any `XF-<N>` task, follow `docs/process/issue-workflow.md`: read the GitHub
 issue and owning `R7-*` controls, keep the local checklist at `.plans/XF-<N>.md`,
 record spike/clearance evidence in `docs/spikes/XF-<N>.md`, sync docs/ADR/
 traceability/issue on requirement changes, and close only with verified evidence.
+Before staging any captured log under `docs/spikes/evidence/XF-<N>/`, run
+`mise run evidence:redact -- docs/spikes/evidence/XF-<N>/<log>` and verify
+`grep -nE '~/|/(home|Users)/' docs/spikes/evidence/XF-<N>/<log>` has no matches
+(the in-task redaction pipeline does not cover mise's own invocation header).
 
 Merging a pull request is **not** the end of a task. The closing pull request must
 reference the task issue with `Closes #<N>`. Immediately after merge, switch to
