@@ -25,6 +25,24 @@ mise run check      # validate config, Rust checks, linters and the dev Compose 
 
 For the local dev stack use `mise run dev:up`, then `mise run dev:health` and `mise run dev:down`. All build, test and verification commands go through `mise run ...`; see [AGENTS.md](AGENTS.md) for repository conventions and the task workflow.
 
+## Commands
+
+Discover project tasks with `mise tasks --no-global`. Common tasks:
+
+| Command                                                          | Purpose                                                            |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `mise run setup`                                                 | Install pinned tools, git hooks and locked APM skills              |
+| `mise run check`                                                 | Validate toolchain pin, Cargo workspace, Rust, fnox, Compose, lint |
+| `mise run fmt`                                                   | Format Markdown, JSON, Rust and mise configuration                 |
+| `mise run rust:fmt` / `rust:clippy` / `rust:test` / `rust:build` | Individual Rust format, lint, test and build workflows             |
+| `mise run rust:check`                                            | Rust formatting check, Clippy and library unit tests               |
+| `mise run lint`                                                  | Run every lint, secret scan and APM audit                          |
+| `mise run apm:install` / `apm:sync` / `apm:audit`                | Update the APM lockfile, materialize deployments, verify integrity |
+| `mise run fnox:check` / `dev:config`                             | Validate fnox configuration and the dev Compose model              |
+| `mise run dev:up` / `dev:health` / `dev:down`                    | Start, verify and stop the pinned dev stack                        |
+
+Use `mise run <task>` instead of calling `cargo`, `rustc`, `fnox`, `apm`, `protoc`, `sqlx` or linters directly. For a one-off invocation of a pinned tool that has no task, run `mise exec -- <tool> ...`.
+
 ## Documentation
 
 Start with the [documentation index](docs/README.md):

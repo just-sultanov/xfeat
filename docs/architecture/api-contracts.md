@@ -42,7 +42,7 @@ xfeat/
 
 **Naming conventions:** configuration files in repositories — `xfeat.toml`, `xfeat-agent.toml`; environment variables — `XFEAT_*`; Secretless Proxy placeholders — `__XFEAT_SECRET_REF_<N>__`; S3 buckets — `xfeat-blobs`, `xfeat-xtdb`, `xfeat-audit-worm` (WORM Object Lock + minimized append-only Erasure Ledger; UUIDs/hashes may remain pseudonymous PII); PostgreSQL roles — `xfeat_owner` (schema and migrations owner), `xfeat_app` (API), `xfeat_projector` (background loops), `xfeat_admin` (provisioning saga).
 
-**Repository management (DevEx):** all toolchains, environment variables, dev secrets and build/test/CI commands are managed exclusively via **`mise`** (`mise.toml`, `mise-tasks/`) and **`fnox`** (`fnox.toml`). Use of `Makefile`, `justfile` and third-party task runners is prohibited.
+**Repository management (DevEx):** all toolchains, environment variables, dev secrets and build/test/CI commands are managed exclusively via **`mise`** (`mise.toml`, `mise-tasks/`) and **`fnox`** (`fnox.toml`). Use `mise run <task>` for repository commands (discover them with `mise tasks --no-global`) and `mise exec -- <tool> ...` only for one-off invocations of pinned tools without a task; direct calls to `cargo`, `rustc`, `fnox`, `apm`, `protoc`, `sqlx` or linters are not part of the workflow. Use of `Makefile`, `justfile` and third-party task runners is prohibited.
 
 ### 10.2. Key v1 API contracts
 

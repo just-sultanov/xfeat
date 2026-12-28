@@ -16,8 +16,8 @@ Rules:
 - Durable decisions and requirements belong in `docs/adr/` and `docs/architecture/`, not only in a spike report.
 - Vendor-specific guarantees stay `[REQUIRES VERIFICATION]` until a file here (or an ADR) records the evidence that closes them.
 - Link the spike report from the ADR when it changes a decision, and from the issue when the task is closed.
-- Do not commit real secrets, tokens, or personal data to reports or logs. Redact local repository paths, home directories and hostnames as `<repo>`, `<home>` and `<host>` with `mise-tasks/evidence/redact` before sharing any transient log.
-- Validate `fnox check --all` from an isolated copy with no parent/global `fnox.toml` so local configuration cannot mask a missing project provider.
+- Do not commit real secrets, tokens, or personal data to reports or logs. Redact local repository paths, home directories and hostnames as `<repo>`, `<home>` and `<host>` with `mise run evidence:redact -- <file>` before sharing any transient log.
+- Validate `mise run fnox:check` from an isolated copy with no parent/global `fnox.toml` so local configuration cannot mask a missing project provider.
 - Validate reference DDL, YAML and config examples exercised by the spike (for example `docs/reference/database/*.sql` and `ATTACH` snippets in `docs/domain-model.md`) against the exact pinned image tag and digest; when the checked format differs, update the reference files and linked docs in the same change.
 
 Source: XFeat technical specification v1, revision 7 (2026-12-26).
