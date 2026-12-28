@@ -11,6 +11,14 @@ issue and owning `R7-*` controls, keep the local checklist at `.plans/XF-<N>.md`
 record spike/clearance evidence in `docs/spikes/XF-<N>.md`, sync docs/ADR/
 traceability/issue on requirement changes, and close only with verified evidence.
 
+Merging a pull request is **not** the end of a task. The closing pull request must
+reference the task issue with `Closes #<N>`. Immediately after merge, switch to
+`main`, pull fast-forward, delete the merged branch, verify the issue is `CLOSED`,
+set the GitHub Project status to `Done` (closing the issue does not do this), post
+the final evidence summary, tick dependent issue checkboxes, and close
+`.plans/XF-<N>.md` with results. Do not report a task as finished while any of
+these remain open; see "Post-merge close-out" in `docs/process/issue-workflow.md`.
+
 ## Repository skills
 
 Project-specific workflows are delivered as APM-managed skills in `ai/xfeat-skills/`:
