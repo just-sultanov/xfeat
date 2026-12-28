@@ -166,6 +166,89 @@ impl S3Client {
             .await
     }
 
+    /// Builds a SigV4 query-authenticated PUT URL for `key`.
+    ///
+    /// `signed_headers` are included in `X-Amz-SignedHeaders` and must be sent
+    /// by the uploader exactly as given; `Content-Length` binding is used by
+    /// `GetArtifactUploadUrl` so a staged upload cannot change size.
+    pub fn presigned_put_url(
+        &self,
+        key: &str,
+        expires: std::time::Duration,
+        signed_headers: &[(&str, &str)],
+    ) -> Result<String, S3Error> {
+        let now = Utc::now();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let host_header = if self.port == 80 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+        let path = self.object_path(key);
+        let scope = format!("{date_stamp}/{}/s3/aws4_request", self.config.region);
+        let expires_seconds = expires.as_secs().clamp(1, 604_800);
+        let mut query: Vec<(String, String)> = vec![
+            (
+                "X-Amz-Algorithm".to_string(),
+                "AWS4-HMAC-SHA256".to_string(),
+            ),
+            (
+                "X-Amz-Credential".to_string(),
+                format!("{}/{scope}", self.config.access_key_id),
+            ),
+            ("X-Amz-Date".to_string(), amz_date.clone()),
+            ("X-Amz-Expires".to_string(), expires_seconds.to_string()),
+            ("X-Amz-SignedHeaders".to_string(), {
+                let mut names = vec!["host".to_string()];
+                for (name, _) in signed_headers {
+                    let lower = name.to_ascii_lowercase();
+                    if !names.contains(&lower) {
+                        names.push(lower);
+                    }
+                }
+                names.sort();
+                names.join(";")
+            }),
+        ];
+        query.sort();
+        let canonical_query = query
+            .iter()
+            .map(|(key, value)| format!("{}={}", encode_segment(key), encode_segment(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let signed_headers_text = query
+            .iter()
+            .find(|(key, _)| key == "X-Amz-SignedHeaders")
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        let mut canonical_headers: BTreeMap<String, String> = BTreeMap::new();
+        canonical_headers.insert("host".to_string(), host_header.clone());
+        for (name, value) in signed_headers {
+            canonical_headers.insert(name.to_ascii_lowercase(), collapse_whitespace(value.trim()));
+        }
+        let canonical_headers_text: String = canonical_headers
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}\n"))
+            .collect();
+        let canonical_request = format!(
+            "PUT\n{path}\n{canonical_query}\n{canonical_headers_text}\n{signed_headers_text}\nUNSIGNED-PAYLOAD"
+        );
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            sha256_hex(canonical_request.as_bytes())
+        );
+        let signing_key = signing_key(
+            &self.config.secret_access_key,
+            &date_stamp,
+            &self.config.region,
+        )?;
+        let signature = hex_encode(&hmac_sha256(&signing_key, string_to_sign.as_bytes())?);
+        Ok(format!(
+            "http://{host_header}{path}?{canonical_query}&X-Amz-Signature={signature}"
+        ))
+    }
+
     pub async fn put_object_in_bucket(
         &self,
         bucket: &str,

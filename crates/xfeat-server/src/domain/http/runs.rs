@@ -13,6 +13,7 @@ use uuid::Uuid;
 use xfeat_core::{
     NodeSelector, OrganizationId, RunStatus, SandboxPolicy, merge_effective_node_selector,
 };
+use xfeat_pg::TenantPrincipal;
 
 use super::agents_tasks::{fetch_agent, fetch_task, require_can_write_project};
 use super::projects::fetch_project;
@@ -539,6 +540,33 @@ pub(super) async fn cancel_run(
             ),
         ));
     }
+    if matches!(current_status, RunStatus::Leased | RunStatus::Running) {
+        // Live leased/running runs receive a cancellation request from the
+        // worker (ExtendLease.cancel_requested / StreamRunIO CancelRun); the
+        // worker then confirms running -> cancelled with the current token.
+        let mut tx = service
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::InteractiveUser(identity.user_id),
+                &service.signer,
+            )
+            .await?;
+        let updated: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE run_leases SET cancel_requested = true \
+             WHERE organization_id = $1 AND run_id = $2 AND lease_expires_at > now() \
+             RETURNING run_id",
+        )
+        .bind(organization_id.as_uuid())
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if updated.is_some() {
+            tx.commit().await?;
+            return Ok((StatusCode::OK, Json(current)).into_response());
+        }
+        tx.rollback().await?;
+    }
     let resulting_fencing_token = current.fencing_token + 1;
     let mut updated = current.clone();
     updated.status = "cancelled".to_string();
@@ -582,7 +610,7 @@ pub(super) async fn cancel_run(
         json!({ "previous_status": current.status, "fencing_token": resulting_fencing_token })
             .to_string(),
     )];
-    execute_domain_mutation_http(
+    let response = execute_domain_mutation_http(
         &service,
         &client,
         organization_id.as_uuid(),
@@ -601,7 +629,45 @@ pub(super) async fn cancel_run(
         events,
         audits,
     )
-    .await
+    .await?;
+    if let Some(tx_id) = response
+        .headers()
+        .get("x-tx-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok())
+        && let Ok(mut tx) = service
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::InteractiveUser(identity.user_id),
+                &service.signer,
+            )
+            .await
+    {
+        let updated = sqlx::query(
+            "UPDATE run_queue SET status = 'completed', fencing_token = $2, \
+             queue_version_tx_id = GREATEST(queue_version_tx_id, $3), \
+             human_wait_expires_at = NULL, claiming_node_id = NULL, claim_id = NULL, \
+             claim_expires_at = NULL \
+             WHERE organization_id = $1 AND run_id = $4 AND fencing_token <= $2",
+        )
+        .bind(organization_id.as_uuid())
+        .bind(resulting_fencing_token)
+        .bind(tx_id)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await;
+        if updated.is_ok() {
+            let _ =
+                sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
+                    .bind(organization_id.as_uuid())
+                    .bind(run_id)
+                    .execute(&mut *tx)
+                    .await;
+            let _ = tx.commit().await;
+        }
+    }
+    Ok(response)
 }
 
 #[derive(Debug, Default, Deserialize)]

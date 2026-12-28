@@ -18,6 +18,7 @@ pub mod idempotency;
 pub mod leader;
 pub mod metrics;
 pub mod projector;
+pub mod reaper;
 pub mod reconciler;
 pub mod run_jwt;
 pub mod stale_read;
@@ -63,6 +64,9 @@ pub use projector::{
     PROJECTOR_ORG_CONCURRENCY, PROJECTOR_POLL_INTERVAL, PROJECTOR_STATEMENT_TIMEOUT_MS,
     PROJECTOR_TX_BATCH_LIMIT, ProjectionHandler, Projector, ProjectorConfig, ProjectorCycleReport,
     ProjectorError, is_serialization_failure,
+};
+pub use reaper::{
+    CLAIM_RECONCILE_BATCH_LIMIT, LEASE_REAPER_INTERVAL, LeaseReaper, ReaperError, ReaperReport,
 };
 pub use reconciler::{
     DailyReconcileReport, DailyReconcilerReport, RECONCILER_DAILY_INTERVAL,
