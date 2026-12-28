@@ -1,27 +1,14 @@
 # AGENTS.md
 
-Block-0 tasks `XF-1`, `XF-2`, `XF-3`, `XF-4`, `XF-5`, `XF-6`, `XF-7`, `XF-8`, `XF-9` and `XF-13` are complete: `mise`/`fnox` toolchains, the dev stack, naming lint and CI are configured, and the Cargo workspace contains the `crates/xfeat-xtdb`, `crates/xfeat-store`, `crates/xfeat-sandbox`, `crates/xfeat-secrets`, `crates/xfeat-git`, `crates/xfeat-runtime` and `crates/xfeat-worker` spike prototypes. Follow `README.md` for `mise run setup`, `mise run check`, `mise run rust:check`, `mise run lint:naming`, `mise run xtdb:spike`, `mise run store:spike`, `mise run sandbox:spike`, `mise run sandbox:linux-spike`, `mise run secrets:spike`, `mise run git:spike`, `mise run runtime:spike` and `mise run dev:up`; do not invent commands that do not exist.
+XFeat is at **Ready for Implementation (Core v0.1)**: Block 0 core launch gates passed at `XF-14` on 2026-12-28. Tasks `XF-1`–`XF-10`, `XF-13` and `XF-14` are complete; the non-blocking spikes `XF-11` (terminal) and `XF-12` (Windows) remain open, and Block 1 starts with `XF-15`. The workspace still contains the Block 0 prototypes under `crates/xfeat-*`; implementation crates are added by the tasks tracked in GitHub Issues.
 
-Entry points: `README.md`, `docs/README.md`, `docs/architecture/overview.md`.
+Entry points: `README.md`, `docs/README.md`, `docs/architecture/overview.md` and `docs/planning/roadmap.md`. Toolchains and commands are defined in `mise.toml` and `mise-tasks/`: use `mise run setup`, `mise run check`, `mise run dev:up` and the other existing tasks; do not invent commands that do not exist.
 
 ## Task workflow
 
-For any `XF-<N>` task, follow `docs/process/issue-workflow.md`: read the GitHub
-issue and owning `R7-*` controls, keep the local checklist at `.plans/XF-<N>.md`,
-record spike/clearance evidence in `docs/spikes/XF-<N>.md`, sync docs/ADR/
-traceability/issue on requirement changes, and close only with verified evidence.
-Before staging any captured log under `docs/spikes/evidence/XF-<N>/`, run
-`mise run evidence:redact -- docs/spikes/evidence/XF-<N>/<log>` and verify
-`grep -nE '~/|/(home|Users)/' docs/spikes/evidence/XF-<N>/<log>` has no matches
-(the in-task redaction pipeline does not cover mise's own invocation header).
+For any `XF-<N>` task, follow `docs/process/issue-workflow.md`: read the GitHub issue and owning `R7-*` controls, keep the local checklist at `.plans/XF-<N>.md`, record verification in `docs/spikes/XF-<N>.md`, sync docs/ADR/traceability/issue on requirement changes, and close only with verified evidence. Raw logs, screenshots and binary dumps are not committed: keep transient output under `target/` and run `mise-tasks/evidence/redact` (or `mise run evidence:redact -- <file>`) before attaching any log to a PR or issue. Durable decisions and requirements belong in `docs/adr/` or `docs/architecture/`, not only in a spike report.
 
-Merging a pull request is **not** the end of a task. The closing pull request must
-reference the task issue with `Closes #<N>`. Immediately after merge, switch to
-`main`, pull fast-forward, delete the merged branch, verify the issue is `CLOSED`,
-set the GitHub Project status to `Done` (closing the issue does not do this), post
-the final evidence summary, tick dependent issue checkboxes, and close
-`.plans/XF-<N>.md` with results. Do not report a task as finished while any of
-these remain open; see "Post-merge close-out" in `docs/process/issue-workflow.md`.
+Merging a pull request is **not** the end of a task. The closing pull request must reference the task issue with `Closes #<N>`. Immediately after merge, switch to `main`, pull fast-forward, delete the merged branch, verify the issue is `CLOSED`, set the GitHub Project status to `Done` (closing the issue does not do this), post the final evidence summary, tick dependent issue checkboxes, and close `.plans/XF-<N>.md` with results. Do not report a task as finished while any of these remain open; see "Post-merge close-out" in `docs/process/issue-workflow.md`.
 
 ## Repository skills
 
