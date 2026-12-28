@@ -35,7 +35,7 @@ impl TlsClient {
     fn from_root_store(roots: RootCertStore) -> Result<Self, EgressError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| EgressError::Tls(error.to_string()))?
             .with_root_certificates(roots)
             .with_no_client_auth();
