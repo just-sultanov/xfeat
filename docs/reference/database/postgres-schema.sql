@@ -4,15 +4,15 @@
 --
 -- Ownership and connections:
 --
--- - One-time bootstrap (bootstrap.sql, superuser, once): create roles (xfeat_owner and three groups xfeat_app/xfeat_projector/xfeat_admin, all NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE), create schema extensions owned by xfeat_owner and extension vector in it, transfer schema public and database to xfeat_owner (for ALTER DATABASE ... SET search_path = public, extensions). Separately, the deployment script registers xtdb_clusters rows with the actual log_backend and pgwire_dsn_secret_name of the deployment profile.
+-- - One-time bootstrap (bootstrap.sql, superuser, once): create xfeat_owner (LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE, the migration connection owner), three groups xfeat_app/xfeat_projector/xfeat_admin (NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE) and three LOGIN pool roles xfeat_app_login/xfeat_projector_login/xfeat_admin_login (members of the corresponding groups; passwords come from deployment secrets), create schema extensions owned by xfeat_owner and extension vector in it, transfer schema public and database to xfeat_owner (for ALTER DATABASE ... SET search_path = public, extensions). Separately, the deployment script registers xtdb_clusters rows with the actual log_backend and pgwire_dsn_secret_name of the deployment profile.
 -- - All tables and SECURITY DEFINER functions are owned by xfeat_owner; migrations (second SQL block) run as that role without superuser. The superuser must not own the functions: otherwise they bypass FORCE RLS.
--- - xfeat-server keeps three pools with separate LOGIN roles (members of the groups): xfeat_app (API), xfeat_projector (background loops) and xfeat_admin (provisioning saga only: INSERT/UPDATE on organizations, sync_watermarks, calling provision_organization_memory_partition(); no access to credentials/session/lookup tables).
+-- - xfeat-server keeps three pools with the separate LOGIN roles (members of the groups): xfeat_app (API), xfeat_projector (background loops) and xfeat_admin (provisioning saga only: INSERT/UPDATE on organizations, sync_watermarks, calling provision_organization_memory_partition(); no access to credentials/session/lookup tables).
 
 -- bootstrap.sql — run once by the superuser, BEFORE migrations under xfeat_owner.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xfeat_owner') THEN
-        CREATE ROLE xfeat_owner NOLOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+        CREATE ROLE xfeat_owner LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xfeat_app') THEN
         CREATE ROLE xfeat_app NOLOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
@@ -23,7 +23,19 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xfeat_admin') THEN
         CREATE ROLE xfeat_admin NOLOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
     END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xfeat_app_login') THEN
+        CREATE ROLE xfeat_app_login LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xfeat_projector_login') THEN
+        CREATE ROLE xfeat_projector_login LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xfeat_admin_login') THEN
+        CREATE ROLE xfeat_admin_login LOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE;
+    END IF;
 END $$;
+GRANT xfeat_app TO xfeat_app_login;
+GRANT xfeat_projector TO xfeat_projector_login;
+GRANT xfeat_admin TO xfeat_admin_login;
 
 -- The pgvector extension goes in a separate extensions schema so that a later REVOKE ALL ON ALL FUNCTIONS
 -- IN SCHEMA public FROM PUBLIC does not revoke EXECUTE from pgvector functions and operators (<=>, <->, <#>).
@@ -193,9 +205,19 @@ EXCEPTION WHEN OTHERS THEN RETURN NULL;
 END;
 $$;
 
-REVOKE ALL ON FUNCTION app.constant_time_bytea_equal(BYTEA, BYTEA), app.tenant_context_is_valid(), app.tenant_organization_id(), app.tenant_user_id() FROM PUBLIC;
+CREATE FUNCTION app.tenant_principal() RETURNS TEXT
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+    IF NOT app.tenant_context_is_valid() THEN RETURN NULL; END IF;
+    RETURN nullif(current_setting('app.principal', true), '');
+EXCEPTION WHEN OTHERS THEN RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION app.constant_time_bytea_equal(BYTEA, BYTEA), app.tenant_context_is_valid(), app.tenant_organization_id(), app.tenant_user_id(), app.tenant_principal() FROM PUBLIC;
 GRANT USAGE ON SCHEMA app TO xfeat_app, xfeat_projector, xfeat_admin;
 GRANT EXECUTE ON FUNCTION app.tenant_context_is_valid(), app.tenant_organization_id(), app.tenant_user_id() TO xfeat_app, xfeat_projector, xfeat_admin;
+-- tenant_principal() is an internal helper for SECURITY DEFINER functions owned by xfeat_owner; no direct grant to login roles.
 -- Provision/update key_material only through KMS-backed deployment path under xfeat_owner;
 -- signer key never enters PostgreSQL login roles. During rotation old verify-only keys remain until verify_until.
 
@@ -1671,7 +1693,7 @@ BEGIN
         ) THEN
             RAISE EXCEPTION 'Only organization_owner may finalize user erasure' USING ERRCODE = '42501';
         END IF;
-    ELSIF current_setting('app.principal', true) IS DISTINCT FROM 'gdpr_projector'
+    ELSIF app.tenant_principal() IS DISTINCT FROM 'gdpr_projector'
           OR NOT pg_has_role(session_user, 'xfeat_projector', 'MEMBER') THEN
         RAISE EXCEPTION 'Only organization_owner or the signed gdpr_projector service principal may finalize user erasure' USING ERRCODE = '42501';
     END IF;
@@ -1747,7 +1769,7 @@ DECLARE
 BEGIN
     IF NOT app.tenant_context_is_valid()
        OR v_organization_id IS NULL OR v_user_id IS NULL
-       OR current_setting('app.principal', true) IS DISTINCT FROM 'interactive_user' THEN
+       OR app.tenant_principal() IS DISTINCT FROM 'interactive_user' THEN
         RAISE EXCEPTION 'signed interactive user context required' USING ERRCODE = '42501';
     END IF;
     IF p_request_id IS NULL OR p_subject_kind IS NULL OR p_subject_kind NOT IN ('user_pii', 'memory_entry', 'task_tree')
@@ -1790,13 +1812,16 @@ CREATE FUNCTION advance_erasure_request(
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
     v_request erasure_requests%ROWTYPE;
-    v_principal TEXT := current_setting('app.principal', true);
+    v_principal TEXT;
 BEGIN
     IF NOT app.tenant_context_is_valid()
        OR app.tenant_organization_id() IS NULL
-       OR v_principal IS NULL OR v_principal NOT IN ('gdpr_projector', 'organization_purge')
        OR p_receipt_sha256 IS NULL OR octet_length(p_receipt_sha256) <> 32
        OR p_verified_at IS NULL THEN
+        RAISE EXCEPTION 'signed GDPR service context and verified receipt digest required' USING ERRCODE = '42501';
+    END IF;
+    v_principal := app.tenant_principal();
+    IF v_principal IS NULL OR v_principal NOT IN ('gdpr_projector', 'organization_purge') THEN
         RAISE EXCEPTION 'signed GDPR service context and verified receipt digest required' USING ERRCODE = '42501';
     END IF;
     SELECT * INTO v_request FROM erasure_requests
@@ -1967,7 +1992,7 @@ RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pub
 BEGIN
     IF NOT app.tenant_context_is_valid()
        OR app.tenant_organization_id() IS NULL
-       OR current_setting('app.principal', true) IS DISTINCT FROM 'organization_purge'
+       OR app.tenant_principal() IS DISTINCT FROM 'organization_purge'
        OR p_xtdb_storage_kms_key_ref IS NULL
        OR length(p_xtdb_storage_kms_key_ref) = 0 THEN
         RAISE EXCEPTION 'signed organization_purge service context and non-empty XTDB storage key reference required' USING ERRCODE = '42501';
@@ -2003,7 +2028,7 @@ RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pub
 BEGIN
     IF NOT app.tenant_context_is_valid()
        OR app.tenant_organization_id() IS NULL
-       OR current_setting('app.principal', true) IS DISTINCT FROM 'organization_purge'
+       OR app.tenant_principal() IS DISTINCT FROM 'organization_purge'
        OR p_worker_cache_kms_key_ref IS NULL
        OR length(p_worker_cache_kms_key_ref) = 0 THEN
         RAISE EXCEPTION 'signed organization_purge service context and non-empty KMS key reference required' USING ERRCODE = '42501';
@@ -2048,7 +2073,7 @@ BEGIN
     -- by setting a caller-controlled custom GUC inside this function.
     IF NOT app.tenant_context_is_valid()
        OR app.tenant_organization_id() IS DISTINCT FROM p_organization_id
-       OR current_setting('app.principal', true) IS DISTINCT FROM 'organization_purge' THEN
+       OR app.tenant_principal() IS DISTINCT FROM 'organization_purge' THEN
         RAISE EXCEPTION 'signed organization_purge service context required' USING ERRCODE = '42501';
     END IF;
     IF NOT EXISTS (
@@ -2062,6 +2087,7 @@ BEGIN
           AND subject_kind = 'organization_purge'
           AND status = 'completed'
           AND erasure_tx_id IS NOT NULL
+          AND completed_at IS NOT NULL
           AND ledger_requested_at IS NOT NULL
           AND s3_cleaned_at IS NOT NULL
           AND xtdb_compacted_at IS NOT NULL
@@ -2192,3 +2218,4 @@ REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
 -- Executed under the role owning the objects, which applies all migrations.
 ALTER DEFAULT PRIVILEGES REVOKE ALL ON TABLES FROM PUBLIC;
 ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES IN SCHEMA app REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
