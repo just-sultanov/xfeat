@@ -9,8 +9,11 @@
 //! `WormAuditExporter`.
 
 pub mod auth;
+pub mod auth_context;
 pub mod background;
 pub mod http;
+pub mod iam;
+pub mod idempotency;
 pub mod leader;
 pub mod metrics;
 pub mod projector;
@@ -28,6 +31,20 @@ pub use auth::{
     SessionIssued, SessionMaterial, SessionResponse, WsTicketResponse, auth_router,
     spawn_auth_server,
 };
+pub use auth_context::{
+    AuthContext, OrganizationRole, ProjectRole, UserOrganizationEntry, list_user_organizations,
+    resolve_project_organization, resolve_run_organization,
+};
+pub use iam::{ApiServerHandle, IamService, api_router, iam_router, spawn_api_server};
+pub use idempotency::{
+    BootstrapIdempotencyStart, DEFAULT_IDEMPOTENCY_TTL, HttpReply, IdempotentDomainOutcome,
+    IdempotentOutcome, MAX_IDEMPOTENCY_KEY_LENGTH, PendingBootstrapIdempotency,
+    PendingTenantIdempotency, TenantIdempotencyStart, begin_bootstrap_pg_idempotency,
+    begin_tenant_pg_idempotency, build_domain_idempotency_request, execute_domain_idempotent,
+    finish_bootstrap_pg_idempotency, finish_tenant_pg_idempotency, request_hash,
+    validate_idempotency_key,
+};
+
 pub use background::{BackgroundError, BackgroundRuntime, BackgroundRuntimeHandle};
 pub use http::{HttpError, HttpServerHandle, spawn_http_server};
 pub use leader::{

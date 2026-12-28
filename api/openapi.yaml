@@ -1,0 +1,1013 @@
+openapi: 3.1.0
+info:
+  title: XFeat Control Plane REST API
+  version: 0.1.0
+  description: |
+    Machine-checkable REST v1 contracts owned by `XF-20` (RBAC/ABAC,
+    IAM, Idempotency-Key and X-Min-Tx-Id). Subsequent tasks extend this
+    document with their own operations under `R7-API-01`.
+servers:
+  - url: /
+security:
+  - bearerAuth: []
+  - cookieAuth: []
+paths:
+  /v1/organizations/{organization_id}:
+    parameters:
+      - $ref: "#/components/parameters/organization_id"
+    patch:
+      operationId: updateOrganization
+      summary: Update organization settings
+      description: |
+        `organization_admin+` may update `display_name`, `policy_json`,
+        `internal_egress_allowlist` (stored in `policy_json`) and
+        `retention_days`. Changing `policy_json.allow_self_approval` is
+        owner-only and is rejected with `403 ALLOW_SELF_APPROVAL_OWNER_ONLY`
+        (PostgreSQL SQLSTATE `42501` is also raised by
+        `update_organization_settings()`). Auditors are read-only.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateOrganizationRequest"
+      responses:
+        "200":
+          description: Updated organization summary.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Organization"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/organizations/{organization_id}/memberships:
+    parameters:
+      - $ref: "#/components/parameters/organization_id"
+    get:
+      operationId: listOrganizationMemberships
+      summary: List organization memberships
+      description: |
+        `organization_admin+` or `auditor` (read-only) can list memberships.
+        Member-level callers receive `403`.
+      responses:
+        "200":
+          description: Organization membership list.
+          headers:
+            X-Watermark-Tx-Id:
+              $ref: "#/components/headers/X-Watermark-Tx-Id"
+            X-Stale-Read:
+              $ref: "#/components/headers/X-Stale-Read"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MembershipListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "504":
+          $ref: "#/components/responses/StaleReadTimeout"
+    post:
+      operationId: createOrganizationMembership
+      summary: Add an organization membership
+      description: |
+        `organization_admin+` may add non-owner members; assigning
+        `organization_owner` is owner-only (`403 ORGANIZATION_OWNER_REQUIRED`).
+        For a target without a profile, `email` and `display_name` are
+        required. Auditors cannot hold project or team roles.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateMembershipRequest"
+      responses:
+        "201":
+          description: Membership created.
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Membership"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: Existing membership or Idempotency-Key mismatch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/organizations/{organization_id}/memberships/{user_id}:
+    parameters:
+      - $ref: "#/components/parameters/organization_id"
+      - $ref: "#/components/parameters/user_id"
+    patch:
+      operationId: updateOrganizationMembership
+      summary: Change an organization membership role
+      description: |
+        Assignment or removal of `organization_owner` is owner-only. Demoting
+        the last `organization_owner` returns `409 LAST_ORGANIZATION_OWNER`.
+        Auditors cannot mutate (`403 AUDITOR_READ_ONLY`).
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateMembershipRequest"
+      responses:
+        "200":
+          description: Membership updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Membership"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Last organization_owner protection or Idempotency-Key mismatch.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: deleteOrganizationMembership
+      summary: Remove an organization membership
+      description: |
+        Removing the last `organization_owner` returns
+        `409 LAST_ORGANIZATION_OWNER`; an `organization_admin` cannot remove an
+        `organization_owner`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "204":
+          description: Membership removed.
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+  /v1/organizations/{organization_id}/invitations:
+    parameters:
+      - $ref: "#/components/parameters/organization_id"
+    post:
+      operationId: createInvitation
+      summary: Create an organization invitation
+      description: |
+        `organization_admin+` may invite non-owner roles. Only
+        `organization_owner` may invite with `organization_owner`
+        (`403 ORGANIZATION_OWNER_REQUIRED`). Full invitation acceptance
+        lifecycle is extended by `XF-21`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateInvitationRequest"
+      responses:
+        "201":
+          description: Invitation created; the raw token is returned once.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InvitationCreated"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/projects/{project_id}/memberships:
+    parameters:
+      - $ref: "#/components/parameters/project_id"
+    get:
+      operationId: listProjectMemberships
+      summary: List project memberships
+      description: Any role with read access to the project (`viewer+` or `auditor`).
+      responses:
+        "200":
+          description: Project membership list.
+          headers:
+            X-Watermark-Tx-Id:
+              $ref: "#/components/headers/X-Watermark-Tx-Id"
+            X-Stale-Read:
+              $ref: "#/components/headers/X-Stale-Read"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectMembershipListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "504":
+          $ref: "#/components/responses/StaleReadTimeout"
+    post:
+      operationId: createProjectMembership
+      summary: Add or update a project membership
+      description: |
+        Requires `project_admin+` on the project or `organization_admin+`.
+        The target user must be an organization member; project roles are not
+        assignable to an `auditor`. Auditors receive `403 AUDITOR_READ_ONLY`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertProjectMembershipRequest"
+      responses:
+        "200":
+          description: Existing project membership updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectMembership"
+        "201":
+          description: Project membership created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectMembership"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/projects/{project_id}/memberships/{user_id}:
+    parameters:
+      - $ref: "#/components/parameters/project_id"
+      - $ref: "#/components/parameters/user_id"
+    patch:
+      operationId: updateProjectMembership
+      summary: Change a project membership role
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpsertProjectMembershipRequest"
+      responses:
+        "200":
+          description: Project membership updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectMembership"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: deleteProjectMembership
+      summary: Remove a project membership
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "204":
+          description: Project membership removed.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+  /v1/me/profile:
+    get:
+      operationId: getMyProfile
+      summary: Read the current user's organization profile
+      description: |
+        `organization_id` may be omitted when the user belongs to exactly one
+        organization.
+      parameters:
+        - $ref: "#/components/parameters/profile_organization_id_query"
+      responses:
+        "200":
+          description: Organization profile.
+          headers:
+            X-Watermark-Tx-Id:
+              $ref: "#/components/headers/X-Watermark-Tx-Id"
+            X-Stale-Read:
+              $ref: "#/components/headers/X-Stale-Read"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Profile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "504":
+          $ref: "#/components/responses/StaleReadTimeout"
+    patch:
+      operationId: updateMyProfile
+      summary: Update the current user's profile
+      description: Updates only the authenticated user's own profile; auditors are read-only (`403 AUDITOR_READ_ONLY`).
+      parameters:
+        - $ref: "#/components/parameters/profile_organization_id_query"
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateProfileRequest"
+      responses:
+        "200":
+          description: Profile updated.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Profile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/agent-grants:
+    get:
+      operationId: listAgentGrants
+      summary: List active agent grants
+      description: |
+        Organization `owner`/`admin` and `auditor` see all active grants of the
+        organization; a `project_admin` sees grants intersecting projects they
+        administer. `organization_id` is optional for multi-organization users.
+      parameters:
+        - $ref: "#/components/parameters/agent_grants_organization_id_query"
+      responses:
+        "200":
+          description: Active agent grants.
+          headers:
+            X-Watermark-Tx-Id:
+              $ref: "#/components/headers/X-Watermark-Tx-Id"
+            X-Stale-Read:
+              $ref: "#/components/headers/X-Stale-Read"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentGrantListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "504":
+          $ref: "#/components/responses/StaleReadTimeout"
+    post:
+      operationId: createAgentGrant
+      summary: Create an agent grant
+      description: |
+        Requires `project_admin+` on every `project_ids` entry (or
+        `organization_admin+`). `allowed_secret_ids` must reference secrets of
+        those same projects; otherwise `403 SECRET_OUT_OF_GRANT_SCOPE`.
+        Auditors receive `403 AUDITOR_READ_ONLY`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateAgentGrantRequest"
+      responses:
+        "201":
+          description: Agent grant created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AgentGrant"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/agent-grants/{grant_id}:
+    parameters:
+      - $ref: "#/components/parameters/grant_id"
+    delete:
+      operationId: deleteAgentGrant
+      summary: Revoke an agent grant
+      description: Revokes the grant (`revoked_at`); requires project administration rights for all projects of the grant. Auditors receive `403`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      responses:
+        "204":
+          description: Agent grant revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/IdempotencyConflict"
+  /v1/runs/{run_id}/replay:
+    parameters:
+      - $ref: "#/components/parameters/run_id"
+    post:
+      operationId: replayRun
+      summary: Authorize an explicit run replay
+      description: |
+        `auditor` and project `viewer` receive `403 RUN_REPLAY_FORBIDDEN`
+        because replay creates a run and sandbox. Actual replay execution is
+        extended by `XF-21`.
+      responses:
+        "403":
+          description: Role is read-only and cannot replay runs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "501":
+          description: Replay execution is scheduled with XF-21.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: OIDC Bearer JWT or personal device token (no CSRF required).
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: xfeat_bff_session
+      description: Web BFF session; mutating cookie requests also require Origin/Sec-Fetch-Site and X-CSRF-Token.
+  parameters:
+    organization_id:
+      name: organization_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    project_id:
+      name: project_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    user_id:
+      name: user_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    grant_id:
+      name: grant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    run_id:
+      name: run_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    profile_organization_id_query:
+      name: organization_id
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    agent_grants_organization_id_query:
+      name: organization_id
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    idempotency_key:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Bound to the authenticated `principal_id` (`user:<uuid>`) and
+        `(method, path, key)`. Retrying with the same body replays the stored
+        status/body; a different body returns `409 IDEMPOTENCY_KEY_MISMATCH`.
+        Stored in `idempotency_keys` inside the same PostgreSQL transaction
+        as the mutation.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+    min_tx_id:
+      name: X-Min-Tx-Id
+      in: header
+      required: false
+      description: |
+        Wait for `sync_watermarks.last_applied_tx_id >= X-Min-Tx-Id` before
+        handling the request (default timeout 2 s, maximum 10 s). A timeout
+        returns `504 STALE_READ_TIMEOUT` with `Retry-After` and
+        `X-Watermark-Tx-Id`.
+      schema:
+        type: integer
+        minimum: 0
+    allow_stale_read:
+      name: X-Allow-Stale-Read
+      in: header
+      required: false
+      description: |
+        With `true`, a watermark timeout returns the current data with
+        `200`, `X-Stale-Read: true` and `X-Watermark-Tx-Id` instead of `504`.
+      schema:
+        type: string
+        enum: ["true", "false", "1"]
+  headers:
+    Idempotency-Replayed:
+      description: True when the response was replayed from a stored idempotency record.
+      schema:
+        type: string
+        enum: ["true"]
+    X-Tx-Id:
+      description: XTDB transaction id returned by domain mutations.
+      schema:
+        type: string
+    X-Min-Tx-Id:
+      description: Minimum XTDB transaction id the caller requires to be applied.
+      schema:
+        type: string
+    X-Allow-Stale-Read:
+      description: Caller opt-in for stale-read responses instead of 504.
+      schema:
+        type: string
+    X-Stale-Read:
+      description: Present as `true` when data is returned before the requested watermark.
+      schema:
+        type: string
+        enum: ["true"]
+    X-Watermark-Tx-Id:
+      description: Current `sync_watermarks.last_applied_tx_id`.
+      schema:
+        type: string
+  responses:
+    Unauthorized:
+      description: Missing or invalid authentication.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    Forbidden:
+      description: RBAC/ABAC denial, auditor read-only or owner-only rule.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    NotFound:
+      description: Target resource not found or not visible in the tenant boundary.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    ValidationError:
+      description: Invalid request body, path or query.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    IdempotencyConflict:
+      description: Idempotency-Key reused with a different request body (`IDEMPOTENCY_KEY_MISMATCH`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    StaleReadTimeout:
+      description: Projection watermark did not reach X-Min-Tx-Id within the timeout (`STALE_READ_TIMEOUT`).
+      headers:
+        Retry-After:
+          schema:
+            type: string
+        X-Watermark-Tx-Id:
+          $ref: "#/components/headers/X-Watermark-Tx-Id"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, retryable, request_id, details]
+          properties:
+            code:
+              type: string
+              description: Stable machine code; includes IDEMPOTENCY_KEY_MISMATCH, STALE_READ_TIMEOUT, AUDITOR_READ_ONLY, ORGANIZATION_OWNER_REQUIRED, ALLOW_SELF_APPROVAL_OWNER_ONLY, LAST_ORGANIZATION_OWNER.
+            message:
+              type: string
+            retryable:
+              type: boolean
+            request_id:
+              type: [string, "null"]
+            details:
+              type: object
+    OrganizationRole:
+      type: string
+      enum: [organization_owner, organization_admin, member, auditor]
+    ProjectRole:
+      type: string
+      enum: [project_admin, member, viewer]
+    UpdateOrganizationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        policy_json:
+          type: object
+        internal_egress_allowlist:
+          type: array
+          items:
+            type: object
+        retention_days:
+          type: integer
+          minimum: 1
+    Organization:
+      type: object
+      required:
+        - id
+        - parent_organization_id
+        - slug
+        - display_name
+        - xtdb_isolation_mode
+        - xtdb_cluster_id
+        - xtdb_database_name
+        - provisioning_status
+        - retention_days
+        - active_embedding_model
+        - parent_policy_floor_json
+        - policy_json
+      properties:
+        id:
+          type: string
+          format: uuid
+        parent_organization_id:
+          type: [string, "null"]
+          format: uuid
+        slug:
+          type: string
+        display_name:
+          type: string
+        xtdb_isolation_mode:
+          type: string
+          enum: [shared_cluster, dedicated_cluster]
+        xtdb_cluster_id:
+          type: string
+        xtdb_database_name:
+          type: string
+        provisioning_status:
+          type: string
+          enum: [provisioning, active, provisioning_failed, purging]
+        retention_days:
+          type: integer
+        active_embedding_model:
+          type: string
+        parent_policy_floor_json:
+          type: object
+        policy_json:
+          type: object
+    Membership:
+      type: object
+      required:
+        - user_id
+        - organization_member_id
+        - email
+        - display_name
+        - role
+        - created_at
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        organization_member_id:
+          type: [string, "null"]
+          format: uuid
+        email:
+          type: [string, "null"]
+        display_name:
+          type: [string, "null"]
+        role:
+          $ref: "#/components/schemas/OrganizationRole"
+        created_at:
+          type: string
+          format: date-time
+    MembershipListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Membership"
+    ProjectRoleAssignment:
+      type: object
+      additionalProperties: false
+      required: [project_id, project_role]
+      properties:
+        project_id:
+          type: string
+          format: uuid
+        project_role:
+          $ref: "#/components/schemas/ProjectRole"
+    CreateMembershipRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, role]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        role:
+          $ref: "#/components/schemas/OrganizationRole"
+        email:
+          type: [string, "null"]
+        display_name:
+          type: [string, "null"]
+        project_roles:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProjectRoleAssignment"
+    UpdateMembershipRequest:
+      type: object
+      additionalProperties: false
+      required: [role]
+      properties:
+        role:
+          $ref: "#/components/schemas/OrganizationRole"
+    ProjectMembership:
+      type: object
+      required: [project_id, user_id, project_role, created_at]
+      properties:
+        project_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        project_role:
+          $ref: "#/components/schemas/ProjectRole"
+        created_at:
+          type: string
+          format: date-time
+    ProjectMembershipListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProjectMembership"
+    UpsertProjectMembershipRequest:
+      type: object
+      additionalProperties: false
+      required: [user_id, project_role]
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        project_role:
+          $ref: "#/components/schemas/ProjectRole"
+    Profile:
+      type: object
+      required:
+        - organization_id
+        - user_id
+        - organization_member_id
+        - email
+        - display_name
+      properties:
+        organization_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        organization_member_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+        display_name:
+          type: string
+    UpdateProfileRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        organization_id:
+          type: [string, "null"]
+          format: uuid
+        email:
+          type: [string, "null"]
+        display_name:
+          type: [string, "null"]
+      description: At least one of email or display_name is required.
+    CreateAgentGrantRequest:
+      type: object
+      additionalProperties: false
+      required: [agent_id, project_ids, allowed_scopes]
+      properties:
+        agent_id:
+          type: string
+          format: uuid
+        project_ids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            format: uuid
+        allowed_scopes:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            maxLength: 128
+        allowed_secret_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+    AgentGrant:
+      type: object
+      required:
+        - id
+        - organization_id
+        - agent_id
+        - project_ids
+        - allowed_scopes
+        - allowed_secret_ids
+        - granted_by_user_id
+        - expires_at
+        - revoked_at
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        agent_id:
+          type: string
+          format: uuid
+        project_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        allowed_scopes:
+          type: array
+          items:
+            type: string
+        allowed_secret_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        granted_by_user_id:
+          type: string
+          format: uuid
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+        revoked_at:
+          type: [string, "null"]
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    AgentGrantListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentGrant"
+    CreateInvitationRequest:
+      type: object
+      additionalProperties: false
+      required: [invited_email, role]
+      properties:
+        invited_email:
+          type: string
+          format: email
+        role:
+          $ref: "#/components/schemas/OrganizationRole"
+        initial_project_roles_json:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProjectRoleAssignment"
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+    InvitationCreated:
+      type: object
+      required:
+        - id
+        - organization_id
+        - invited_email
+        - role
+        - initial_project_roles_json
+        - token
+        - expires_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        invited_email:
+          type: string
+        role:
+          $ref: "#/components/schemas/OrganizationRole"
+        initial_project_roles_json:
+          type: array
+        token:
+          type: string
+          description: Raw one-time invitation token; only its SHA-256 is stored.
+        expires_at:
+          type: string
+          format: date-time

@@ -1,0 +1,533 @@
+//! Authorization context (`AuthContext`): the revision-7 organization/project
+//! role lattice plus ABAC attributes used by every Control Plane handler.
+//!
+//! `AuthContext` is always loaded inside a signed `TenantTx` for the target
+//! organization, so `FORCE RLS` and the signed tenant context remain the
+//! database-level tenant boundary. The lattice itself is enforced here before
+//! SQL mutations, and `update_organization_settings()` repeats the
+//! `allow_self_approval` owner-only check in PostgreSQL.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use sqlx::PgConnection;
+use uuid::Uuid;
+use xfeat_core::{OrganizationId, OrganizationMemberId, UserId};
+use xfeat_pg::{PgPools, TenantPrincipal, TenantSigner};
+
+use crate::auth::AuthError;
+
+/// Placeholder organization used only for signed user-scoped transactions
+/// whose SQL functions inspect `app.tenant_user_id()` and never touch tenant
+/// tables (same pattern as `LocalAuthProvider`).
+const USER_SCOPED_CONTEXT_ORGANIZATION: &str = "01900000-0000-7000-8000-000000000000";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrganizationRole {
+    OrganizationOwner,
+    OrganizationAdmin,
+    Member,
+    Auditor,
+}
+
+impl OrganizationRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "organization_owner" => Some(Self::OrganizationOwner),
+            "organization_admin" => Some(Self::OrganizationAdmin),
+            "member" => Some(Self::Member),
+            "auditor" => Some(Self::Auditor),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OrganizationOwner => "organization_owner",
+            Self::OrganizationAdmin => "organization_admin",
+            Self::Member => "member",
+            Self::Auditor => "auditor",
+        }
+    }
+
+    pub const fn is_owner(self) -> bool {
+        matches!(self, Self::OrganizationOwner)
+    }
+
+    pub const fn is_admin_or_owner(self) -> bool {
+        matches!(self, Self::OrganizationOwner | Self::OrganizationAdmin)
+    }
+
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::Auditor)
+    }
+
+    pub const fn has_full_project_access(self) -> bool {
+        matches!(
+            self,
+            Self::OrganizationOwner | Self::OrganizationAdmin | Self::Auditor
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectRole {
+    Viewer,
+    Member,
+    ProjectAdmin,
+}
+
+impl ProjectRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "viewer" => Some(Self::Viewer),
+            "member" => Some(Self::Member),
+            "project_admin" => Some(Self::ProjectAdmin),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Member => "member",
+            Self::ProjectAdmin => "project_admin",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthContext {
+    pub user_id: UserId,
+    pub organization_id: OrganizationId,
+    pub organization_member_id: OrganizationMemberId,
+    pub organization_role: OrganizationRole,
+    pub project_roles: BTreeMap<Uuid, ProjectRole>,
+    pub allow_self_approval: bool,
+}
+
+impl AuthContext {
+    /// Loads the active membership, non-erased profile, project roles and the
+    /// organization's `allow_self_approval` policy flag in the current signed
+    /// tenant transaction. Default-deny: missing membership/profile rows fail
+    /// closed with `403`.
+    pub async fn load(
+        connection: &mut PgConnection,
+        user_id: UserId,
+        organization_id: OrganizationId,
+    ) -> Result<Self, AuthError> {
+        let member_id: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT organization_member_id FROM organization_user_profiles \
+             WHERE organization_id = $1::UUID AND user_id = $2::UUID AND NOT is_erased",
+        )
+        .bind(organization_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_optional(&mut *connection)
+        .await?;
+        let Some(Some(member_uuid)) = member_id else {
+            return Err(AuthError::forbidden(
+                "NOT_ORGANIZATION_MEMBER",
+                "the authenticated user has no active profile in this organization",
+            ));
+        };
+        let organization_member_id = OrganizationMemberId::from_uuid(member_uuid)
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM organization_memberships \
+             WHERE organization_id = $1::UUID AND user_id = $2::UUID",
+        )
+        .bind(organization_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_optional(&mut *connection)
+        .await?;
+        let Some(role) = role.as_deref().and_then(OrganizationRole::parse) else {
+            return Err(AuthError::forbidden(
+                "NOT_ORGANIZATION_MEMBER",
+                "the authenticated user has no active membership in this organization",
+            ));
+        };
+
+        let rows: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT project_id, project_role FROM organization_membership_projects \
+             WHERE organization_id = $1::UUID AND user_id = $2::UUID",
+        )
+        .bind(organization_id.as_uuid())
+        .bind(user_id.as_uuid())
+        .fetch_all(&mut *connection)
+        .await?;
+        let mut project_roles = BTreeMap::new();
+        for (project_id, project_role) in rows {
+            let Some(parsed) = ProjectRole::parse(&project_role) else {
+                return Err(AuthError::internal(format!(
+                    "unexpected project role '{project_role}'"
+                )));
+            };
+            project_roles.insert(project_id, parsed);
+        }
+
+        let policy_json: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT policy_json FROM get_organization_summary()")
+                .fetch_optional(&mut *connection)
+                .await?;
+        let allow_self_approval = policy_json
+            .as_ref()
+            .and_then(|policy| policy.get("allow_self_approval"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+
+        Ok(Self {
+            user_id,
+            organization_id,
+            organization_member_id,
+            organization_role: role,
+            project_roles,
+            allow_self_approval,
+        })
+    }
+
+    pub fn require_not_auditor(&self) -> Result<(), AuthError> {
+        if self.organization_role.is_read_only() {
+            return Err(AuthError::forbidden(
+                "AUDITOR_READ_ONLY",
+                "auditor role is strictly read-only",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn require_organization_admin(&self) -> Result<(), AuthError> {
+        self.require_not_auditor()?;
+        if !self.organization_role.is_admin_or_owner() {
+            return Err(AuthError::forbidden(
+                "ORGANIZATION_ADMIN_REQUIRED",
+                "organization_admin or organization_owner role is required",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn require_organization_owner(&self) -> Result<(), AuthError> {
+        if !self.organization_role.is_owner() {
+            return Err(AuthError::forbidden(
+                "ORGANIZATION_OWNER_REQUIRED",
+                "organization_owner role is required",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Assignment/removal of `organization_owner` is owner-only; an
+    /// `organization_admin` may manage every other role.
+    pub fn require_can_manage_membership_role(
+        &self,
+        existing_role: Option<OrganizationRole>,
+        target_role: OrganizationRole,
+    ) -> Result<(), AuthError> {
+        self.require_not_auditor()?;
+        if !self.organization_role.is_admin_or_owner() {
+            return Err(AuthError::forbidden(
+                "ORGANIZATION_ADMIN_REQUIRED",
+                "organization_admin or organization_owner role is required",
+            ));
+        }
+        if !self.organization_role.is_owner()
+            && (target_role.is_owner() || existing_role.is_some_and(OrganizationRole::is_owner))
+        {
+            return Err(AuthError::forbidden(
+                "ORGANIZATION_OWNER_REQUIRED",
+                "only organization_owner may assign or remove the organization_owner role",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn require_can_invite(&self, invited_role: OrganizationRole) -> Result<(), AuthError> {
+        self.require_not_auditor()?;
+        if !self.organization_role.is_admin_or_owner() {
+            return Err(AuthError::forbidden(
+                "ORGANIZATION_ADMIN_REQUIRED",
+                "organization_admin or organization_owner role is required to invite",
+            ));
+        }
+        if invited_role.is_owner() && !self.organization_role.is_owner() {
+            return Err(AuthError::forbidden(
+                "ORGANIZATION_OWNER_REQUIRED",
+                "only organization_owner may invite with the organization_owner role",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn can_read_project(&self, project_id: Uuid) -> bool {
+        self.organization_role.has_full_project_access()
+            || self.project_roles.contains_key(&project_id)
+    }
+
+    pub fn project_role(&self, project_id: Uuid) -> Option<ProjectRole> {
+        if matches!(
+            self.organization_role,
+            OrganizationRole::OrganizationOwner | OrganizationRole::OrganizationAdmin
+        ) {
+            return Some(ProjectRole::ProjectAdmin);
+        }
+        if self.organization_role == OrganizationRole::Auditor {
+            return Some(ProjectRole::Viewer);
+        }
+        self.project_roles.get(&project_id).copied()
+    }
+
+    pub fn can_manage_project(&self, project_id: Uuid) -> bool {
+        if self.organization_role.is_admin_or_owner() {
+            return true;
+        }
+        self.organization_role == OrganizationRole::Member
+            && self.project_roles.get(&project_id) == Some(&ProjectRole::ProjectAdmin)
+    }
+
+    pub fn require_can_manage_project(&self, project_id: Uuid) -> Result<(), AuthError> {
+        self.require_not_auditor()?;
+        if !self.can_manage_project(project_id) {
+            return Err(AuthError::forbidden(
+                "PROJECT_ADMIN_REQUIRED",
+                "project_admin role on the target project is required",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn require_can_read_project(&self, project_id: Uuid) -> Result<(), AuthError> {
+        if !self.can_read_project(project_id) {
+            return Err(AuthError::forbidden(
+                "PROJECT_ACCESS_DENIED",
+                "the authenticated user has no access to this project",
+            ));
+        }
+        Ok(())
+    }
+
+    /// `run:create` and `run:replay` are allowed for `organization_owner`,
+    /// `organization_admin`, `project_admin` and `member`; `auditor` and
+    /// `viewer` are strictly read-only.
+    pub fn can_replay_run(&self, project_id: Uuid) -> bool {
+        match self.organization_role {
+            OrganizationRole::OrganizationOwner | OrganizationRole::OrganizationAdmin => true,
+            OrganizationRole::Auditor => false,
+            OrganizationRole::Member => matches!(
+                self.project_roles.get(&project_id),
+                Some(ProjectRole::ProjectAdmin | ProjectRole::Member)
+            ),
+        }
+    }
+
+    pub fn require_can_replay_run(&self, project_id: Uuid) -> Result<(), AuthError> {
+        if !self.can_replay_run(project_id) {
+            return Err(AuthError::forbidden(
+                "RUN_REPLAY_FORBIDDEN",
+                "the authenticated role is not allowed to replay runs",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserOrganizationEntry {
+    pub organization_id: OrganizationId,
+    pub role: OrganizationRole,
+}
+
+/// Lists organizations of the authenticated user through the signed
+/// user-scoped TenantTx context and `list_user_organizations()`.
+pub async fn list_user_organizations(
+    pools: &PgPools,
+    signer: &TenantSigner,
+    user_id: UserId,
+) -> Result<Vec<UserOrganizationEntry>, AuthError> {
+    let placeholder_uuid = Uuid::parse_str(USER_SCOPED_CONTEXT_ORGANIZATION)
+        .map_err(|error| AuthError::internal(error.to_string()))?;
+    let placeholder = OrganizationId::from_uuid(placeholder_uuid)
+        .map_err(|error| AuthError::internal(error.to_string()))?;
+    let mut tx = pools
+        .begin_tenant_tx(
+            placeholder,
+            TenantPrincipal::InteractiveUser(user_id),
+            signer,
+        )
+        .await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT organization_id, role FROM list_user_organizations() ORDER BY organization_id",
+    )
+    .fetch_all(tx.connection())
+    .await?;
+    tx.rollback().await?;
+    let mut entries = Vec::with_capacity(rows.len());
+    for (organization_uuid, role) in rows {
+        let organization_id = OrganizationId::from_uuid(organization_uuid)
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+        let role = OrganizationRole::parse(&role)
+            .ok_or_else(|| AuthError::internal(format!("unexpected organization role '{role}'")))?;
+        entries.push(UserOrganizationEntry {
+            organization_id,
+            role,
+        });
+    }
+    Ok(entries)
+}
+
+/// Resolves the organization and active role for a project path
+/// (`/v1/projects/{project_id}/...`) without a global tenant lookup: iterate
+/// the user's organizations under signed tenant contexts and rely on RLS.
+pub async fn resolve_project_organization(
+    pools: &PgPools,
+    signer: &TenantSigner,
+    user_id: UserId,
+    project_id: Uuid,
+) -> Result<Option<(OrganizationId, OrganizationRole)>, AuthError> {
+    for entry in list_user_organizations(pools, signer, user_id).await? {
+        let mut tx = pools
+            .begin_tenant_tx(
+                entry.organization_id,
+                TenantPrincipal::InteractiveUser(user_id),
+                signer,
+            )
+            .await?;
+        let known: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM projection_projects WHERE id = $1::UUID) \
+             OR EXISTS (SELECT 1 FROM organization_membership_projects WHERE project_id = $1::UUID)",
+        )
+        .bind(project_id)
+        .fetch_one(tx.connection())
+        .await?;
+        if !known {
+            tx.rollback().await?;
+            continue;
+        }
+        if entry.role == OrganizationRole::Member {
+            let has_role: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM organization_membership_projects \
+                 WHERE organization_id = $1::UUID AND user_id = $2::UUID AND project_id = $3::UUID)",
+            )
+            .bind(entry.organization_id.as_uuid())
+            .bind(user_id.as_uuid())
+            .bind(project_id)
+            .fetch_one(tx.connection())
+            .await?;
+            tx.rollback().await?;
+            if has_role {
+                return Ok(Some((entry.organization_id, entry.role)));
+            }
+            continue;
+        }
+        tx.rollback().await?;
+        return Ok(Some((entry.organization_id, entry.role)));
+    }
+    Ok(None)
+}
+
+/// Resolves the organization and project of a run path
+/// (`/v1/runs/{run_id}/...`) from the `projection_runs` read model.
+pub async fn resolve_run_organization(
+    pools: &PgPools,
+    signer: &TenantSigner,
+    user_id: UserId,
+    run_id: Uuid,
+) -> Result<Option<(OrganizationId, Uuid)>, AuthError> {
+    for entry in list_user_organizations(pools, signer, user_id).await? {
+        let mut tx = pools
+            .begin_tenant_tx(
+                entry.organization_id,
+                TenantPrincipal::InteractiveUser(user_id),
+                signer,
+            )
+            .await?;
+        let project_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT project_id FROM projection_runs WHERE id = $1::UUID")
+                .bind(run_id)
+                .fetch_optional(tx.connection())
+                .await?;
+        tx.rollback().await?;
+        if let Some(project_id) = project_id {
+            return Ok(Some((entry.organization_id, project_id)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(
+        role: OrganizationRole,
+        project_roles: &[(Uuid, ProjectRole)],
+    ) -> Result<AuthContext, AuthError> {
+        let user = Uuid::parse_str("01900000-0000-7000-8000-000000000001")
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+        let organization = Uuid::parse_str("01900000-0000-7000-8000-000000000002")
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+        let member = Uuid::parse_str("01900000-0000-7000-8000-000000000003")
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+        Ok(AuthContext {
+            user_id: UserId::from_uuid(user)
+                .map_err(|error| AuthError::internal(error.to_string()))?,
+            organization_id: OrganizationId::from_uuid(organization)
+                .map_err(|error| AuthError::internal(error.to_string()))?,
+            organization_member_id: OrganizationMemberId::from_uuid(member)
+                .map_err(|error| AuthError::internal(error.to_string()))?,
+            organization_role: role,
+            project_roles: project_roles.iter().copied().collect(),
+            allow_self_approval: false,
+        })
+    }
+
+    #[test]
+    fn auditor_is_strictly_read_only_including_replay() -> Result<(), AuthError> {
+        let auditor = context(OrganizationRole::Auditor, &[])?;
+        assert!(auditor.require_not_auditor().is_err());
+        assert!(auditor.require_organization_admin().is_err());
+        assert!(!auditor.can_replay_run(Uuid::nil()));
+        assert!(auditor.require_can_replay_run(Uuid::nil()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn project_lattice_default_denies_members() -> Result<(), AuthError> {
+        let project = Uuid::nil();
+        let member = context(OrganizationRole::Member, &[(project, ProjectRole::Member)])?;
+        assert!(member.can_read_project(project));
+        assert!(!member.can_manage_project(project));
+        assert!(member.can_replay_run(project));
+
+        let viewer = context(OrganizationRole::Member, &[(project, ProjectRole::Viewer)])?;
+        assert!(viewer.can_read_project(project));
+        assert!(!viewer.can_manage_project(project));
+        assert!(!viewer.can_replay_run(project));
+
+        let no_roles = context(OrganizationRole::Member, &[])?;
+        assert!(!no_roles.can_read_project(project));
+        assert!(!no_roles.can_manage_project(project));
+
+        let admin = context(OrganizationRole::OrganizationAdmin, &[])?;
+        assert!(admin.can_manage_project(project));
+        assert!(admin.require_can_manage_project(project).is_ok());
+        assert!(
+            admin
+                .require_can_manage_membership_role(None, OrganizationRole::Member)
+                .is_ok()
+        );
+        assert!(
+            admin
+                .require_can_manage_membership_role(None, OrganizationRole::OrganizationOwner)
+                .is_err()
+        );
+        assert!(
+            admin
+                .require_can_invite(OrganizationRole::OrganizationOwner)
+                .is_err()
+        );
+        Ok(())
+    }
+}
