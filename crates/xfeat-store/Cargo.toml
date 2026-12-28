@@ -21,7 +21,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 tokio-postgres.workspace = true
-uuid = { workspace = true, features = ["serde", "v7"] }
+uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 xfeat-xtdb.workspace = true

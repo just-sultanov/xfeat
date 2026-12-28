@@ -11,14 +11,14 @@ dependencies:
   deployed_files:
   - .agents/skills/xfeat-repo-workflow
   - .agents/skills/xfeat-repo-workflow/SKILL.md
-  - .agents/skills/xfeat-rev7-review
-  - .agents/skills/xfeat-rev7-review/SKILL.md
+  - .agents/skills/xfeat-review
+  - .agents/skills/xfeat-review/SKILL.md
   deployed_file_hashes:
-    .agents/skills/xfeat-repo-workflow/SKILL.md: sha256:efb29eaf42684fabf3a42fff82ab647a2516bbe9e68d04c19e891be4bc1c9d20
-    .agents/skills/xfeat-rev7-review/SKILL.md: sha256:5e5b24c091e8eea987c33ab12c9c852bf6063d8da48b0771b3bfbb4ed73df94e
+    .agents/skills/xfeat-repo-workflow/SKILL.md: sha256:667f2415f9c655f15e8911a2ca77a34b9207473bae10f9c9b26941f611b2c621
+    .agents/skills/xfeat-review/SKILL.md: sha256:43a127d3f2d79658cbd8eaa6dc12219767e278bd3160cd885ee421ea1d2f30d1
   source: local
   local_path: ./ai/xfeat-skills
-  content_hash: sha256:a13eea66c9196c3b2571d82e23428ebf39b2f677f2586f14ce4c659448eae324
+  content_hash: sha256:ebd6040c1ed69f9682adba5b05ac3d18aeff657bc37117f2263595001112aa47
   package_targets:
   - agent-skills
   - opencode
@@ -6377,10 +6377,10 @@ deployments:
   owners:
   - ./ai/xfeat-skills
   active_owner: ./ai/xfeat-skills
-  content_hash: sha256:efb29eaf42684fabf3a42fff82ab647a2516bbe9e68d04c19e891be4bc1c9d20
+  content_hash: sha256:667f2415f9c655f15e8911a2ca77a34b9207473bae10f9c9b26941f611b2c621
 - kind: project-relative
   target: agent-skills
-  value: .agents/skills/xfeat-rev7-review
+  value: .agents/skills/xfeat-review
   runtime: null
   scope: project
   owners:
@@ -6389,13 +6389,13 @@ deployments:
   content_hash: null
 - kind: project-relative
   target: agent-skills
-  value: .agents/skills/xfeat-rev7-review/SKILL.md
+  value: .agents/skills/xfeat-review/SKILL.md
   runtime: null
   scope: project
   owners:
   - ./ai/xfeat-skills
   active_owner: ./ai/xfeat-skills
-  content_hash: sha256:5e5b24c091e8eea987c33ab12c9c852bf6063d8da48b0771b3bfbb4ed73df94e
+  content_hash: sha256:43a127d3f2d79658cbd8eaa6dc12219767e278bd3160cd885ee421ea1d2f30d1
 - kind: project-relative
   target: opencode
   value: .opencode/agents/apm-expert.md

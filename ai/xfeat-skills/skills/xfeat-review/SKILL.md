@@ -1,9 +1,11 @@
 ---
-name: xfeat-rev7-review
-description: Use when reviewing XFeat specification edits, architecture changes, ADRs, tasks, schemas, or future implementation against revision-7 controls. Checks precedence, review-control coverage, traceability, open questions, version pins, spike evidence, and security/privacy invariants.
+name: xfeat-review
+description: Use when reviewing XFeat specification edits, architecture changes, ADRs, tasks, schemas, or future implementation against the repository review contracts in docs/reference/review-r7.md and review-controls.md. Use it for every XFeat diff, PR, or compliance review; it checks precedence, review-control coverage, traceability, open questions, version pins, spike evidence, and security/privacy invariants.
 ---
 
-# XFeat revision-7 compliance review
+# XFeat review checklist
+
+The normative sources are `docs/reference/review-r7.md` and `docs/reference/review-controls.md`; this checklist is a quick index and they override it on conflict.
 
 Run this checklist on the diff and its related docs; report concrete files/lines and avoid claiming implementation exists without evidence.
 
@@ -33,4 +35,4 @@ Run this checklist on the diff and its related docs; report concrete files/lines
 
 5. **Verification / honesty**
    - Confirm docs distinguish verified facts, spike-required vendor behavior, and unimplemented plans. No `[REQUIRES VERIFICATION]` item may be described as proven.
-   - If code tests or `mise` tasks exist, run the narrowest relevant checks and report exact commands/results; if they do not exist (pre-`XF-1` docs-only repo), state that verification was manual.
+   - If relevant tests or `mise` tasks exist, run the narrowest relevant checks and report exact commands/results; if they do not exist, state that verification was manual.
