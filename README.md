@@ -2,7 +2,7 @@
 
 XFeat is a platform for orchestrating AI development agents: multi-user task control, a distributed pool of isolated worker nodes, long-lived agent memory with provenance, and bitemporal run reproducibility based on immutable context manifests.
 
-> **Status:** pre-spike baseline (technical specification v1, revision 7, 2026-12-26). The architecture and protocol contracts are frozen for Block 0 spikes; vendor-specific guarantees are validated by spikes.
+> **Status:** ready for implementation — Core v0.1 (technical specification v1, revision 7, 2026-12-26; Block 0 core launch gates passed at `XF-14` on 2026-12-28, see the [gate report](docs/spikes/XF-14.md)). Block 1 starts with `XF-15`; non-blocking spikes `XF-11`/`XF-12` and `[REQUIRES VERIFICATION]` items remain tracked.
 
 ## Prerequisites
 

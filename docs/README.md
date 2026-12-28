@@ -33,6 +33,7 @@ Index of the English project documentation (technical specification v1, revision
 ## Planning
 
 - [Roadmap and gates](planning/roadmap.md)
+- [Core launch gate report (XF-14)](spikes/XF-14.md) — Block 0 decisions, Q1/Q3/Q8/Q9 and Plan B1–B5 outcomes
 - [Traceability matrix](planning/traceability.md)
 - [Spike and clearance evidence](spikes/README.md) — `docs/spikes/XF-<N>.md` convention for go/no-go evidence
 - [Risks and alternatives](planning/risks-and-alternatives.md)
