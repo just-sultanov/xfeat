@@ -32,7 +32,7 @@
   - `rcgen 0.14.12` (ring feature), `ring 0.17.14`, `rustls 0.23.49` (ring/std/tls12 features, no aws-lc-rs), `rustls-pki-types 1.16.0`, `rustls-webpki 0.103.17`, `webpki-roots 1.0.12`.
 - Test boundaries:
   - no external network access is required; upstream TLS servers and certificates are generated in memory by `rcgen`;
-  - DNS is scripted and the socket dialer maps the expected pinned global `SocketAddr` (`93.184.216.34:443`) to the local TLS server, asserting that only the pinned numeric address is dialed;
+  - DNS is scripted and the socket dialer maps the expected pinned global `SocketAddr` (`93.184.216.34:443`, the legacy public IPv4 address of the IANA `example.com` domain, used only as a scripted DNS answer) to the local TLS server, asserting that only the pinned numeric address is dialed; no packet is sent to that third-party address;
   - the secret value is the clearly fake test fixture `sk-ant-test-fixture-only-...`, never a real key; no real Claude Code binary is installed on the host and no real API call was made;
   - `claude` was not found on the host (`which claude` returned no path), so real CLI acceptance remains a manual follow-up outside CI (roadmap Block 2).
 - Host limitation: `mise` reports `cargo:sqlx-cli@0.9.1 (missing)` and its auto-install fails on this host because `pkg-config`/OpenSSL headers are unavailable. The spike was therefore run with `mise run --skip-tools secrets:spike`; the canonical command remains `mise run secrets:spike` after `mise run setup` installs the pinned toolchain.

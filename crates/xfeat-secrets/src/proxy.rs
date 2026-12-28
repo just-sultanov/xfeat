@@ -859,6 +859,7 @@ mod tests {
 
     #[test]
     fn proxy_accepts_global_resolver() -> Result<(), Box<dyn std::error::Error>> {
+        // Legacy example.com address used only as a scripted resolver answer.
         let ip: IpAddr = "93.184.216.34".parse()?;
         let resolver = Arc::new(FixedResolver(ip));
         let proxy = super::SecretlessProxy::new(

@@ -176,6 +176,7 @@ mod tests {
                 "{forbidden} must be blocked"
             );
         }
+        // 93.184.216.34 is the legacy example.com address; filter input only.
         for allowed in ["1.1.1.1", "8.8.8.8", "93.184.216.34"] {
             assert!(is_global_ip(ipv4(allowed)?), "{allowed} must be global");
         }

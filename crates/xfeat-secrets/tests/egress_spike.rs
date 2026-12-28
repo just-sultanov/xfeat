@@ -23,7 +23,13 @@ type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
 const TEST_SECRET: &str = "sk-ant-test-fixture-only-0123456789abcdef";
-const GLOBAL_UPSTREAM_IP: &str = "93.184.216.34";
+/// Legacy public IPv4 address of `example.com` (the IANA example domain).
+///
+/// It is used only as the scripted DNS answer for the allowed upstream test:
+/// `MappingDialer` asserts the proxy dials this pinned numeric address and
+/// redirects the connection to the local loopback TLS mock, so no packet is
+/// ever sent to this third-party address.
+const EXAMPLE_COM_IPV4: &str = "93.184.216.34";
 const UPSTREAM_HOST: &str = "api.anthropic.com";
 
 fn test_error(message: impl Into<String>) -> TestError {
@@ -376,7 +382,7 @@ fn anthropic_base_url_rewrite_injects_api_key_without_raw_key_in_guest() -> Test
         1,
     )?;
 
-    let global_ip: IpAddr = GLOBAL_UPSTREAM_IP.parse()?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
     let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
     let expected_dial = SocketAddr::new(global_ip, 443);
     let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
@@ -459,7 +465,7 @@ fn anthropic_base_url_rewrite_injects_api_key_without_raw_key_in_guest() -> Test
     }
 
     println!(
-        "xf6: base_url_rewrite host={UPSTREAM_HOST} pinned_ip={GLOBAL_UPSTREAM_IP} sni={UPSTREAM_HOST} \
+        "xf6: base_url_rewrite host={UPSTREAM_HOST} pinned_ip={EXAMPLE_COM_IPV4} sni={UPSTREAM_HOST} \
          injected_header=x-api-key guest_auth_headers_stripped=true raw_key_in_guest_request=false \
          raw_key_in_guest_response=false redirects_followed=0"
     );
@@ -477,7 +483,7 @@ fn dns_rebinding_to_metadata_and_mapped_ipv6_is_blocked() -> TestResult {
         1,
     )?;
 
-    let global_ip: IpAddr = GLOBAL_UPSTREAM_IP.parse()?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
     let metadata_ip: IpAddr = "169.254.169.254".parse()?;
     let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse()?;
     let resolver = ScriptedResolver::new(vec![
@@ -560,7 +566,7 @@ fn http_redirect_to_internal_ip_is_blocked_without_following() -> TestResult {
     let (upstream_address, record, upstream_handle) =
         spawn_tls_upstream(leaf_der.clone(), key_der.clone_key(), redirect_response, 1)?;
 
-    let global_ip: IpAddr = GLOBAL_UPSTREAM_IP.parse()?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
     let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
     let expected_dial = SocketAddr::new(global_ip, 443);
     let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
@@ -619,7 +625,7 @@ fn certificate_and_binding_mismatches_are_rejected() -> TestResult {
         1,
     )?;
 
-    let global_ip: IpAddr = GLOBAL_UPSTREAM_IP.parse()?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
     let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
     let expected_dial = SocketAddr::new(global_ip, 443);
     let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
@@ -731,7 +737,7 @@ fn upstream_response_echoing_secret_is_blocked() -> TestResult {
         1,
     )?;
 
-    let global_ip: IpAddr = GLOBAL_UPSTREAM_IP.parse()?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
     let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
     let expected_dial = SocketAddr::new(global_ip, 443);
     let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
@@ -790,7 +796,7 @@ fn optional_ephemeral_ca_mitm_terminates_and_still_injects_header() -> TestResul
         1,
     )?;
 
-    let global_ip: IpAddr = GLOBAL_UPSTREAM_IP.parse()?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
     let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
     let expected_dial = SocketAddr::new(global_ip, 443);
     let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
