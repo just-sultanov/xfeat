@@ -1,0 +1,59 @@
+[runtime:spike] $ <repo>/mise-tasks/runtime/spike
+[runtime:spike] <repo>/target/xf8-spike/bin/xf8-session: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
+[runtime:spike] runsc version release-20261228.0
+[runtime:spike] spec: 1.2.1
+[runtime:spike] rustc 1.100.1 (20ddd0171 2026-11-25)
+[runtime:spike] cargo 1.100.1 (3acc79c0c 2026-11-05)
+[runtime:spike]    Compiling xfeat-runtime v0.1.0 (<repo>/crates/xfeat-runtime)
+[runtime:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.32s
+[runtime:spike]      Running unittests src/lib.rs (target/debug/build/xfeat-runtime/d8ee59b731486abf/out/xfeat_runtime-d8ee59b731486abf)
+[runtime:spike] 
+[runtime:spike] running 4 tests
+[runtime:spike] test snapshot::tests::rejects_path_traversal_on_pack_and_unpack ... ok
+[runtime:spike] test snapshot::tests::pack_unpack_roundtrip_is_deterministic ... ok
+[runtime:spike] test snapshot::tests::rejects_workspace_over_disk_mb_limit ... ok
+[runtime:spike] test snapshot::tests::rejects_archive_over_max_snapshot_mb_limit ... ok
+[runtime:spike] 
+[runtime:spike] test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[runtime:spike] 
+[runtime:spike]    Compiling xfeat-runtime v0.1.0 (<repo>/crates/xfeat-runtime)
+[runtime:spike]    Compiling xfeat-worker v0.1.0 (<repo>/crates/xfeat-worker)
+[runtime:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.82s
+[runtime:spike]      Running unittests src/lib.rs (target/debug/build/xfeat-worker/c6814c58e9cc2995/out/xfeat_worker-c6814c58e9cc2995)
+[runtime:spike] 
+[runtime:spike] running 0 tests
+[runtime:spike] 
+[runtime:spike] test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[runtime:spike] 
+[runtime:spike]    Compiling xfeat-worker v0.1.0 (<repo>/crates/xfeat-worker)
+[runtime:spike]     Finished `test` profile [unoptimized + debuginfo] target(s) in 2.22s
+[runtime:spike]      Running tests/pause_resume_spike.rs (target/debug/build/xfeat-worker/fd3aa85c32a4f1f6/out/pause_resume_spike-fd3aa85c32a4f1f6)
+[runtime:spike] 
+[runtime:spike] running 5 tests
+[runtime:spike] test pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot ... xf8: pre_commit_failure xtdb_committed=false compensated_refs=0 objects=0 lease_present=true run_status=running token=1
+[runtime:spike] xf8: oversize_snapshot_rejected=true lease_present=true refs=0
+[runtime:spike] ok
+[runtime:spike] test pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_release ... xf8: sandbox_a ready: READY role=agent session_id=session-01a2bcfc-88f8-77ee-ba53-525d22c22d59 turns=3 node=node-a
+[runtime:spike] xf8: pause committed outcome=WaitingHuman token=2 s3_key=organizations/01a2bcfc-8845-7381-b83e-567e65a62ed9/runs/01a2bcfc-88a0-7270-a126-cffba432464c/workspace-snapshots/1-01a2bcfc-8965-719b-9e30-018f06ef5de2.tar.enc sha256=befebc21c2a751a3607b39e7e665490017e04f81ca3a12295c59e65561da5a4a size=7196 workspace_bytes=293 session_bytes=232
+[runtime:spike] xf8: pause_order_steps=6 steps=["SandboxQuiesced: leases=1 refs=[] queue_status=leased queue_token=1 run_status=running run_token=1 outcome=None", "SnapshotUploaded: leases=1 refs=[] queue_status=leased queue_token=1 run_status=running run_token=1 outcome=None", "ReferenceRegisteredPending: leases=1 refs=[(\"pending\", false)] queue_status=leased queue_token=1 run_status=running run_token=1 outcome=None", "XtDbPauseCommitted: leases=1 refs=[(\"pending\", false)] queue_status=leased queue_token=1 run_status=waiting_human run_token=2 outcome=Some(WaitingHuman)", "SnapshotPinned: leases=1 refs=[(\"pinned\", true)] queue_status=leased queue_token=1 run_status=waiting_human run_token=2 outcome=Some(WaitingHuman)", "LeaseReleased: leases=0 refs=[(\"pinned\", true)] queue_status=paused_waiting_human queue_token=2 run_status=waiting_human run_token=2 outcome=Some(WaitingHuman)"]
+[runtime:spike] xf8: snapshot_encrypted=true plaintext_absent=true object_count=1 refs=[("pinned", true)]
+[runtime:spike] xf8: pause_replay idempotent=true transition_rows=1
+[runtime:spike] xf8: stale_worker_rejected=true old_token=1
+[runtime:spike] xf8: approval_resumed token=3 queue_status=ready resume_count=1 attempt=0
+[runtime:spike] xf8: claimed_on_node_b token=4 attempt=0
+[runtime:spike] xf8: prepare_run_context run_node_reassigned=true event_id=01a2bcfc-8f4e-7334-aa51-bcc76a751b03 attempt=0 resume_count=1
+[runtime:spike] xf8: sandbox_b ready: READY role=restore session_id=session-01a2bcfc-88f8-77ee-ba53-525d22c22d59 turns=0 node=node-b
+[runtime:spike] xf8: resume_on_node_b session_id=session-01a2bcfc-88f8-77ee-ba53-525d22c22d59 turns=3->4 node=node-b workspace_files=5 transcript_turns=4
+[runtime:spike] xf8: no_orphaned_snapshots=true pinned_refs=1 objects=1 old_sandbox_stopped=true
+[runtime:spike] ok
+[runtime:spike] test preapproved_pause_lost_wakeup_queues_without_waiting ... xf8: lost_wakeup outcome=queued queue_status=ready resume_count=1 attempt=0 lease_present=false snapshot_pinned=true
+[runtime:spike] ok
+[runtime:spike] test projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failure ... xf8: after_commit_failure xtdb_committed=true run_token=2 snapshot_state=pending lease_present=true queue_status=leased objects=1
+[runtime:spike] xf8: projector_fallback pinned_snapshot=true lease_released=true idempotent_replay=true queue_status=paused_waiting_human
+[runtime:spike] ok
+[runtime:spike] test rejected_approval_pause_fails_run_and_releases_lease ... xf8: rejected_approval outcome=failed task_status=failed queue_status=completed lease_present=false snapshot_pinned=true
+[runtime:spike] ok
+[runtime:spike] 
+[runtime:spike] test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.85s
+[runtime:spike] 
+[runtime:spike] Finished in 39.58s

@@ -6938,6 +6938,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xfeat-runtime"
+version = "0.1.0"
+dependencies = [
+ "sha2 0.11.3",
+ "tar",
+ "tempfile",
+]
+
+[[package]]
 name = "xfeat-sandbox"
 version = "0.1.0"
 
@@ -6993,6 +7002,21 @@ dependencies = [
  "wasm-bindgen",
  "web-sys",
  "xfeat-ui",
+]
+
+[[package]]
+name = "xfeat-worker"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tokio-postgres",
+ "uuid",
+ "xfeat-runtime",
+ "xfeat-store",
+ "xfeat-xtdb",
 ]
 
 [[package]]
