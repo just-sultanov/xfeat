@@ -1,0 +1,482 @@
+syntax = "proto3";
+
+package xfeat.worker.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// WorkerService is the mTLS gRPC contract between xfeat-worker (outbound
+// connection behind NAT, Zero Direct DB Access) and xfeat-server.
+// Every run-scoped RPC carries the authoritative fencing_token; CommitUsage is
+// instead authorized by the stored reservation and usage_events.fencing_token.
+service WorkerService {
+  rpc EnrollNode(EnrollNodeRequest) returns (EnrollNodeResponse);
+  rpc RenewNodeCert(RenewNodeCertRequest) returns (RenewNodeCertResponse);
+  rpc HeartbeatNode(HeartbeatNodeRequest) returns (HeartbeatNodeResponse);
+  rpc ClaimRun(ClaimRunRequest) returns (ClaimRunResponse);
+  rpc PrepareRunContext(PrepareRunContextRequest) returns (PrepareRunContextResponse);
+  rpc RegisterWorkspaceBaseBundle(RegisterWorkspaceBaseBundleRequest) returns (RegisterWorkspaceBaseBundleResponse);
+  rpc ExtendLease(ExtendLeaseRequest) returns (ExtendLeaseResponse);
+  rpc PauseRunForHuman(PauseRunForHumanRequest) returns (PauseRunForHumanResponse);
+  rpc ReportRunTransition(ReportRunTransitionRequest) returns (ReportRunTransitionResponse);
+  rpc ReserveBudget(ReserveBudgetRequest) returns (ReserveBudgetResponse);
+  rpc ExtendBudgetReservation(ExtendBudgetReservationRequest) returns (ExtendBudgetReservationResponse);
+  rpc CommitUsage(CommitUsageRequest) returns (CommitUsageResponse);
+  rpc FetchRunSecrets(FetchRunSecretsRequest) returns (FetchRunSecretsResponse);
+  rpc GetArtifactUploadUrl(GetArtifactUploadUrlRequest) returns (GetArtifactUploadUrlResponse);
+  rpc UploadArtifactChunk(UploadArtifactChunkRequest) returns (UploadArtifactChunkResponse);
+  rpc StreamRunIO(stream StreamRunIoRequest) returns (stream StreamRunIoResponse);
+}
+
+enum AgentRuntimeKind {
+  AGENT_RUNTIME_KIND_UNSPECIFIED = 0;
+  AGENT_RUNTIME_KIND_CLAUDE_CODE_CLI = 1;
+  AGENT_RUNTIME_KIND_CODEX_CLI = 2;
+  AGENT_RUNTIME_KIND_OPENCODE_CLI = 3;
+  AGENT_RUNTIME_KIND_PI_CLI = 4;
+  AGENT_RUNTIME_KIND_ANTIGRAVITY_CLI = 5;
+  AGENT_RUNTIME_KIND_ACP_GENERIC = 6;
+  AGENT_RUNTIME_KIND_MOCK_DETERMINISTIC = 7;
+}
+
+enum IsolationTier {
+  ISOLATION_TIER_UNSPECIFIED = 0;
+  ISOLATION_TIER_USERSPACE_KERNEL = 1;
+  ISOLATION_TIER_MICROVM = 2;
+}
+
+enum SandboxRuntime {
+  SANDBOX_RUNTIME_UNSPECIFIED = 0;
+  SANDBOX_RUNTIME_KATA = 1;
+  SANDBOX_RUNTIME_GVISOR = 2;
+  SANDBOX_RUNTIME_LIBKRUN = 3;
+  SANDBOX_RUNTIME_DOCKER_SANDBOX = 4;
+  SANDBOX_RUNTIME_PODMAN_MICROVM = 5;
+  SANDBOX_RUNTIME_WINDOWS_WHP = 6;
+}
+
+enum SandboxAttestationStatus {
+  SANDBOX_ATTESTATION_STATUS_UNSPECIFIED = 0;
+  SANDBOX_ATTESTATION_STATUS_OPERATOR_MANAGED = 1;
+  SANDBOX_ATTESTATION_STATUS_ATTESTED = 2;
+  SANDBOX_ATTESTATION_STATUS_UNATTESTED = 3;
+}
+
+enum WorkerNodeScope {
+  WORKER_NODE_SCOPE_UNSPECIFIED = 0;
+  WORKER_NODE_SCOPE_SHARED_ORGANIZATION = 1;
+  WORKER_NODE_SCOPE_PROJECT_DEDICATED = 2;
+  WORKER_NODE_SCOPE_PERSONAL_LOCAL = 3;
+}
+
+enum WorkerNodeStatus {
+  WORKER_NODE_STATUS_UNSPECIFIED = 0;
+  WORKER_NODE_STATUS_ONLINE = 1;
+  WORKER_NODE_STATUS_DRAINING = 2;
+  WORKER_NODE_STATUS_OFFLINE = 3;
+  WORKER_NODE_STATUS_REVOKED = 4;
+}
+
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  RUN_STATUS_QUEUED = 1;
+  RUN_STATUS_LEASED = 2;
+  RUN_STATUS_RUNNING = 3;
+  RUN_STATUS_WAITING_HUMAN = 4;
+  RUN_STATUS_SUCCEEDED = 5;
+  RUN_STATUS_FAILED = 6;
+  RUN_STATUS_CANCELLED = 7;
+  RUN_STATUS_TIMED_OUT = 8;
+}
+
+enum WorkspaceRepositoryMode {
+  WORKSPACE_REPOSITORY_MODE_UNSPECIFIED = 0;
+  WORKSPACE_REPOSITORY_MODE_RO = 1;
+  WORKSPACE_REPOSITORY_MODE_RW = 2;
+}
+
+enum SecretDeliveryMode {
+  SECRET_DELIVERY_MODE_UNSPECIFIED = 0;
+  SECRET_DELIVERY_MODE_EGRESS_PROXY = 1;
+  SECRET_DELIVERY_MODE_GIT_GATEWAY = 2;
+  SECRET_DELIVERY_MODE_SSH_SIGNING_PROXY = 3;
+  SECRET_DELIVERY_MODE_WEBHOOK_SIGNING = 4;
+}
+
+enum UsageEventStatus {
+  USAGE_EVENT_STATUS_UNSPECIFIED = 0;
+  USAGE_EVENT_STATUS_COMMITTED = 1;
+  USAGE_EVENT_STATUS_COMMITTED_LATE = 2;
+}
+
+enum A2uiTrustLevel {
+  A2UI_TRUST_LEVEL_UNSPECIFIED = 0;
+  A2UI_TRUST_LEVEL_SERVER_TRUSTED = 1;
+  A2UI_TRUST_LEVEL_AGENT_UNTRUSTED = 2;
+}
+
+message EnrollNodeRequest {
+  string join_token = 1;
+  string name = 2;
+  WorkerNodeScope scope = 3;
+  optional string project_id = 4;
+  string os = 5;
+  string arch = 6;
+  repeated SandboxRuntime sandbox_runtimes = 7;
+  repeated AgentRuntimeKind installed_agent_runtimes = 8;
+  uint32 max_concurrency = 9;
+  map<string, string> labels = 10;
+  string certificate_request_pem = 11;
+  optional SandboxAttestationStatus attestation_status = 12;
+}
+
+message EnrollNodeResponse {
+  string organization_id = 1;
+  string node_id = 2;
+  string certificate_pem = 3;
+  repeated string ca_chain_pem = 4;
+  google.protobuf.Timestamp expires_at = 5;
+  string cert_fingerprint = 6;
+  repeated IsolationTier supported_isolation_tiers = 7;
+}
+
+message RenewNodeCertRequest {
+  string certificate_request_pem = 1;
+}
+
+message RenewNodeCertResponse {
+  string certificate_pem = 1;
+  repeated string ca_chain_pem = 2;
+  google.protobuf.Timestamp expires_at = 3;
+  string cert_fingerprint = 4;
+}
+
+message HeartbeatNodeRequest {}
+
+message HeartbeatNodeResponse {
+  google.protobuf.Timestamp server_time = 1;
+  int64 leader_epoch = 2;
+}
+
+message ClaimRunRequest {}
+
+message ClaimedRun {
+  string run_id = 1;
+  string organization_id = 2;
+  string project_id = 3;
+  string task_id = 4;
+  string agent_id = 5;
+  string triggered_by_organization_member_id = 6;
+  uint32 attempt = 7;
+  uint64 fencing_token = 8;
+  SandboxRuntime selected_sandbox_runtime = 9;
+  IsolationTier required_isolation_tier = 10;
+  bool require_attested_sandbox = 11;
+  repeated SandboxRuntime allowed_sandbox_runtimes = 12;
+  AgentRuntimeKind agent_runtime_kind = 13;
+  map<string, string> required_labels = 14;
+  int32 priority = 15;
+  google.protobuf.Timestamp lease_expires_at = 16;
+  string run_scoped_jwt = 17;
+  uint64 timeout_sec = 18;
+}
+
+message ClaimRunResponse {
+  optional ClaimedRun run = 1;
+}
+
+message PrepareRunContextRequest {
+  string run_id = 1;
+  uint64 fencing_token = 2;
+}
+
+message SkillBundlePin {
+  string skill_bundle_id = 1;
+  string slug = 2;
+  string version = 3;
+  string bundle_s3_key = 4;
+  string bundle_sha256 = 5;
+}
+
+message WorkspaceRepository {
+  string repository_id = 1;
+  string slug = 2;
+  WorkspaceRepositoryMode mode = 3;
+  string base_commit_sha = 4;
+  string branch_repository_token = 5;
+}
+
+message WorkspaceBranch {
+  string repository_id = 1;
+  string slug = 2;
+  WorkspaceRepositoryMode mode = 3;
+  string branch_name = 4;
+}
+
+message RunInputManifest {
+  string run_id = 1;
+  string organization_id = 2;
+  string assigned_node_id = 3;
+  google.protobuf.Timestamp snapshot_system_time = 4;
+  int64 snapshot_tx_id = 5;
+  google.protobuf.Timestamp snapshot_valid_time = 6;
+  uint32 task_version = 7;
+  uint32 agent_profile_version = 8;
+  repeated SkillBundlePin skill_bundles_pinned = 9;
+  string skills_lock_sha256 = 10;
+  string agent_config_snapshot_s3_key = 11;
+  string agent_config_sha256 = 12;
+  IsolationTier required_isolation_tier = 13;
+  SandboxRuntime selected_sandbox_runtime = 14;
+  SandboxAttestationStatus sandbox_attestation_status = 15;
+  string effective_sandbox_policy_s3_key = 16;
+  string sandbox_policy_sha256 = 17;
+  repeated WorkspaceRepository workspace_repositories = 18;
+  string sandbox_image_digest = 19;
+  string memory_refs_json = 20;
+  repeated string secret_ids_bound = 21;
+  repeated string secret_names_bound = 22;
+  string prompt_bundle_s3_key = 23;
+  string prompt_bundle_sha256 = 24;
+  uint64 prompt_bundle_size_bytes = 25;
+  uint32 attempt = 26;
+  uint32 resume_count = 27;
+}
+
+message PrepareRunContextResponse {
+  RunInputManifest manifest = 1;
+  uint32 attempt = 2;
+  uint32 resume_count = 3;
+  repeated WorkspaceBranch branches = 4;
+  SandboxRuntime selected_sandbox_runtime = 5;
+  string run_scoped_jwt = 6;
+}
+
+message RegisterWorkspaceBaseBundleRequest {
+  string run_id = 1;
+  uint64 fencing_token = 2;
+  optional string repository_id = 3;
+  string workspace_base_bundle_s3_key = 4;
+  string workspace_base_bundle_sha256 = 5;
+  uint64 workspace_base_bundle_size_bytes = 6;
+  string base_commit_sha = 7;
+}
+
+message RegisterWorkspaceBaseBundleResponse {
+  bool registered = 1;
+  google.protobuf.Timestamp registered_at = 2;
+}
+
+message ExtendLeaseRequest {
+  string run_id = 1;
+  uint64 fencing_token = 2;
+}
+
+message ExtendLeaseResponse {
+  google.protobuf.Timestamp lease_expires_at = 1;
+  bool cancel_requested = 2;
+}
+
+message PauseRunForHumanRequest {
+  string run_id = 1;
+  string transition_id = 2;
+  RunStatus expected_from_status = 3;
+  uint64 fencing_token = 4;
+  string workspace_snapshot_s3_key = 5;
+  string workspace_snapshot_sha256 = 6;
+  uint64 workspace_snapshot_size_bytes = 7;
+}
+
+message PauseRunForHumanResponse {
+  string run_id = 1;
+  string transition_id = 2;
+  RunStatus status = 3;
+  uint64 fencing_token = 4;
+}
+
+message ReportRunTransitionRequest {
+  string run_id = 1;
+  string transition_id = 2;
+  RunStatus expected_from_status = 3;
+  RunStatus to_status = 4;
+  uint64 fencing_token = 5;
+  optional int32 exit_code = 6;
+  optional string error_summary = 7;
+}
+
+message ReportRunTransitionResponse {
+  string run_id = 1;
+  string transition_id = 2;
+  RunStatus status = 3;
+  uint64 fencing_token = 4;
+  bool replayed = 5;
+}
+
+message ReserveBudgetRequest {
+  string run_id = 1;
+  uint32 attempt = 2;
+  string request_id = 3;
+  uint64 fencing_token = 4;
+  string estimated_usd = 5;
+}
+
+message ReserveBudgetResponse {
+  string usage_event_id = 1;
+  string reserved_usd = 2;
+  repeated string reserved_budget_ids = 3;
+  google.protobuf.Timestamp expires_at = 4;
+  bool warning_threshold_exceeded = 5;
+}
+
+message ExtendBudgetReservationRequest {
+  string run_id = 1;
+  uint32 attempt = 2;
+  string request_id = 3;
+  uint64 fencing_token = 4;
+}
+
+message ExtendBudgetReservationResponse {
+  google.protobuf.Timestamp expires_at = 1;
+}
+
+message CommitUsageRequest {
+  string run_id = 1;
+  uint32 attempt = 2;
+  string request_id = 3;
+  uint64 fencing_token = 4;
+  string actual_usd = 5;
+  uint64 input_tokens = 6;
+  uint64 output_tokens = 7;
+  uint32 turns = 8;
+}
+
+message CommitUsageResponse {
+  string usage_event_id = 1;
+  UsageEventStatus status = 2;
+  string actual_usd = 3;
+  uint64 fencing_token = 4;
+}
+
+message FetchRunSecretsRequest {
+  string run_id = 1;
+  uint64 fencing_token = 2;
+  repeated string secret_ids = 3;
+}
+
+// Secret material is delivered only into host-side proxy memory; it never
+// enters the sandbox, prompts, artifacts, logs or OTel.
+message RunSecret {
+  string secret_id = 1;
+  SecretDeliveryMode delivery_mode = 2;
+  bytes secret_value = 3;
+  repeated string allowed_hosts = 4;
+  optional string local_upstream_env = 5;
+  optional string upstream_url = 6;
+  optional string inject_header = 7;
+  optional google.protobuf.Timestamp expires_at = 8;
+  uint32 key_version = 9;
+}
+
+message FetchRunSecretsResponse {
+  repeated RunSecret secrets = 1;
+}
+
+message GetArtifactUploadUrlRequest {
+  string run_id = 1;
+  uint64 fencing_token = 2;
+  string upload_id = 3;
+  string artifact_kind = 4;
+  uint64 content_length = 5;
+  string sha256 = 6;
+}
+
+message GetArtifactUploadUrlResponse {
+  string upload_id = 1;
+  string s3_key = 2;
+  string upload_url = 3;
+  map<string, string> required_headers = 4;
+  google.protobuf.Timestamp expires_at = 5;
+}
+
+message UploadArtifactChunkRequest {
+  string run_id = 1;
+  uint64 fencing_token = 2;
+  string upload_id = 3;
+  uint64 offset = 4;
+  bytes data = 5;
+  bool final_chunk = 6;
+  optional string sha256 = 7;
+}
+
+message UploadArtifactChunkResponse {
+  string upload_id = 1;
+  uint64 uploaded_bytes = 2;
+  bool completed = 3;
+  optional string s3_key = 4;
+}
+
+message RunIoOpen {
+  string run_id = 1;
+  uint64 fencing_token = 2;
+  uint32 attempt = 3;
+  string run_scoped_jwt = 4;
+}
+
+message PtyOutput {
+  uint64 seq = 1;
+  uint64 ts_ms = 2;
+  bytes bytes = 3;
+}
+
+message PtyGap {
+  uint64 last_delivered_seq = 1;
+  uint64 dropped_bytes = 2;
+}
+
+message A2uiSurface {
+  string surface_id = 1;
+  A2uiTrustLevel trust_level = 2;
+  string jsonl = 3;
+}
+
+message RunIoClose {
+  string reason = 1;
+}
+
+message StreamRunIoRequest {
+  oneof body {
+    RunIoOpen open = 1;
+    PtyOutput pty_output = 2;
+    PtyGap pty_gap = 3;
+    A2uiSurface a2ui_surface = 4;
+    RunIoClose close = 5;
+  }
+}
+
+message PtyInput {
+  bytes bytes = 1;
+}
+
+message PtyResize {
+  uint32 cols = 1;
+  uint32 rows = 2;
+}
+
+message A2uiAction {
+  string surface_id = 1;
+  string action_id = 2;
+  optional string approval_id = 3;
+  bytes payload_json = 4;
+}
+
+message CancelRun {
+  string reason = 1;
+}
+
+message StreamRunIoResponse {
+  oneof body {
+    PtyInput pty_input = 1;
+    PtyResize pty_resize = 2;
+    A2uiAction a2ui_action = 3;
+    CancelRun cancel_run = 4;
+  }
+}

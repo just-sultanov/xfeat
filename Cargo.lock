@@ -6922,6 +6922,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "xfeat-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "xfeat-desktop"
 version = "0.1.0"
 dependencies = [
@@ -6935,6 +6944,20 @@ dependencies = [
  "tar",
  "tempfile",
  "xfeat-secrets",
+]
+
+[[package]]
+name = "xfeat-proto"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ciborium",
+ "schemars",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+ "uuid",
+ "xfeat-core",
 ]
 
 [[package]]

@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "subscribe",
+          "type": "string"
+        }
+      },
+      "required": ["type", "run_id"],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "unsubscribe",
+          "type": "string"
+        }
+      },
+      "required": ["type", "run_id"],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "bytes": {
+          "type": "string"
+        },
+        "type": {
+          "const": "pty_in",
+          "type": "string"
+        }
+      },
+      "required": ["type", "bytes"],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "cols": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rows": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "pty_resize",
+          "type": "string"
+        }
+      },
+      "required": ["type", "cols", "rows"],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "action_id": {
+          "type": "string"
+        },
+        "approval_id": {
+          "type": ["string", "null"]
+        },
+        "payload": true,
+        "surface_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "a2ui_action",
+          "type": "string"
+        }
+      },
+      "required": ["type", "surface_id", "action_id", "payload"],
+      "type": "object"
+    }
+  ],
+  "title": "ClientMessage"
+}
