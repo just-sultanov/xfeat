@@ -206,6 +206,14 @@ impl AuthService {
         self.config.mode
     }
 
+    pub fn pools(&self) -> &Arc<PgPools> {
+        &self.pools
+    }
+
+    pub fn signer(&self) -> &Arc<TenantSigner> {
+        &self.signer
+    }
+
     pub fn session_config(&self) -> &super::config::SessionConfig {
         &self.config.session
     }
@@ -371,6 +379,24 @@ impl AuthService {
             return self.authenticate_bearer(headers).await;
         }
         let (session, _) = self.authenticate_cookie_session(headers).await?;
+        Ok(AuthenticatedIdentity {
+            user_id: session.user_id,
+            mode: self.config.mode,
+            method: AuthMethod::BffSession,
+        })
+    }
+
+    /// Authenticates a mutating REST request. Bearer callers (OIDC JWTs and
+    /// personal device tokens) are not cookie-based and therefore exempt from
+    /// CSRF; cookie-based BFF sessions must pass double CSRF protection.
+    pub async fn authenticate_mutation(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<AuthenticatedIdentity, AuthError> {
+        if extract_bearer_token(headers)?.is_some() {
+            return self.authenticate_bearer(headers).await;
+        }
+        let (session, _) = self.authenticate_cookie_mutation(headers).await?;
         Ok(AuthenticatedIdentity {
             user_id: session.user_id,
             mode: self.config.mode,
