@@ -1,0 +1,17 @@
+[package]
+name = "xfeat-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2 = "0.11.3"
+tar = "0.4.46"
+
+[dev-dependencies]
+tempfile = "3.27.0"

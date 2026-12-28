@@ -10,7 +10,7 @@ XFeat is a platform for orchestrating AI development agents: multi-user task con
 - Git.
 - Docker Engine or Docker Desktop with the Compose plugin — needed for the dev stack and `mise run check`.
 - Linux only: `/dev/kvm` with Kata Containers and gVisor for sandbox checks (`mise run ci:kvm-check`); not needed for docs-only work.
-- Linux x86_64 only: Docker, host `containerd`/`ctr`, `zig`, `/dev/kvm`, `/dev/vhost-vsock` and `/dev/fuse` for the `XF-5` Kata + gVisor spike (`mise run sandbox:linux-spike`); `git` and `ssh-keygen` are also needed for the `XF-7` safe Git, Git gateway and SSH signing proxy spike (`mise run git:spike`), which installs the `x86_64-unknown-linux-musl` Rust target if missing.
+- Linux x86_64 only: Docker, host `containerd`/`ctr`, `zig`, `/dev/kvm`, `/dev/vhost-vsock` and `/dev/fuse` for the `XF-5` Kata + gVisor spike (`mise run sandbox:linux-spike`); `git` and `ssh-keygen` are also needed for the `XF-7` safe Git, Git gateway and SSH signing proxy spike (`mise run git:spike`), which installs the `x86_64-unknown-linux-musl` Rust target if missing; Docker and `zig` are needed for the `XF-8` pause/resume spike (`mise run runtime:spike`), which uses rootless gVisor and already builds the static guest helper.
 - macOS arm64 only: `krunkit` (`brew install krunkit`) for the `XF-13` microVM spike (`mise run sandbox:spike`).
 - Optional: GitHub CLI (`gh`) for the issue and pull request workflow.
 
@@ -40,7 +40,7 @@ The command-line interface is `xfeat` with the short alias `xf`.
 
 ## Repository status
 
-The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike, the `crates/xfeat-store` prototype from the `XF-9` backup/restore, Erasure Ledger and WORM Object Lock spike, the `crates/xfeat-sandbox` prototypes from the `XF-5` Linux Kata/gVisor spike and the `XF-13` macOS microVM spike, the `crates/xfeat-secrets` prototypes from the `XF-6` Secretless Egress Proxy and SSRF/DNS-pinning spike (`mise run secrets:spike`) and the `XF-7` signing-only SSH Proxy, the `crates/xfeat-git` prototype from the `XF-7` safe materialization and host-side Git gateway spike (`mise run git:spike`), and the `crates/xfeat-ui`, `crates/xfeat-desktop` and `crates/xfeat-web` prototypes from the `XF-10` GPUI Desktop/Web spike (`mise run ui:spike`); implementation crates are added by the tasks tracked in GitHub Issues.
+The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike, the `crates/xfeat-store` prototype from the `XF-9` backup/restore, Erasure Ledger and WORM Object Lock spike, the `crates/xfeat-sandbox` prototypes from the `XF-5` Linux Kata/gVisor spike and the `XF-13` macOS microVM spike, the `crates/xfeat-secrets` prototypes from the `XF-6` Secretless Egress Proxy and SSRF/DNS-pinning spike (`mise run secrets:spike`) and the `XF-7` signing-only SSH Proxy, the `crates/xfeat-git` prototype from the `XF-7` safe materialization and host-side Git gateway spike (`mise run git:spike`), the `crates/xfeat-runtime` and `crates/xfeat-worker` prototypes from the `XF-8` agent session pause/resume on another node spike (`mise run runtime:spike`), and the `crates/xfeat-ui`, `crates/xfeat-desktop` and `crates/xfeat-web` prototypes from the `XF-10` GPUI Desktop/Web spike (`mise run ui:spike`); implementation crates are added by the tasks tracked in GitHub Issues.
 
 ## Agent skills
 
