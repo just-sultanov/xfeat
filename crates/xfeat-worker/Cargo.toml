@@ -1,23 +1,23 @@
 [package]
 name = "xfeat-worker"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-serde_json = "1.0.157"
-sha2 = "0.11.3"
-tokio = { version = "1.55.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
-tokio-postgres = { version = "0.7.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
-uuid = { version = "1.30.0", features = ["serde", "v7"] }
-xfeat-runtime = { path = "../xfeat-runtime" }
-xfeat-store = { path = "../xfeat-store" }
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-postgres.workspace = true
+uuid = { workspace = true, features = ["serde", "v7"] }
+xfeat-runtime.workspace = true
+xfeat-store.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
-xfeat-xtdb = { path = "../xfeat-xtdb" }
+tempfile.workspace = true
+xfeat-xtdb.workspace = true

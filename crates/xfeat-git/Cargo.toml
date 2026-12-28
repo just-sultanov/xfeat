@@ -1,17 +1,17 @@
 [package]
 name = "xfeat-git"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-tar = "0.4.46"
-xfeat-secrets = { path = "../xfeat-secrets" }
+tar.workspace = true
+xfeat-secrets.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile.workspace = true
