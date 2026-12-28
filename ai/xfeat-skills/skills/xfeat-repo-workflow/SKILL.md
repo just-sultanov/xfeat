@@ -1,6 +1,6 @@
 ---
 name: xfeat-repo-workflow
-description: Use when working on, editing, reviewing, or starting any task in the XFeat repository, including picking up an XF-<N> GitHub issue, docs/specification changes, and future Rust implementation. Covers the task start/finish protocol, where to look and what to mark, spike evidence conventions, the mise toolchain and command surface, authoritative sources, revision-7 invariants, full-name rules, ADR/issue/traceability synchronization, and APM-managed skills.
+description: Use when working on, editing, reviewing, or starting any task in the XFeat repository, including picking up an XF GitHub issue, docs/specification changes, and future Rust implementation. Consult this skill before changing docs, specs, configuration, or code so the repository workflow, mise command surface, evidence conventions, authoritative sources, revision-7 invariants, full-name rules, ADR/issue/traceability synchronization, and APM-managed skills are followed.
 ---
 
 # XFeat repository workflow
