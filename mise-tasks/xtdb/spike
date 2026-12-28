@@ -3,6 +3,9 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
+redact="$repo_root/mise-tasks/evidence/redact"
+
+main() {
 cd "$repo_root"
 
 image='ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c'
@@ -30,6 +33,7 @@ cleanup_spike_data() {
   curl -sS -X DELETE 'http://127.0.0.1:8888/buckets/xfeat-xtdb/spike?recursive=true' >/dev/null 2>&1 || true
 }
 
+# shellcheck disable=SC2329 # invoked by the EXIT trap inside main
 cleanup() {
   docker rm -f "$kafka_container" "$local_container" "$authz_container" "$poison_container" "$recovery_container" >/dev/null 2>&1 || true
   docker volume rm -f "$recovery_volume" >/dev/null 2>&1 || true
@@ -98,3 +102,6 @@ XFEAT_XTDB_SPIKE_KAFKA_PORT=5436 \
   XFEAT_XTDB_SPIKE_RECOVERY_PORT=5439 \
   XFEAT_XTDB_SPIKE_RECOVERY_HEALTH_PORT=8089 \
   cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
+}
+
+main "$@" 2>&1 | "$redact"

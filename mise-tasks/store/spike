@@ -3,6 +3,9 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
+redact="$repo_root/mise-tasks/evidence/redact"
+
+main() {
 cd "$repo_root"
 
 xtdb_image='ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c'
@@ -224,3 +227,6 @@ cargo test -p xfeat-store --lib
 cargo test -p xfeat-store --test spike worm_object_lock_and_signed_segments -- --ignored --exact --nocapture
 cargo test -p xfeat-store --test spike organization_purge_and_async_detach -- --ignored --exact --nocapture
 cargo test -p xfeat-store --test spike backup_restore_erasure_ledger_replay -- --ignored --exact --nocapture
+}
+
+main "$@" 2>&1 | "$redact"
