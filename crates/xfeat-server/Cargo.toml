@@ -16,8 +16,11 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-postgres.workspace = true
 uuid = { workspace = true, features = ["serde"] }
+xfeat-core.workspace = true
+xfeat-pg.workspace = true
 xfeat-store.workspace = true
 xfeat-xtdb.workspace = true
 zstd.workspace = true

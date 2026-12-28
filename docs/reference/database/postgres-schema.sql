@@ -90,6 +90,8 @@ CREATE TABLE organizations (
     xtdb_database_name       TEXT NOT NULL UNIQUE CHECK (xtdb_database_name = 'organization_' || replace(id::text, '-', '_')),
     provisioning_status      TEXT NOT NULL DEFAULT 'provisioning'
                              CHECK (provisioning_status IN ('provisioning', 'active', 'provisioning_failed', 'purging')),
+    projection_status        TEXT NOT NULL DEFAULT 'healthy'
+                             CHECK (projection_status IN ('healthy', 'degraded')), -- poisoned Projector event -> degraded; successful replay/repair -> healthy
     retention_days           INT  NOT NULL DEFAULT 90 CHECK (retention_days > 0), -- [provisional: Q5]
     active_embedding_model   TEXT NOT NULL DEFAULT 'default-1536', -- [provisional: Q2] active model for reading projection_memory_entries
     parent_policy_floor_json JSONB NOT NULL DEFAULT '{}'::jsonb, -- upper bounds of the parent organization (modified only by the parent's organization_owner)
@@ -626,6 +628,8 @@ CREATE TABLE projector_dead_letter (
     payload_json    JSONB NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE UNIQUE INDEX uq_projector_dead_letter_event
+    ON projector_dead_letter (organization_id, source_tx_id, event_id);
 
 -- For PG operations (IAM/secrets/webhooks) in a single PG transaction with binding to principal_id;
 -- a concurrent retry is serialized by the PK (unique index) and immediately reads the stored response.
@@ -2135,6 +2139,7 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM PUBLIC;
 -- bootstrap_idempotency_keys, leader_leases (for /readyz) and the explicitly listed SECURITY DEFINER functions;
 -- direct access to organizations, users, local_bootstrap_tokens, local_user_credentials, user_device_tokens and lookup tables is CLOSED.
 GRANT SELECT ON leader_leases, xtdb_clusters TO xfeat_app; -- xtdb_clusters is needed by the tenant router
+GRANT UPDATE (updated_at) ON leader_leases TO xfeat_app; -- column-only UPDATE enables SELECT ... FOR SHARE epoch fencing without granting lease control
 GRANT INSERT, UPDATE, DELETE ON bff_sessions TO xfeat_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
     bootstrap_idempotency_keys,
@@ -2181,8 +2186,9 @@ GRANT EXECUTE ON FUNCTION advance_erasure_request(UUID, TEXT, BYTEA, TIMESTAMPTZ
     purge_organization(UUID), record_organization_xtdb_storage_key_ref(UUID, TEXT), record_organization_cache_key_ref(UUID, TEXT) TO xfeat_admin; -- signed principal=organization_purge only
 
 -- xfeat_projector: read of the organization/cluster registry + leadership + projections, watermarks, dead-letter, outbox, GDPR ERASE and GC
-GRANT SELECT (id, xtdb_cluster_id, xtdb_database_name, provisioning_status, active_embedding_model, retention_days, policy_json)
+GRANT SELECT (id, xtdb_cluster_id, xtdb_database_name, provisioning_status, projection_status, active_embedding_model, retention_days, policy_json)
     ON organizations TO xfeat_projector;
+GRANT UPDATE (projection_status) ON organizations TO xfeat_projector;
 GRANT SELECT ON xtdb_clusters TO xfeat_projector;
 GRANT SELECT ON secrets TO xfeat_projector; -- webhook_signing for HMAC in WebhookDispatcher (table under FORCE RLS)
 GRANT SELECT, INSERT, UPDATE, DELETE ON

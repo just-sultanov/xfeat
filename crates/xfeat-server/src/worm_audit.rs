@@ -685,6 +685,11 @@ impl WormAuditExporter {
         self.export_interval
     }
 
+    pub fn with_export_interval(mut self, export_interval: Duration) -> Self {
+        self.export_interval = export_interval.max(Duration::from_millis(1));
+        self
+    }
+
     pub fn max_events_per_segment(&self) -> usize {
         self.max_events_per_segment
     }

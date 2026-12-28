@@ -7306,6 +7306,7 @@ dependencies = [
  "sha2 0.11.3",
  "sqlx",
  "tokio",
+ "tokio-postgres",
  "uuid",
  "xfeat-core",
  "xfeat-pg",
