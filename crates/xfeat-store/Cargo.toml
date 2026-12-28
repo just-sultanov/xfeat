@@ -1,27 +1,27 @@
 [package]
 name = "xfeat-store"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
+publish.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
-base64 = "0.23.1"
-chacha20poly1305 = "0.10.1"
-chrono = { version = "0.4.46", default-features = false, features = ["clock", "serde", "std"] }
-ed25519-dalek = "2.2.0"
-getrandom = "0.4.4"
-hmac = "0.13.0"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
-sha2 = "0.11.3"
-tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
-tokio-postgres = { version = "0.7.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
-uuid = { version = "1.30.0", features = ["serde", "v7"] }
+base64.workspace = true
+chacha20poly1305.workspace = true
+chrono = { workspace = true, features = ["serde"] }
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio-postgres.workspace = true
+uuid = { workspace = true, features = ["serde", "v7"] }
 
 [dev-dependencies]
-xfeat-xtdb = { path = "../xfeat-xtdb" }
+xfeat-xtdb.workspace = true

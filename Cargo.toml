@@ -1,11 +1,60 @@
 [workspace]
 resolver = "3"
-members = ["crates/xfeat-desktop", "crates/xfeat-git", "crates/xfeat-runtime", "crates/xfeat-sandbox", "crates/xfeat-secrets", "crates/xfeat-store", "crates/xfeat-ui", "crates/xfeat-web", "crates/xfeat-worker", "crates/xfeat-xtdb"]
+members = [
+    "crates/xfeat-desktop",
+    "crates/xfeat-git",
+    "crates/xfeat-runtime",
+    "crates/xfeat-sandbox",
+    "crates/xfeat-secrets",
+    "crates/xfeat-store",
+    "crates/xfeat-ui",
+    "crates/xfeat-web",
+    "crates/xfeat-worker",
+    "crates/xfeat-xtdb",
+]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+base64 = "0.23.1"
+chacha20poly1305 = "0.10.1"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+deadpool-postgres = "0.15.0"
+ed25519-dalek = "2.2.0"
+getrandom = "0.4.4"
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+hmac = "0.13.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tar = "0.4.46"
+tempfile = "3.27.0"
+tokio = "1.55.1"
+tokio-postgres = { version = "0.7.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
+unicode-segmentation = "1.12.0"
+uuid = "1.30.0"
+wasm-bindgen = "=0.2.131"
+web-sys = "0.3"
+web-time = "1.1.0"
+webpki-roots = "1.0.12"
+xfeat-runtime = { path = "crates/xfeat-runtime" }
+xfeat-secrets = { path = "crates/xfeat-secrets" }
+xfeat-store = { path = "crates/xfeat-store" }
+xfeat-ui = { path = "crates/xfeat-ui" }
+xfeat-xtdb = { path = "crates/xfeat-xtdb" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
