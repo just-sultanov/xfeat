@@ -10,6 +10,7 @@ XFeat is a platform for orchestrating AI development agents: multi-user task con
 - Git.
 - Docker Engine or Docker Desktop with the Compose plugin — needed for the dev stack and `mise run check`.
 - Linux only: `/dev/kvm` with Kata Containers and gVisor for sandbox checks (`mise run ci:kvm-check`); not needed for docs-only work.
+- Linux x86_64 only: Docker, host `containerd`/`ctr`, `zig`, `/dev/kvm`, `/dev/vhost-vsock` and `/dev/fuse` for the `XF-5` Kata + gVisor spike (`mise run sandbox:linux-spike`).
 - macOS arm64 only: `krunkit` (`brew install krunkit`) for the `XF-13` microVM spike (`mise run sandbox:spike`).
 - Optional: GitHub CLI (`gh`) for the issue and pull request workflow.
 
@@ -39,7 +40,7 @@ The command-line interface is `xfeat` with the short alias `xf`.
 
 ## Repository status
 
-The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike, the `crates/xfeat-store` prototype from the `XF-9` backup/restore, Erasure Ledger and WORM Object Lock spike, the `crates/xfeat-sandbox` prototype from the `XF-13` macOS microVM spike, and the `crates/xfeat-ui`, `crates/xfeat-desktop` and `crates/xfeat-web` prototypes from the `XF-10` GPUI Desktop/Web spike (`mise run ui:spike`); implementation crates are added by the tasks tracked in GitHub Issues.
+The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike, the `crates/xfeat-store` prototype from the `XF-9` backup/restore, Erasure Ledger and WORM Object Lock spike, the `crates/xfeat-sandbox` prototypes from the `XF-5` Linux Kata/gVisor spike and the `XF-13` macOS microVM spike, and the `crates/xfeat-ui`, `crates/xfeat-desktop` and `crates/xfeat-web` prototypes from the `XF-10` GPUI Desktop/Web spike (`mise run ui:spike`); implementation crates are added by the tasks tracked in GitHub Issues.
 
 ## Agent skills
 

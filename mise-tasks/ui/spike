@@ -3,6 +3,9 @@
 set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
+redact="$repo_root/mise-tasks/evidence/redact"
+
+main() {
 cd "$repo_root"
 
 evidence_dir="$repo_root/docs/spikes/evidence/XF-10"
@@ -11,7 +14,7 @@ mkdir -p "$evidence_dir"
 : > "$log"
 
 run_logged() {
-  "$@" 2>&1 | tee -a "$log"
+  "$@" 2>&1 | "$redact" | tee -a "$log"
   return "${PIPESTATUS[0]}"
 }
 
@@ -82,9 +85,10 @@ if [ "$wasm_bytes" -gt 10000000 ]; then
   echo "ui:spike: wasm size ${wasm_bytes} exceeds 10 MB budget" >&2
   exit 1
 fi
-wc -c "$dist"/* | tee -a "$log"
+wc -c "$dist"/* | "$redact" | tee -a "$log"
 
 caddy_pid=""
+# shellcheck disable=SC2329 # invoked by the EXIT trap inside main
 cleanup() {
   if [ -n "${caddy_pid:-}" ] && kill -0 "$caddy_pid" 2>/dev/null; then
     kill "$caddy_pid" 2>/dev/null || true
@@ -118,3 +122,6 @@ export XFEAT_WEB_EVIDENCE_DIR="$evidence_dir"
 run_logged node crates/xfeat-web/tests/spike.cjs
 
 echo "ui:spike: ok" | tee -a "$log"
+}
+
+main "$@" 2>&1 | "$redact"
