@@ -190,7 +190,7 @@ fn spawn_tls_upstream(
     });
     let config = Arc::new(
         ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_cert_resolver(resolver),
     );

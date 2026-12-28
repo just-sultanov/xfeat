@@ -60,7 +60,7 @@ impl EphemeralCaMitm {
 
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let server_config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| EgressError::Tls(error.to_string()))?
             .with_no_client_auth()
             .with_single_cert(vec![leaf_cert.der().clone()], key_der)
