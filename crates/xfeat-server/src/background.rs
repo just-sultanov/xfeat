@@ -13,6 +13,7 @@ use crate::http::{HttpError, HttpServerHandle, spawn_http_server};
 use crate::leader::LeaderLeaseController;
 use crate::metrics::Metrics;
 use crate::projector::Projector;
+use crate::reaper::{LEASE_REAPER_INTERVAL, LeaseReaper};
 use crate::reconciler::Reconciler;
 use crate::worm_audit::WormAuditExporter;
 
@@ -191,6 +192,55 @@ impl BackgroundRuntime {
             })
         };
 
+        let reaper = Arc::new(LeaseReaper::new(
+            projector.router(),
+            projector.projector_pg(),
+            projector.signer(),
+            Arc::clone(&metrics),
+        ));
+        let reaper_task = {
+            let reaper = Arc::clone(&reaper);
+            let leader_loop = Arc::clone(&leader);
+            let mut shutdown_rx = shutdown_rx.clone();
+            let mut leader_rx = leader.subscribe();
+            tokio::spawn(async move {
+                loop {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let Some(fence) = leader_loop.fence() else {
+                        tokio::select! {
+                            changed = leader_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                            changed = shutdown_rx.changed() => {
+                                if changed.is_err() || *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                        continue;
+                    };
+                    let _ = reaper.reap_once(&fence).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(LEASE_REAPER_INTERVAL) => {}
+                        changed = leader_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
         let worm_task = worm_exporter.map(|exporter| {
             let leader_loop = Arc::clone(&leader);
             let mut shutdown_rx = shutdown_rx.clone();
@@ -226,7 +276,7 @@ impl BackgroundRuntime {
             None => None,
         };
 
-        let mut tasks = vec![leader_task, projector_task, reconciler_task];
+        let mut tasks = vec![leader_task, projector_task, reconciler_task, reaper_task];
         if let Some(task) = worm_task {
             tasks.push(task);
         }

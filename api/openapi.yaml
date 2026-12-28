@@ -1705,6 +1705,99 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /v1/approvals:
+    get:
+      operationId: listApprovals
+      summary: List trusted server-side approvals
+      description: |
+        Lists approvals visible to the caller: team `lead` membership for the
+        owning (or escalated) team plus explicit `member+` RBAC on
+        `target_project_id`, or the final escalation level for
+        `organization_admin+`. Self-approval visibility is still filtered by
+        the decision rule on `POST /v1/approvals/{approval_id}/decide`.
+      parameters:
+        - $ref: "#/components/parameters/scope_organization_id_query"
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [pending, approved, rejected, expired]
+        - name: run_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 100
+      responses:
+        "200":
+          description: Approval list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApprovalListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/approvals/{approval_id}/decide:
+    parameters:
+      - $ref: "#/components/parameters/approval_id"
+    post:
+      operationId: decideApproval
+      summary: Approve or reject a pending approval
+      description: |
+        Requires `team_role = 'lead'` in `team_memberships` for the owning (or
+        escalated) team, or the final escalation level with
+        `organization_admin+`, **and** explicit RBAC on `target_project_id`.
+        Self-approval is forbidden (`403 SELF_APPROVAL_FORBIDDEN`) unless
+        `organizations.policy_json.allow_self_approval = true`; a missing team
+        lead role returns `403 APPROVAL_LEAD_REQUIRED` and missing RBAC on the
+        target project returns `403 APPROVAL_PROJECT_ACCESS_DENIED`.
+        Approving the last pending approval atomically transitions the run
+        `waiting_human -> queued`, bumps `fencing_token`, records
+        `run_transitions`/`domain_events`/`audit_events` and moves PG
+        `run_queue` to `ready` with `resume_count = resume_count + 1`.
+        Rejecting any mandatory approval atomically fails the run and task,
+        expires the remaining pending approvals of the run and completes
+        `run_queue`. Non-pending approvals return `409 APPROVAL_NOT_PENDING`.
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecideApprovalRequest"
+      responses:
+        "200":
+          description: Updated approval.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Approval"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Approval is no longer pending or expired.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/ValidationError"
 components:
   securitySchemes:
     bearerAuth:
@@ -1743,6 +1836,14 @@ components:
         x-uuid-version: 7
     grant_id:
       name: grant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    approval_id:
+      name: approval_id
       in: path
       required: true
       schema:
@@ -3157,6 +3258,95 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Run"
+
+    Approval:
+      type: object
+      required:
+        - id
+        - organization_id
+        - project_id
+        - target_project_id
+        - run_id
+        - approval_kind
+        - target_resource_type
+        - owner_team_id
+        - escalation_level
+        - context_sha256
+        - status
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        project_id:
+          type: string
+          format: uuid
+        target_project_id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        approval_kind:
+          type: string
+          enum:
+            - repository_access_ro
+            - repository_access_rw
+            - delegation_accept
+            - budget_extension
+            - protected_action
+        target_resource_type:
+          type: string
+        target_resource_id:
+          type: [string, "null"]
+          format: uuid
+        owner_team_id:
+          type: string
+          format: uuid
+        escalated_to_team_id:
+          type: [string, "null"]
+          format: uuid
+        escalation_level:
+          type: integer
+        context_sha256:
+          type: string
+        status:
+          type: string
+          enum: [pending, approved, rejected, expired]
+        created_at:
+          type: [string, "null"]
+          format: date-time
+        escalated_at:
+          type: [string, "null"]
+          format: date-time
+        decided_by_organization_member_id:
+          type: [string, "null"]
+          format: uuid
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+    ApprovalListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Approval"
+    DecideApprovalRequest:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [approve, reject, approved, rejected]
+        reason:
+          type: [string, "null"]
+        comment:
+          type: [string, "null"]
     CreateRunRequest:
       type: object
       additionalProperties: false

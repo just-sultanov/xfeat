@@ -687,6 +687,26 @@ impl ProjectionHandler for RunProjectionHandler {
             let priority = selector.priority.unwrap_or(20);
             let target_node_id = selector.target_node_id;
             let queue_status = run_queue_status_for(&run_status)?;
+            let status_key = if run_status == "timed_out" {
+                "timed_out"
+            } else {
+                queue_status
+            };
+            let event_payload =
+                serde_json::from_str::<Value>(&event.payload_json).unwrap_or(Value::Null);
+            let resume_increment = event_payload
+                .get("resume_count_incremented")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let attempt_increment = event_payload
+                .get("attempt_incremented")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let backoff_seconds = event_payload.get("backoff_seconds").and_then(Value::as_f64);
+            let human_wait_timeout_sec = event_payload
+                .get("human_wait_timeout_sec")
+                .and_then(Value::as_f64)
+                .unwrap_or(86_400.0);
 
             sqlx::query(
                 "INSERT INTO projection_runs \
@@ -774,35 +794,70 @@ impl ProjectionHandler for RunProjectionHandler {
             .execute(&mut *connection)
             .await?;
 
-            sqlx::query(
+            let updated = sqlx::query(
                 "UPDATE run_queue SET \
-                   status = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                      AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed') \
-                                 THEN $3::TEXT ELSE status END, \
+                   status = CASE \
+                       WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'timed_out' THEN \
+                           CASE WHEN attempt + CASE WHEN $7::BOOLEAN THEN 1 ELSE 0 END >= max_attempts \
+                                THEN 'dead_letter' ELSE 'completed' END \
+                       WHEN $2::BIGINT > queue_version_tx_id \
+                            AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter') \
+                           THEN $3::TEXT \
+                       ELSE status END, \
                    claiming_node_id = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                           AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed') \
+                                           AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
                                       THEN NULL ELSE claiming_node_id END, \
                    claim_id = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                   AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed') \
+                                   AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
                               THEN NULL ELSE claim_id END, \
                    claim_expires_at = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                           AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed') \
+                                           AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
                                       THEN NULL ELSE claim_expires_at END, \
-                   human_wait_expires_at = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                                AND $3::TEXT IN ('ready', 'completed') \
-                                           THEN NULL ELSE human_wait_expires_at END, \
+                   human_wait_expires_at = CASE \
+                       WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'paused_waiting_human' \
+                           THEN now() + make_interval(secs => $9::DOUBLE PRECISION) \
+                       WHEN $2::BIGINT > queue_version_tx_id \
+                            AND $3::TEXT IN ('ready', 'completed', 'dead_letter', 'timed_out') \
+                           THEN NULL \
+                       ELSE human_wait_expires_at END, \
+                   resume_count = resume_count + CASE \
+                       WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'ready' AND $6::BOOLEAN \
+                           THEN 1 ELSE 0 END, \
+                   attempt = attempt + CASE \
+                       WHEN $2::BIGINT > queue_version_tx_id AND $7::BOOLEAN THEN 1 ELSE 0 END, \
+                   visible_at = CASE \
+                       WHEN $2::BIGINT > queue_version_tx_id AND $7::BOOLEAN AND $8::DOUBLE PRECISION IS NOT NULL \
+                           THEN now() + make_interval(secs => $8::DOUBLE PRECISION) \
+                       ELSE visible_at END, \
                    fencing_token = CASE WHEN $2::BIGINT > queue_version_tx_id \
                                         THEN $4::BIGINT ELSE fencing_token END, \
                    queue_version_tx_id = GREATEST(queue_version_tx_id, $2::BIGINT) \
-                 WHERE organization_id = $1 AND run_id = $5",
+                 WHERE organization_id = $1 AND run_id = $5 \
+                   AND $2::BIGINT > queue_version_tx_id",
             )
             .bind(organization_id)
             .bind(event.tx_id)
-            .bind(queue_status)
+            .bind(status_key)
             .bind(fencing_token)
             .bind(id)
+            .bind(resume_increment)
+            .bind(attempt_increment)
+            .bind(backoff_seconds)
+            .bind(human_wait_timeout_sec)
             .execute(&mut *connection)
             .await?;
+            if updated.rows_affected() > 0
+                && matches!(
+                    run_status.as_str(),
+                    "queued" | "waiting_human" | "succeeded" | "failed" | "cancelled" | "timed_out"
+                )
+            {
+                sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
+                    .bind(organization_id)
+                    .bind(id)
+                    .execute(&mut *connection)
+                    .await?;
+            }
             Ok(HandlerOutcome::Applied)
         })
     }
@@ -862,6 +917,11 @@ impl ProjectionHandler for S3BlobReferencePinHandler {
         event.entity_type == "context_manifest"
             || event.event_type == "context_manifest.created"
             || event.event_type.starts_with("blob_reference.")
+            || (event.entity_type == "run"
+                && matches!(
+                    event.event_type.as_str(),
+                    "run.paused" | "run.resumed" | "run.failed"
+                ))
     }
 
     fn apply<'a>(
@@ -1094,6 +1154,18 @@ impl Projector {
 
     pub fn metrics(&self) -> &Arc<Metrics> {
         &self.metrics
+    }
+
+    pub fn router(&self) -> Arc<XtdbTenantRouter> {
+        Arc::clone(&self.router)
+    }
+
+    pub fn projector_pg(&self) -> PgPool {
+        self.projector_pg.clone()
+    }
+
+    pub fn signer(&self) -> Arc<TenantSigner> {
+        Arc::clone(&self.signer)
     }
 
     pub fn notify_wakeup(&self) {

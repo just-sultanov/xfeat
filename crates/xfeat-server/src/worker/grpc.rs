@@ -160,6 +160,19 @@ impl EnrollRateLimiter {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ArtifactUploadRecord {
+    pub organization_id: Uuid,
+    pub run_id: Uuid,
+    pub upload_id: String,
+    pub artifact_kind: String,
+    pub content_length: u64,
+    pub expected_sha256: String,
+    pub staging_object_key: String,
+    pub issued_at: DateTime<Utc>,
+    pub buffer: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct WorkerGrpcService {
     pub iam: IamService,
@@ -167,6 +180,7 @@ pub struct WorkerGrpcService {
     pub jwt_keyring: Arc<RunScopedJwtKeyRing>,
     pub blob_store: Option<Arc<S3BlobStore>>,
     pub enroll_limiter: Arc<EnrollRateLimiter>,
+    pub artifact_uploads: Arc<Mutex<HashMap<(Uuid, String), ArtifactUploadRecord>>>,
 }
 
 impl fmt::Debug for WorkerGrpcService {
@@ -193,6 +207,7 @@ impl WorkerGrpcService {
             jwt_keyring,
             blob_store: None,
             enroll_limiter: Arc::new(EnrollRateLimiter::default()),
+            artifact_uploads: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -720,6 +735,7 @@ struct AuthorizedRun {
     effective_node_selector_json: String,
     attempt: i32,
     resume_count: i32,
+    max_attempts: i32,
 }
 
 async fn authorize_active_run(
@@ -778,8 +794,8 @@ async fn authorize_active_run(
         )
         .await
         .map_err(|error| Status::unavailable(error.to_string()))?;
-    let lease: Option<(i32, i32)> = sqlx::query_as(
-        "SELECT q.attempt, q.resume_count \
+    let lease: Option<(i32, i32, i32)> = sqlx::query_as(
+        "SELECT q.attempt, q.resume_count, q.max_attempts \
          FROM run_leases lease \
          JOIN run_queue q ON q.organization_id = lease.organization_id AND q.run_id = lease.run_id \
          WHERE lease.organization_id = $1 AND lease.run_id = $2 AND lease.node_id = $3 \
@@ -792,7 +808,7 @@ async fn authorize_active_run(
     .await
     .map_err(|error| Status::unavailable(error.to_string()))?;
     let _ = tx.rollback().await;
-    let Some((attempt, resume_count)) = lease else {
+    let Some((attempt, resume_count, max_attempts)) = lease else {
         return Err(Status::failed_precondition(
             "active run_leases row for this run/node is required",
         ));
@@ -824,6 +840,7 @@ async fn authorize_active_run(
             .unwrap_or_else(|| "{}".to_string()),
         attempt,
         resume_count,
+        max_attempts,
     })
 }
 
@@ -2738,6 +2755,396 @@ impl WorkerGrpcService {
 }
 
 impl WorkerGrpcService {
+    async fn pin_workspace_snapshot_reference(&self, organization_id: Uuid, s3_key: &str) {
+        if s3_key.is_empty() {
+            return;
+        }
+        let Ok(Some((retention_days,))) =
+            sqlx::query_as::<_, (i32,)>("SELECT retention_days FROM organizations WHERE id = $1")
+                .bind(organization_id)
+                .fetch_optional(self.iam.pools.admin())
+                .await
+        else {
+            return;
+        };
+        let Ok(organization_core_id) = OrganizationId::from_uuid(organization_id) else {
+            return;
+        };
+        let Ok(mut pin_tx) = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_core_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+        else {
+            return;
+        };
+        let _ = sqlx::query(
+            "UPDATE s3_blob_references \
+             SET state = 'pinned', \
+                 pinned_until = COALESCE(pinned_until, now() + ($2::BIGINT * interval '1 day')), \
+                 pending_expires_at = NULL \
+             WHERE organization_id = $1 AND s3_key = $3 AND state = 'pending'",
+        )
+        .bind(organization_id)
+        .bind(i64::from(retention_days))
+        .bind(s3_key)
+        .execute(&mut *pin_tx)
+        .await;
+        let _ = pin_tx.commit().await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_pause_pg_transaction(
+        &self,
+        organization_id: Uuid,
+        run_id: Uuid,
+        queue_status: &str,
+        new_fencing_token: i64,
+        xtdb_tx_id: i64,
+        resume_increment: i32,
+        human_wait_timeout_sec: i64,
+    ) -> Result<(), Status> {
+        let organization_core_id = OrganizationId::from_uuid(organization_id)
+            .map_err(|_| Status::internal("invalid node organization id"))?;
+        let mut tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_core_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        sqlx::query(
+            "UPDATE run_queue SET status = $3, fencing_token = $4, \
+             queue_version_tx_id = GREATEST(queue_version_tx_id, $5), \
+             resume_count = resume_count + $6, \
+             human_wait_expires_at = CASE WHEN $3 = 'paused_waiting_human' \
+                 THEN now() + make_interval(secs => $7::DOUBLE PRECISION) ELSE NULL END, \
+             claiming_node_id = NULL, claim_id = NULL, claim_expires_at = NULL \
+             WHERE organization_id = $1 AND run_id = $2 AND fencing_token <= $4",
+        )
+        .bind(organization_id)
+        .bind(run_id)
+        .bind(queue_status)
+        .bind(new_fencing_token)
+        .bind(xtdb_tx_id)
+        .bind(resume_increment)
+        .bind(human_wait_timeout_sec as f64)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
+            .bind(organization_id)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))
+    }
+
+    async fn pause_run_for_human_impl(
+        &self,
+        node: &NodeIdentity,
+        request: worker_v1::PauseRunForHumanRequest,
+    ) -> Result<worker_v1::PauseRunForHumanResponse, Status> {
+        let run_id = Uuid::parse_str(&request.run_id)
+            .map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let transition_id = Uuid::parse_str(&request.transition_id)
+            .map_err(|_| protocol_error("transition_id must be a UUID"))?;
+        let expected_from =
+            run_status_from_proto(request.expected_from_status, "expected_from_status")?;
+        if expected_from != RunStatus::Running {
+            return Err(Status::failed_precondition(
+                "PauseRunForHuman requires expected_from_status = running",
+            ));
+        }
+        if request.workspace_snapshot_s3_key.trim().is_empty() {
+            return Err(protocol_error(
+                "workspace_snapshot_s3_key must not be empty",
+            ));
+        }
+        if request.workspace_snapshot_sha256.trim().is_empty() {
+            return Err(protocol_error(
+                "workspace_snapshot_sha256 must not be empty",
+            ));
+        }
+        let client = xtdb_client_for(self, node.organization_id).await?;
+        let journal_id = format!("{run_id}:{transition_id}");
+        let journal_rows = client
+            .query(
+                "SELECT CAST(to_status AS VARCHAR) AS to_status, \
+                 CAST(resulting_fencing_token AS BIGINT) AS resulting_fencing_token \
+                 FROM run_transitions WHERE _id = $1::VARCHAR",
+                &[&journal_id],
+            )
+            .await
+            .map_err(grpc_error_from_xtdb)?;
+        if let Some(row) = journal_rows.first() {
+            let to_status: String = row
+                .try_get("to_status")
+                .map_err(|error| Status::internal(error.to_string()))?;
+            let token: i64 = row
+                .try_get("resulting_fencing_token")
+                .map_err(|error| Status::internal(error.to_string()))?;
+            return Ok(worker_v1::PauseRunForHumanResponse {
+                run_id: run_id.to_string(),
+                transition_id: transition_id.to_string(),
+                status: run_status_to_proto(&to_status)? as i32,
+                fencing_token: u64::try_from(token)
+                    .map_err(|_| Status::internal("negative fencing_token"))?,
+            });
+        }
+        let active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        if active.status != RunStatus::Running.as_str() {
+            return Err(Status::failed_precondition(format!(
+                "runs.status is '{}', expected 'running'",
+                active.status
+            )));
+        }
+        let approval_rows = client
+            .query(
+                "SELECT CAST(_id AS VARCHAR) AS id, CAST(status AS VARCHAR) AS status \
+                 FROM approvals WHERE run_id = $1::UUID",
+                &[&run_id.to_string()],
+            )
+            .await
+            .map_err(grpc_error_from_xtdb)?;
+        let mut pending_ids = Vec::new();
+        let mut has_rejected = false;
+        for row in &approval_rows {
+            let status: String = row
+                .try_get("status")
+                .map_err(|error| Status::internal(error.to_string()))?;
+            if status == "pending" {
+                let id: String = row
+                    .try_get("id")
+                    .map_err(|error| Status::internal(error.to_string()))?;
+                pending_ids.push(
+                    Uuid::parse_str(&id)
+                        .map_err(|_| Status::internal("invalid approval id in XTDB"))?,
+                );
+            } else if status == "rejected" {
+                has_rejected = true;
+            }
+        }
+        let outcome = if !pending_ids.is_empty() {
+            "waiting_human"
+        } else if has_rejected {
+            "failed"
+        } else {
+            "queued"
+        };
+        let (layers, _agent_snapshot, _project_policy, _agent_policy) = load_policy_layers(
+            self,
+            &client,
+            node.organization_id,
+            active.project_id,
+            active.agent_id,
+        )
+        .await?;
+        let policy = effective_policy(&layers)?;
+        let human_wait_timeout_sec = policy
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.human_wait_timeout_sec)
+            .unwrap_or(86_400);
+        let new_fencing_token = active
+            .fencing_token
+            .checked_add(1)
+            .ok_or_else(|| Status::internal("fencing_token overflow"))?;
+        let response_json = json!({
+            "status": outcome,
+            "outcome": outcome,
+            "fencing_token": new_fencing_token,
+        })
+        .to_string();
+        let event_payload = json!({
+            "transition_id": transition_id,
+            "outcome": outcome,
+            "from_status": "running",
+            "to_status": outcome,
+            "fencing_token": new_fencing_token,
+            "workspace_snapshot_s3_key": request.workspace_snapshot_s3_key,
+            "s3_key": request.workspace_snapshot_s3_key,
+            "human_wait_timeout_sec": human_wait_timeout_sec,
+            "resume_count_incremented": outcome == "queued",
+            "cause": match outcome {
+                "queued" => "pause_lost_wakeup",
+                "failed" => "pause_rejected_approval",
+                _ => "pause_waiting_human",
+            },
+        })
+        .to_string();
+        let mut domain_sql = format!(
+            "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'running' AND fencing_token = {}::BIGINT), 'run fencing mismatch'; ",
+            uuid_sql_literal(run_id),
+            active.fencing_token,
+        );
+        match outcome {
+            "waiting_human" => {
+                domain_sql.push_str(&format!(
+                    "ASSERT EXISTS (SELECT 1 FROM approvals WHERE run_id = {} AND status = 'pending'), 'lost wakeup: expected pending approval'; ",
+                    uuid_sql_literal(run_id),
+                ));
+            }
+            "queued" => {
+                domain_sql.push_str(&format!(
+                    "ASSERT NOT EXISTS (SELECT 1 FROM approvals WHERE run_id = {} AND status = 'pending'), 'lost wakeup: approval still pending'; \
+                     ASSERT NOT EXISTS (SELECT 1 FROM approvals WHERE run_id = {} AND status = 'rejected'), 'pause cannot queue rejected approvals'; ",
+                    uuid_sql_literal(run_id),
+                    uuid_sql_literal(run_id),
+                ));
+            }
+            _ => {
+                domain_sql.push_str(&format!(
+                    "ASSERT EXISTS (SELECT 1 FROM approvals WHERE run_id = {} AND status = 'rejected'), 'expected rejected approval'; ",
+                    uuid_sql_literal(run_id),
+                ));
+            }
+        }
+        domain_sql.push_str(&format!(
+            "UPDATE runs SET status = {}, fencing_token = {}::BIGINT, \
+             workspace_snapshot_s3_key = {}, workspace_snapshot_sha256 = {}, \
+             workspace_snapshot_size_bytes = {}::BIGINT WHERE _id = {}; ",
+            sql_literal(outcome),
+            new_fencing_token,
+            sql_literal(&request.workspace_snapshot_s3_key),
+            sql_literal(&request.workspace_snapshot_sha256),
+            request.workspace_snapshot_size_bytes,
+            uuid_sql_literal(run_id),
+        ));
+        if outcome == "failed" {
+            domain_sql.push_str(&format!(
+                "UPDATE tasks SET status = 'failed' WHERE _id = {}; \
+                 UPDATE approvals SET status = 'expired' WHERE run_id = {} AND status = 'pending'; ",
+                uuid_sql_literal(active.task_id),
+                uuid_sql_literal(run_id),
+            ));
+        }
+        if outcome == "waiting_human" {
+            let deadline = Utc::now()
+                + chrono::Duration::seconds(
+                    i64::try_from(human_wait_timeout_sec).unwrap_or(i64::MAX),
+                );
+            let deadline_text = deadline.to_rfc3339_opts(SecondsFormat::Micros, true);
+            domain_sql.push_str(&format!(
+                "UPDATE approvals SET expires_at = TIMESTAMP {} \
+                 WHERE run_id = {} AND status = 'pending'; ",
+                sql_literal(&deadline_text),
+                uuid_sql_literal(run_id),
+            ));
+        }
+        domain_sql.push_str(&format!(
+            "INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, \
+             transition_id: {}, from_status: 'running', to_status: {}, \
+             resulting_fencing_token: {}::BIGINT, response_json: {} }};",
+            sql_literal(&journal_id),
+            uuid_sql_literal(node.organization_id),
+            uuid_sql_literal(run_id),
+            uuid_sql_literal(transition_id),
+            sql_literal(outcome),
+            new_fencing_token,
+            sql_literal(&response_json),
+        ));
+        let event_type = match outcome {
+            "waiting_human" => "run.paused",
+            "queued" => "run.resumed",
+            _ => "run.failed",
+        };
+        let audit_action = match outcome {
+            "waiting_human" => "run.pause",
+            "queued" => "run.resume_lost_wakeup",
+            _ => "run.pause_failed",
+        };
+        let mut domain_events = vec![DomainEventInput {
+            entity_type: "run".to_string(),
+            entity_id: run_id,
+            event_type: event_type.to_string(),
+            actor_type: WORKER_NODE_ACTOR.to_string(),
+            actor_id: Some(node.node_id),
+            payload_json: event_payload.clone(),
+        }];
+        if outcome == "failed" {
+            domain_events.push(DomainEventInput {
+                entity_type: "task".to_string(),
+                entity_id: active.task_id,
+                event_type: "task.failed".to_string(),
+                actor_type: WORKER_NODE_ACTOR.to_string(),
+                actor_id: Some(node.node_id),
+                payload_json: event_payload.clone(),
+            });
+            for pending_id in &pending_ids {
+                domain_events.push(DomainEventInput {
+                    entity_type: "approval".to_string(),
+                    entity_id: *pending_id,
+                    event_type: "approval.expired".to_string(),
+                    actor_type: WORKER_NODE_ACTOR.to_string(),
+                    actor_id: Some(node.node_id),
+                    payload_json: event_payload.clone(),
+                });
+            }
+        }
+        let audit_events = vec![AuditEventInput {
+            actor_type: WORKER_NODE_ACTOR.to_string(),
+            actor_id: Some(node.node_id),
+            action: audit_action.to_string(),
+            resource_type: "run".to_string(),
+            resource_id: Some(run_id),
+            decision: "allow".to_string(),
+            client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
+            metadata_json: event_payload,
+        }];
+        let xtdb_tx_id = execute_domain_operation(
+            &client,
+            node.organization_id,
+            &domain_sql,
+            &domain_events,
+            &audit_events,
+        )
+        .await
+        .map_err(grpc_error_from_xtdb)?;
+        // Step 5b: move the pause snapshot from pending to pinned. Fast path;
+        // the Projector `s3_key` handler is the fallback on PG failure.
+        self.pin_workspace_snapshot_reference(
+            node.organization_id,
+            &request.workspace_snapshot_s3_key,
+        )
+        .await;
+        let queue_status = match outcome {
+            "waiting_human" => "paused_waiting_human",
+            "queued" => "ready",
+            _ => "completed",
+        };
+        let resume_increment = i32::from(outcome == "queued");
+        self.apply_pause_pg_transaction(
+            node.organization_id,
+            run_id,
+            queue_status,
+            new_fencing_token,
+            xtdb_tx_id,
+            resume_increment,
+            i64::try_from(human_wait_timeout_sec).unwrap_or(i64::MAX),
+        )
+        .await?;
+        let status =
+            run_status_from_proto(run_status_to_proto(outcome)? as i32, "pause outcome status")?;
+        Ok(worker_v1::PauseRunForHumanResponse {
+            run_id: run_id.to_string(),
+            transition_id: transition_id.to_string(),
+            status: run_status_to_proto(status.as_str())? as i32,
+            fencing_token: u64::try_from(new_fencing_token)
+                .map_err(|_| Status::internal("negative fencing_token"))?,
+        })
+    }
+
     async fn report_run_transition_impl(
         &self,
         node: &NodeIdentity,
@@ -2788,8 +3195,57 @@ impl WorkerGrpcService {
                 active.status
             )));
         }
+        let mut effective_to = to_status;
+        let mut task_failed = false;
+        let mut attempt_update: Option<i32> = None;
+        let mut backoff_seconds: Option<u64> = None;
+        let mut retry_scheduled = false;
+        let mut retry_on_agent_error = false;
+        if to_status == RunStatus::Failed && expected_from == RunStatus::Running {
+            let task_rows = client
+                .query(
+                    "SELECT CAST(retry_on_agent_error AS VARCHAR) AS retry_on_agent_error \
+                     FROM tasks WHERE _id = $1::UUID",
+                    &[&active.task_id.to_string()],
+                )
+                .await
+                .map_err(grpc_error_from_xtdb)?;
+            let retry = task_rows
+                .first()
+                .and_then(|row| {
+                    row.try_get::<_, String>("retry_on_agent_error")
+                        .ok()
+                        .map(|value| value == "true")
+                })
+                .unwrap_or(false);
+            retry_on_agent_error = retry;
+            let attempt =
+                u32::try_from(active.attempt).map_err(|_| Status::internal("negative attempt"))?;
+            let max_attempts = u32::try_from(active.max_attempts)
+                .map_err(|_| Status::internal("negative max_attempts"))?;
+            let disposition = xfeat_core::classify_failure(
+                xfeat_core::FailureKind::Agent,
+                retry,
+                attempt,
+                max_attempts,
+            )
+            .map_err(|error| Status::invalid_argument(error.message().to_string()))?;
+            effective_to = disposition.run_status;
+            task_failed = disposition.task_status == xfeat_core::TaskStatus::Failed;
+            if disposition.next_attempt != attempt {
+                attempt_update = Some(
+                    i32::try_from(disposition.next_attempt)
+                        .map_err(|_| Status::internal("attempt overflow"))?,
+                );
+            }
+            backoff_seconds = disposition.backoff_seconds;
+            retry_scheduled = disposition.retry_scheduled;
+        }
+        if effective_to == RunStatus::TimedOut {
+            task_failed = true;
+        }
         let releasing = matches!(
-            to_status,
+            effective_to,
             RunStatus::WaitingHuman
                 | RunStatus::Queued
                 | RunStatus::Succeeded
@@ -2808,7 +3264,7 @@ impl WorkerGrpcService {
         let response_json = json!({
             "run_id": run_id,
             "transition_id": transition_id,
-            "status": to_status.as_str(),
+            "status": effective_to.as_str(),
             "fencing_token": resulting_fencing_token,
         })
         .to_string();
@@ -2816,31 +3272,162 @@ impl WorkerGrpcService {
             "run_id": run_id,
             "transition_id": transition_id,
             "from_status": expected_from.as_str(),
-            "to_status": to_status.as_str(),
+            "to_status": effective_to.as_str(),
+            "requested_to_status": to_status.as_str(),
             "fencing_token": resulting_fencing_token,
             "exit_code": request.exit_code,
             "error_summary": request.error_summary,
+            "retry_on_agent_error": retry_on_agent_error,
+            "retry_scheduled": retry_scheduled,
+            "attempt_incremented": attempt_update.is_some(),
+            "attempt": attempt_update.unwrap_or(active.attempt),
+            "backoff_seconds": backoff_seconds,
         })
         .to_string();
-        let transition_request = RunTransitionRequest {
-            organization_id: node.organization_id,
-            actor_organization_member_id: active.triggered_by_organization_member_id,
-            client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
-            run_id,
-            transition_id,
-            expected_from_status: expected_from.as_str().to_string(),
-            to_status: to_status.as_str().to_string(),
-            worker_fencing_token: active.fencing_token,
-            resulting_fencing_token,
-            response_json,
-            domain_event_type: format!("run.{}", to_status.as_str()),
-            payload_json: payload,
-            audit_action: format!("run.transition.{}", to_status.as_str()),
-        };
-        let outcome = record_run_transition(&client, &transition_request)
+        let needs_task_update =
+            task_failed || effective_to != to_status || attempt_update.is_some();
+        let (outcome_status, outcome_token, outcome_tx_id, replayed) = if needs_task_update {
+            let mut domain_sql = format!(
+                "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = {} AND fencing_token = {}::BIGINT), 'run transition fencing mismatch'; \
+                 UPDATE runs SET status = {}, fencing_token = {}::BIGINT{} WHERE _id = {}; ",
+                uuid_sql_literal(run_id),
+                sql_literal(expected_from.as_str()),
+                active.fencing_token,
+                sql_literal(effective_to.as_str()),
+                resulting_fencing_token,
+                if effective_to == RunStatus::Queued || effective_to == RunStatus::TimedOut {
+                    ", assigned_node_id = NULL, selected_sandbox_runtime = NULL"
+                } else {
+                    ""
+                },
+                uuid_sql_literal(run_id),
+            );
+            if task_failed {
+                domain_sql.push_str(&format!(
+                    "UPDATE tasks SET status = 'failed' WHERE _id = {}; ",
+                    uuid_sql_literal(active.task_id),
+                ));
+            }
+            domain_sql.push_str(&format!(
+                "INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, \
+                 transition_id: {}, from_status: {}, to_status: {}, resulting_fencing_token: {}::BIGINT, \
+                 response_json: {} }};",
+                sql_literal(&journal_id),
+                uuid_sql_literal(node.organization_id),
+                uuid_sql_literal(run_id),
+                uuid_sql_literal(transition_id),
+                sql_literal(expected_from.as_str()),
+                sql_literal(effective_to.as_str()),
+                resulting_fencing_token,
+                sql_literal(&response_json),
+            ));
+            let event_type = if retry_scheduled {
+                "run.requeued".to_string()
+            } else {
+                format!("run.{}", effective_to.as_str())
+            };
+            let mut domain_events = vec![DomainEventInput {
+                entity_type: "run".to_string(),
+                entity_id: run_id,
+                event_type,
+                actor_type: WORKER_NODE_ACTOR.to_string(),
+                actor_id: Some(node.node_id),
+                payload_json: payload.clone(),
+            }];
+            if task_failed {
+                domain_events.push(DomainEventInput {
+                    entity_type: "task".to_string(),
+                    entity_id: active.task_id,
+                    event_type: "task.failed".to_string(),
+                    actor_type: WORKER_NODE_ACTOR.to_string(),
+                    actor_id: Some(node.node_id),
+                    payload_json: payload.clone(),
+                });
+            }
+            let audit_events = vec![AuditEventInput {
+                actor_type: WORKER_NODE_ACTOR.to_string(),
+                actor_id: Some(node.node_id),
+                action: format!("run.transition.{}", effective_to.as_str()),
+                resource_type: "run".to_string(),
+                resource_id: Some(run_id),
+                decision: "allow".to_string(),
+                client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
+                metadata_json: payload,
+            }];
+            match execute_domain_operation(
+                &client,
+                node.organization_id,
+                &domain_sql,
+                &domain_events,
+                &audit_events,
+            )
             .await
-            .map_err(grpc_error_from_xtdb)?;
-        if !outcome.replay {
+            {
+                Ok(tx_id) => (
+                    effective_to.as_str().to_string(),
+                    resulting_fencing_token,
+                    tx_id,
+                    false,
+                ),
+                Err(XtdbError::AssertConflict(_)) => {
+                    let rows = client
+                        .query(
+                            "SELECT CAST(to_status AS VARCHAR) AS to_status, \
+                             CAST(resulting_fencing_token AS BIGINT) AS resulting_fencing_token \
+                             FROM run_transitions WHERE _id = $1::VARCHAR",
+                            &[&journal_id],
+                        )
+                        .await
+                        .map_err(grpc_error_from_xtdb)?;
+                    if let Some(row) = rows.first() {
+                        let stored_to: String = row
+                            .try_get("to_status")
+                            .map_err(|error| Status::internal(error.to_string()))?;
+                        let token: i64 = row
+                            .try_get("resulting_fencing_token")
+                            .map_err(|error| Status::internal(error.to_string()))?;
+                        return Ok(ReportRunTransitionResponse {
+                            run_id: run_id.to_string(),
+                            transition_id: transition_id.to_string(),
+                            status: run_status_to_proto(&stored_to)? as i32,
+                            fencing_token: u64::try_from(token)
+                                .map_err(|_| Status::internal("negative fencing_token"))?,
+                            replayed: true,
+                        });
+                    }
+                    return Err(Status::failed_precondition(
+                        "run transition fencing mismatch",
+                    ));
+                }
+                Err(error) => return Err(grpc_error_from_xtdb(error)),
+            }
+        } else {
+            let transition_request = RunTransitionRequest {
+                organization_id: node.organization_id,
+                actor_organization_member_id: active.triggered_by_organization_member_id,
+                client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
+                run_id,
+                transition_id,
+                expected_from_status: expected_from.as_str().to_string(),
+                to_status: effective_to.as_str().to_string(),
+                worker_fencing_token: active.fencing_token,
+                resulting_fencing_token,
+                response_json,
+                domain_event_type: format!("run.{}", effective_to.as_str()),
+                payload_json: payload,
+                audit_action: format!("run.transition.{}", effective_to.as_str()),
+            };
+            let outcome = record_run_transition(&client, &transition_request)
+                .await
+                .map_err(grpc_error_from_xtdb)?;
+            (
+                outcome.to_status,
+                outcome.resulting_fencing_token,
+                outcome.tx_id.unwrap_or(0),
+                outcome.replay,
+            )
+        };
+        if !replayed {
             let organization_id = OrganizationId::from_uuid(node.organization_id)
                 .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
             let mut tx = self
@@ -2853,17 +3440,39 @@ impl WorkerGrpcService {
                 )
                 .await
                 .map_err(|error| Status::unavailable(error.to_string()))?;
-            let queue_status = status_to_queue_status(&outcome.to_status);
+            let queue_status = if outcome_status == RunStatus::TimedOut.as_str() {
+                let final_attempt = attempt_update.unwrap_or(active.attempt);
+                if final_attempt >= active.max_attempts {
+                    "dead_letter"
+                } else {
+                    "completed"
+                }
+            } else {
+                status_to_queue_status(&outcome_status)
+            };
             sqlx::query(
                 "UPDATE run_queue SET status = $3, fencing_token = $4, \
-                 queue_version_tx_id = GREATEST(queue_version_tx_id, $5) \
-                 WHERE organization_id = $1 AND run_id = $2",
+                 queue_version_tx_id = GREATEST(queue_version_tx_id, $5), \
+                 attempt = COALESCE($6, attempt), \
+                 visible_at = CASE WHEN $7::DOUBLE PRECISION IS NOT NULL \
+                     THEN now() + make_interval(secs => $7::DOUBLE PRECISION) ELSE visible_at END, \
+                 human_wait_expires_at = CASE WHEN $3 = 'paused_waiting_human' \
+                     THEN human_wait_expires_at ELSE NULL END, \
+                 claiming_node_id = CASE WHEN $3 IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter') \
+                     THEN NULL ELSE claiming_node_id END, \
+                 claim_id = CASE WHEN $3 IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter') \
+                     THEN NULL ELSE claim_id END, \
+                 claim_expires_at = CASE WHEN $3 IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter') \
+                     THEN NULL ELSE claim_expires_at END \
+                 WHERE organization_id = $1 AND run_id = $2 AND fencing_token <= $4",
             )
             .bind(node.organization_id)
             .bind(run_id)
             .bind(queue_status)
-            .bind(outcome.resulting_fencing_token)
-            .bind(outcome.tx_id.unwrap_or(0))
+            .bind(outcome_token)
+            .bind(outcome_tx_id)
+            .bind(attempt_update)
+            .bind(backoff_seconds.map(|value| value as f64))
             .execute(&mut *tx)
             .await
             .map_err(|error| Status::unavailable(error.to_string()))?;
@@ -2879,14 +3488,14 @@ impl WorkerGrpcService {
                 .await
                 .map_err(|error| Status::unavailable(error.to_string()))?;
         }
-        let status_proto = run_status_to_proto(&outcome.to_status)?;
+        let status_proto = run_status_to_proto(&outcome_status)?;
         Ok(ReportRunTransitionResponse {
             run_id: run_id.to_string(),
             transition_id: transition_id.to_string(),
             status: status_proto as i32,
-            fencing_token: u64::try_from(outcome.resulting_fencing_token)
+            fencing_token: u64::try_from(outcome_token)
                 .map_err(|_| Status::internal("negative fencing_token"))?,
-            replayed: outcome.replay,
+            replayed,
         })
     }
 
@@ -3131,6 +3740,224 @@ impl WorkerGrpcService {
         })
     }
 
+    async fn get_artifact_upload_url_impl(
+        &self,
+        node: &NodeIdentity,
+        request: worker_v1::GetArtifactUploadUrlRequest,
+    ) -> Result<worker_v1::GetArtifactUploadUrlResponse, Status> {
+        let run_id = Uuid::parse_str(&request.run_id)
+            .map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let _active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        let upload_id = request.upload_id.trim().to_string();
+        if upload_id.is_empty()
+            || upload_id.len() > 128
+            || upload_id.chars().any(|character| {
+                !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
+            })
+        {
+            return Err(protocol_error(
+                "upload_id must be 1..=128 ASCII letters, digits, '-' or '_'",
+            ));
+        }
+        if request.artifact_kind.trim().is_empty() {
+            return Err(protocol_error("artifact_kind must not be empty"));
+        }
+        if request.content_length == 0 {
+            return Err(protocol_error("content_length must be greater than zero"));
+        }
+        let expected_sha256 = request.sha256.trim().to_ascii_lowercase();
+        if expected_sha256.is_empty()
+            || !expected_sha256.len().is_multiple_of(2)
+            || !expected_sha256
+                .chars()
+                .all(|character| character.is_ascii_hexdigit())
+        {
+            return Err(protocol_error("sha256 must be a hexadecimal digest"));
+        }
+        let blob_store = self
+            .blob_store
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("blob store is not configured"))?;
+        let staging_object_key = format!(
+            "organizations/{}/staging/{run_id}/{upload_id}",
+            node.organization_id
+        );
+        {
+            let uploads = self
+                .artifact_uploads
+                .lock()
+                .map_err(|_| Status::internal("artifact upload registry lock poisoned"))?;
+            if uploads.contains_key(&(node.organization_id, upload_id.clone())) {
+                return Err(Status::already_exists(
+                    "upload_id was already issued for this organization",
+                ));
+            }
+        }
+        let organization_id = OrganizationId::from_uuid(node.organization_id)
+            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let mut tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let inserted: Option<i32> = sqlx::query_scalar(
+            "INSERT INTO s3_blob_references \
+             (organization_id, s3_key, entity_type, entity_id, state, pending_expires_at) \
+             VALUES ($1, $2, 'artifact_upload', $3, 'pending', now() + interval '24 hours') \
+             ON CONFLICT (organization_id, s3_key, entity_type, entity_id) DO NOTHING \
+             RETURNING 1",
+        )
+        .bind(node.organization_id)
+        .bind(&staging_object_key)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        if inserted.is_none() {
+            let _ = tx.rollback().await;
+            return Err(Status::already_exists(
+                "staging upload key already exists or was issued",
+            ));
+        }
+        tx.commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let expires_in = Duration::from_secs(900);
+        let content_length_text = request.content_length.to_string();
+        let upload_url = blob_store
+            .s3()
+            .presigned_put_url(
+                &staging_object_key,
+                expires_in,
+                &[("content-length", content_length_text.as_str())],
+            )
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let issued_at = Utc::now();
+        let response = worker_v1::GetArtifactUploadUrlResponse {
+            upload_id: upload_id.clone(),
+            s3_key: staging_object_key.clone(),
+            upload_url,
+            required_headers: HashMap::from([("Content-Length".to_string(), content_length_text)]),
+            expires_at: Some(proto_timestamp(issued_at + chrono::Duration::seconds(900))),
+        };
+        let mut uploads = self
+            .artifact_uploads
+            .lock()
+            .map_err(|_| Status::internal("artifact upload registry lock poisoned"))?;
+        uploads.insert(
+            (node.organization_id, upload_id.clone()),
+            ArtifactUploadRecord {
+                organization_id: node.organization_id,
+                run_id,
+                upload_id,
+                artifact_kind: request.artifact_kind,
+                content_length: request.content_length,
+                expected_sha256,
+                staging_object_key,
+                issued_at,
+                buffer: Vec::new(),
+            },
+        );
+        Ok(response)
+    }
+
+    async fn upload_artifact_chunk_impl(
+        &self,
+        node: &NodeIdentity,
+        request: worker_v1::UploadArtifactChunkRequest,
+    ) -> Result<worker_v1::UploadArtifactChunkResponse, Status> {
+        let run_id = Uuid::parse_str(&request.run_id)
+            .map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let _active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        let upload_id = request.upload_id.trim().to_string();
+        if upload_id.is_empty() {
+            return Err(protocol_error("upload_id must not be empty"));
+        }
+        let mut completed_upload: Option<ArtifactUploadRecord> = None;
+        let uploaded_bytes;
+        {
+            let mut uploads = self
+                .artifact_uploads
+                .lock()
+                .map_err(|_| Status::internal("artifact upload registry lock poisoned"))?;
+            let Some(record) = uploads.get_mut(&(node.organization_id, upload_id.clone())) else {
+                return Err(Status::not_found("artifact upload was not issued"));
+            };
+            if record.run_id != run_id {
+                return Err(Status::failed_precondition("upload belongs to another run"));
+            }
+            if request.offset != record.buffer.len() as u64 {
+                return Err(Status::invalid_argument(
+                    "chunk offset does not match uploaded bytes",
+                ));
+            }
+            if record.buffer.len() as u64 + request.data.len() as u64 > record.content_length {
+                return Err(Status::invalid_argument(
+                    "chunk exceeds declared content_length",
+                ));
+            }
+            record.buffer.extend_from_slice(&request.data);
+            uploaded_bytes = record.buffer.len() as u64;
+            if request.final_chunk {
+                let actual_sha256 = super::ca::sha256_hex(&record.buffer);
+                if uploaded_bytes != record.content_length {
+                    return Err(Status::failed_precondition(
+                        "final chunk does not match declared content_length",
+                    ));
+                }
+                let expected_sha = request
+                    .sha256
+                    .as_deref()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| record.expected_sha256.clone());
+                if actual_sha256 != expected_sha || actual_sha256 != record.expected_sha256 {
+                    return Err(Status::failed_precondition(
+                        "server-side sha256 verification failed",
+                    ));
+                }
+                completed_upload = uploads.remove(&(node.organization_id, upload_id.clone()));
+            }
+        }
+        let Some(record) = completed_upload else {
+            return Ok(worker_v1::UploadArtifactChunkResponse {
+                upload_id,
+                uploaded_bytes,
+                completed: false,
+                s3_key: None,
+            });
+        };
+        let blob_store = self
+            .blob_store
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("blob store is not configured"))?;
+        let organization_id = OrganizationId::from_uuid(node.organization_id)
+            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let stored = blob_store
+            .put_pending(
+                BlobStoreContext {
+                    organization_id,
+                    principal: TenantPrincipal::RunWorker,
+                },
+                "artifact",
+                run_id,
+                &format!("artifacts/{run_id}/{}", record.upload_id),
+                &record.buffer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        Ok(worker_v1::UploadArtifactChunkResponse {
+            upload_id: record.upload_id,
+            uploaded_bytes,
+            completed: true,
+            s3_key: Some(stored.s3_key),
+        })
+    }
+
     async fn require_active_skeleton(
         &self,
         node: &NodeIdentity,
@@ -3239,9 +4066,9 @@ impl WorkerService for WorkerGrpcService {
     ) -> Result<Response<worker_v1::PauseRunForHumanResponse>, Status> {
         let node = require_node(&request)?;
         let body = request.into_inner();
-        self.require_active_skeleton(&node, &body.run_id, body.fencing_token, "PauseRunForHuman")
-            .await?;
-        Err(Status::unimplemented("PauseRunForHuman"))
+        Ok(Response::new(
+            self.pause_run_for_human_impl(&node, body).await?,
+        ))
     }
 
     async fn report_run_transition(
@@ -3308,14 +4135,9 @@ impl WorkerService for WorkerGrpcService {
     ) -> Result<Response<worker_v1::GetArtifactUploadUrlResponse>, Status> {
         let node = require_node(&request)?;
         let body = request.into_inner();
-        self.require_active_skeleton(
-            &node,
-            &body.run_id,
-            body.fencing_token,
-            "GetArtifactUploadUrl",
-        )
-        .await?;
-        Err(Status::unimplemented("GetArtifactUploadUrl"))
+        Ok(Response::new(
+            self.get_artifact_upload_url_impl(&node, body).await?,
+        ))
     }
 
     async fn upload_artifact_chunk(
@@ -3324,14 +4146,9 @@ impl WorkerService for WorkerGrpcService {
     ) -> Result<Response<worker_v1::UploadArtifactChunkResponse>, Status> {
         let node = require_node(&request)?;
         let body = request.into_inner();
-        self.require_active_skeleton(
-            &node,
-            &body.run_id,
-            body.fencing_token,
-            "UploadArtifactChunk",
-        )
-        .await?;
-        Err(Status::unimplemented("UploadArtifactChunk"))
+        Ok(Response::new(
+            self.upload_artifact_chunk_impl(&node, body).await?,
+        ))
     }
 
     type StreamRunIOStream = BoxStream;
@@ -3347,22 +4164,90 @@ impl WorkerService for WorkerGrpcService {
                 "StreamRunIO must begin with RunIoOpen",
             ));
         };
-        match first.body {
-            Some(worker_v1::stream_run_io_request::Body::Open(open)) => {
-                self.require_active_skeleton(
-                    &node,
-                    &open.run_id,
-                    open.fencing_token,
-                    "StreamRunIO",
-                )
-                .await?;
-            }
+        let open = match first.body {
+            Some(worker_v1::stream_run_io_request::Body::Open(open)) => open,
             _ => {
                 return Err(Status::invalid_argument(
                     "StreamRunIO must begin with RunIoOpen",
                 ));
             }
+        };
+        let run_id =
+            Uuid::parse_str(&open.run_id).map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let active = authorize_active_run(self, &node, run_id, open.fencing_token).await?;
+        if !open.run_scoped_jwt.is_empty() {
+            let run_core_id =
+                RunId::from_uuid(run_id).map_err(|_| Status::internal("run_id is not UUIDv7"))?;
+            self.jwt_keyring
+                .verify_for_run(&open.run_scoped_jwt, run_core_id, open.fencing_token)
+                .map_err(|error| Status::unauthenticated(error.to_string()))?;
         }
-        Err(Status::unimplemented("StreamRunIO"))
+        let _ = active;
+        let service = self.clone();
+        let organization_id = node.organization_id;
+        let node_id = node.node_id;
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            loop {
+                let organization_core_id = match OrganizationId::from_uuid(organization_id) {
+                    Ok(value) => value,
+                    Err(_) => break,
+                };
+                let Ok(mut tx) = service
+                    .iam
+                    .pools
+                    .begin_tenant_tx(
+                        organization_core_id,
+                        TenantPrincipal::RunWorker,
+                        &service.iam.signer,
+                    )
+                    .await
+                else {
+                    break;
+                };
+                let lease: Option<(bool, bool)> = sqlx::query_as(
+                    "SELECT cancel_requested, lease_expires_at > now() \
+                     FROM run_leases \
+                     WHERE organization_id = $1 AND run_id = $2 AND node_id = $3",
+                )
+                .bind(organization_id)
+                .bind(run_id)
+                .bind(node_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .ok()
+                .flatten();
+                let _ = tx.rollback().await;
+                let Some((cancel_requested, lease_active)) = lease else {
+                    break;
+                };
+                if cancel_requested {
+                    let _ = sender
+                        .send(Ok(StreamRunIoResponse {
+                            body: Some(worker_v1::stream_run_io_response::Body::CancelRun(
+                                worker_v1::CancelRun {
+                                    reason: "cancel_requested".to_string(),
+                                },
+                            )),
+                        }))
+                        .await;
+                    break;
+                }
+                if !lease_active {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    message = stream.message() => {
+                        match message {
+                            Ok(Some(_)) => {}
+                            _ => break,
+                        }
+                    }
+                }
+            }
+        });
+        let output = tokio_stream::wrappers::ReceiverStream::new(receiver);
+        Ok(Response::new(Box::pin(output) as BoxStream))
     }
 }
