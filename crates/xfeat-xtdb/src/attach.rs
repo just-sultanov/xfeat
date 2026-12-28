@@ -18,6 +18,33 @@ pub fn organization_storage_prefix(organization_id: Uuid) -> String {
     format!("organizations/{organization_id}")
 }
 
+/// Returns the Kafka log topic for an organization database. The full UUID is
+/// kept in the topic name so two UUIDv7 organizations can never collide.
+pub fn organization_kafka_topic(organization_id: Uuid) -> String {
+    format!("xtdb-org-{organization_id}")
+}
+
+/// Returns the Kafka replica topic for an organization database.
+pub fn organization_kafka_replica_topic(organization_id: Uuid) -> String {
+    format!("xtdb-org-{organization_id}-replica")
+}
+
+/// Returns the per-organization `!Local` log path below the configured root.
+pub fn organization_local_log_path(root: &str, organization_id: Uuid) -> String {
+    format!(
+        "{}/organizations/{organization_id}/log",
+        root.trim_end_matches('/')
+    )
+}
+
+/// Returns the per-organization `!Local` storage path below the configured root.
+pub fn organization_local_storage_path(root: &str, organization_id: Uuid) -> String {
+    format!(
+        "{}/organizations/{organization_id}/storage",
+        root.trim_end_matches('/')
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KafkaS3Config {
     pub cluster_alias: String,

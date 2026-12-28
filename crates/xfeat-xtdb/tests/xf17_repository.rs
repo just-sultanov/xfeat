@@ -1,0 +1,810 @@
+//! XF-17 integration tests for `XtdbTenantRouter`, idempotent `ATTACH`,
+//! rollback, `run_transitions`, `dag_versions` CAS and `idempotency_records`.
+//!
+//! Run with `mise run xf17:test` against the pinned XTDB 2.2.1, PostgreSQL 19
+//! and SeaweedFS 4.59 images.
+
+use std::collections::HashSet;
+use std::error::Error;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tokio::sync::Barrier;
+use tokio_postgres::{Client, NoTls};
+use uuid::Uuid;
+use xfeat_xtdb::{
+    AuditEventInput, DomainEventInput, DomainMutationOutcome, DomainMutationRequest,
+    IdempotencyRequest, KafkaClusterSettings, LocalClusterSettings, RunTransitionRequest,
+    TaskDependencyOutcome, TaskDependencyRequest, XtdbClusterConfig, XtdbClusterConnection,
+    XtdbClusterRow, XtdbError, XtdbTenantRouter, add_task_dependency, execute_domain_mutation,
+    idempotency_record_id, organization_database_name, organization_storage_prefix,
+    record_run_transition, xtdb_error_code,
+};
+
+type TestError = Box<dyn Error + Send + Sync>;
+type TestResult<T = ()> = Result<T, TestError>;
+
+fn test_error(message: impl Into<String>) -> TestError {
+    Box::new(std::io::Error::other(message.into()))
+}
+
+fn required_env(name: &str) -> TestResult<String> {
+    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
+}
+
+fn env_u16(name: &str, default: u16) -> u16 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(default)
+}
+
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+async fn pg_connect_owner() -> TestResult<PgPool> {
+    let owner_url = required_env("XFEAT_XF17_OWNER_URL")?;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&owner_url)
+        .await?;
+    xfeat_pg::MIGRATOR.run(&pool).await?;
+    Ok(pool)
+}
+
+async fn xtdb_raw_admin(port: u16) -> TestResult<Client> {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host("127.0.0.1")
+        .port(port)
+        .user("xtdb")
+        .dbname("xtdb")
+        .application_name("xfeat-xf17-admin");
+    let (client, connection) = config.connect(NoTls).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok(client)
+}
+
+async fn wait_for_detached(admin: &Client, database_name: &str) -> TestResult {
+    let probe_sql = format!("ATTACH DATABASE {database_name} WITH $$ partitions: 2 $$;");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match admin.batch_execute(&probe_sql).await {
+            Ok(()) => return Err(test_error("teardown probe unexpectedly attached database")),
+            Err(error) => {
+                let code = xtdb_error_code(&error);
+                if code.as_deref() == Some("xtdb/multi-partition-not-yet-enabled") {
+                    return Ok(());
+                }
+                if code.as_deref() != Some("xtdb/db-being-detached") {
+                    return Err(Box::new(error));
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            return Err(test_error(format!(
+                "timed out waiting for database {database_name} teardown"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn query_one_xtdb(
+    client: &xfeat_xtdb::XtdbClient,
+    sql: &str,
+) -> TestResult<tokio_postgres::Row> {
+    let rows = client.query(sql, &[]).await?;
+    match rows.into_iter().next() {
+        Some(row) => Ok(row),
+        None => Err(test_error("query returned no rows")),
+    }
+}
+
+async fn count_rows_xtdb(client: &xfeat_xtdb::XtdbClient, table: &str) -> TestResult<i64> {
+    let sql = format!("SELECT count(*)::BIGINT AS count FROM {table}");
+    let row = query_one_xtdb(client, &sql).await?;
+    Ok(row.try_get::<_, i64>("count")?)
+}
+
+async fn read_cluster_rows(owner: &PgPool) -> TestResult<(XtdbClusterRow, XtdbClusterRow)> {
+    let rows: Vec<(String, String, String, Option<i32>, bool)> = sqlx::query_as(
+        "SELECT id, isolation_mode, log_backend, max_databases, is_active \
+         FROM xtdb_clusters WHERE id IN ('xf17-shared', 'xf17-dedicated') ORDER BY id",
+    )
+    .fetch_all(owner)
+    .await?;
+    if rows.len() != 2 {
+        return Err(test_error("expected the two XF-17 xtdb_clusters rows"));
+    }
+    let to_row = |row: &(String, String, String, Option<i32>, bool)| XtdbClusterRow {
+        id: row.0.clone(),
+        isolation_mode: row.1.clone(),
+        log_backend: row.2.clone(),
+        pgwire_dsn_secret_name: format!("xf17-{}-dsn", row.0),
+        max_databases: row.3.and_then(|value| usize::try_from(value).ok()),
+        is_active: row.4,
+    };
+    let shared = to_row(&rows[0]);
+    let dedicated = to_row(&rows[1]);
+    if shared.id != "xf17-dedicated" {
+        // ORDER BY id: dedicated < shared; choose explicitly.
+        Ok((shared, dedicated))
+    } else {
+        Ok((dedicated, shared))
+    }
+}
+
+async fn seed_cluster_and_org(
+    owner: &PgPool,
+    organization_id: Uuid,
+    cluster_id: &str,
+    isolation_mode: &str,
+) -> TestResult {
+    sqlx::query(
+        "INSERT INTO organizations \
+         (id, slug, display_name, xtdb_isolation_mode, xtdb_cluster_id, xtdb_database_name, provisioning_status) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'active')",
+    )
+    .bind(organization_id)
+    .bind(format!("xf17-{organization_id}"))
+    .bind(format!("XF-17 {organization_id}"))
+    .bind(isolation_mode)
+    .bind(cluster_id)
+    .bind(organization_database_name(organization_id))
+    .execute(owner)
+    .await?;
+    Ok(())
+}
+
+fn router_from_rows(
+    shared_row: &XtdbClusterRow,
+    dedicated_row: &XtdbClusterRow,
+) -> TestResult<XtdbTenantRouter> {
+    let kafka_port = env_u16("XFEAT_XF17_XTDB_KAFKA_PORT", 35436);
+    let local_port = env_u16("XFEAT_XF17_XTDB_LOCAL_PORT", 35435);
+    let kafka_settings = KafkaClusterSettings {
+        cluster_alias: "kafkaCluster".to_string(),
+        remote_alias: "s3Remote".to_string(),
+        bucket: "xfeat-xtdb".to_string(),
+        endpoint: "http://seaweedfs:8333".to_string(),
+        region: "us-east-1".to_string(),
+        path_style_access_enabled: true,
+        auto_create_topic: true,
+    };
+    let local_settings = LocalClusterSettings {
+        root_path: "/var/lib/xtdb".to_string(),
+    };
+    let shared = XtdbClusterConfig::from_cluster_row(
+        shared_row,
+        XtdbClusterConnection::new("127.0.0.1", kafka_port, "xtdb"),
+        Some(kafka_settings.clone()),
+        None,
+    )?;
+    let dedicated = XtdbClusterConfig::from_cluster_row(
+        dedicated_row,
+        XtdbClusterConnection::new("127.0.0.1", local_port, "xtdb"),
+        None,
+        Some(local_settings),
+    )?;
+    Ok(XtdbTenantRouter::new(vec![shared, dedicated])?)
+}
+
+#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-17 stack; run mise run xf17:test"]
+#[tokio::test]
+async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
+    let owner = pg_connect_owner().await?;
+    sqlx::query(
+        "INSERT INTO xtdb_clusters \
+         (id, isolation_mode, log_backend, pgwire_dsn_secret_name, max_databases, is_active) \
+         VALUES \
+           ('xf17-shared', 'shared_cluster', 'kafka', 'xf17-shared-dsn', 10, true), \
+           ('xf17-dedicated', 'dedicated_cluster', 'local', 'xf17-dedicated-dsn', 1, true) \
+         ON CONFLICT (id) DO UPDATE SET isolation_mode = EXCLUDED.isolation_mode, \
+           log_backend = EXCLUDED.log_backend, max_databases = EXCLUDED.max_databases, \
+           is_active = true",
+    )
+    .execute(&owner)
+    .await?;
+
+    // Read the rows back so log_backend/isolation_mode selection exercises the
+    // xtdb_clusters registry shape rather than hard-coded booleans.
+    let (shared_row, dedicated_row) = read_cluster_rows(&owner).await?;
+    let router = router_from_rows(&shared_row, &dedicated_row)?;
+    assert_eq!(shared_row.log_backend, "kafka");
+    assert_eq!(dedicated_row.log_backend, "local");
+
+    let org_a = Uuid::now_v7();
+    let org_b = Uuid::now_v7();
+    let org_c = Uuid::now_v7();
+    let org_rollback = Uuid::now_v7();
+    seed_cluster_and_org(&owner, org_a, &shared_row.id, "shared_cluster").await?;
+    seed_cluster_and_org(&owner, org_b, &shared_row.id, "shared_cluster").await?;
+    seed_cluster_and_org(&owner, org_c, &dedicated_row.id, "dedicated_cluster").await?;
+    seed_cluster_and_org(&owner, org_rollback, &shared_row.id, "shared_cluster").await?;
+
+    // Configuration keeps full UUIDs in S3 prefix / Kafka topic / local paths.
+    let (_, shared_secondary) = router.database_config_for(org_a, &shared_row.id)?;
+    let shared_yaml = shared_secondary.to_yaml();
+    assert!(shared_yaml.contains("log: !Kafka"));
+    assert!(shared_yaml.contains(&format!("prefix: '{}'", organization_storage_prefix(org_a))));
+    assert!(shared_yaml.contains(&format!("topic: 'xtdb-org-{org_a}'")));
+    assert!(shared_yaml.contains(&format!("replicaTopic: 'xtdb-org-{org_a}-replica'")));
+    let (_, local_secondary) = router.database_config_for(org_c, &dedicated_row.id)?;
+    let local_yaml = local_secondary.to_yaml();
+    assert!(local_yaml.contains("log: !Local"));
+    assert!(local_yaml.contains(&format!("organizations/{org_c}/log")));
+    assert!(local_yaml.contains(&format!("organizations/{org_c}/storage")));
+
+    let shared_init = [
+        "CREATE TABLE runs (_id, organization_id, status, fencing_token); \
+         CREATE TABLE run_transitions (_id, organization_id, run_id, transition_id, \
+           from_status, to_status, resulting_fencing_token, response_json); \
+         CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
+           event_type, actor_type, actor_id, payload_json, event_batch_id); \
+         CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
+           resource_type, resource_id, decision, client_ip_hmac, metadata_json); \
+         CREATE TABLE tasks (_id, organization_id, status); \
+         CREATE TABLE idempotency_records (_id, organization_id, principal_id, method, path, \
+           request_hash, result_entity_type, result_entity_id, response_status, \
+           response_body_json, expires_at); \
+         CREATE TABLE dag_versions (_id, organization_id, version); \
+         CREATE TABLE task_dependencies (_id, organization_id, project_id, task_id, \
+           blocked_by_task_id); \
+         CREATE TABLE probe_items (_id, organization_id, label);"
+            .to_string(),
+        format!(
+            "INSERT INTO probe_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{org_a}', label: 'keep-me' }};",
+            Uuid::now_v7()
+        ),
+    ];
+    let provisioned_a = router
+        .provision_organization_database(org_a, &shared_row.id, &shared_init)
+        .await?;
+    assert!(provisioned_a.initialized);
+    assert_eq!(
+        provisioned_a.database_name,
+        organization_database_name(org_a)
+    );
+
+    let probe_sql = format!(
+        "CREATE TABLE probe_items (_id, organization_id, label); \
+         INSERT INTO probe_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{org_b}', label: 'org-b' }};",
+        Uuid::now_v7()
+    );
+    let provisioned_b = router
+        .provision_organization_database(org_b, &shared_row.id, &[probe_sql])
+        .await?;
+    assert!(provisioned_b.initialized);
+
+    let local_init = [
+        "CREATE TABLE dag_versions (_id, organization_id, version); \
+         CREATE TABLE task_dependencies (_id, organization_id, project_id, task_id, \
+           blocked_by_task_id); \
+         CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
+           event_type, actor_type, actor_id, payload_json, event_batch_id); \
+         CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
+           resource_type, resource_id, decision, client_ip_hmac, metadata_json);"
+            .to_string(),
+    ];
+    let provisioned_c = router
+        .provision_organization_database(org_c, &dedicated_row.id, &local_init)
+        .await?;
+    assert!(provisioned_c.initialized);
+
+    // Repeating ATTACH for an existing database is an idempotent success and
+    // does not touch stored rows.
+    let repeated_a = router
+        .provision_organization_database(org_a, &shared_row.id, &shared_init)
+        .await?;
+    assert_eq!(
+        repeated_a.attach,
+        xfeat_xtdb::AttachOutcome::AlreadyAttached
+    );
+    assert!(!repeated_a.initialized);
+    let client_a = router.client_for(org_a).await?;
+    assert_eq!(count_rows_xtdb(&client_a, "probe_items").await?, 1);
+
+    // Cross-database qualified references are rejected by the tenant validator.
+    let cross_db_sql = format!(
+        "SELECT CAST(_id AS VARCHAR) AS id FROM {}.probe_items",
+        organization_database_name(org_b)
+    );
+    let cross_db = client_a.query(&cross_db_sql, &[]).await;
+    assert!(matches!(cross_db, Err(XtdbError::SqlValidation { .. })));
+
+    // Failed initialization compensates with DETACH, and the database is
+    // actually torn down before an idempotent re-provision succeeds.
+    let failed = router
+        .provision_organization_database(
+            org_rollback,
+            &shared_row.id,
+            &["CREATE TABLE broken (_id".to_string()],
+        )
+        .await;
+    match failed {
+        Ok(_) => {
+            return Err(test_error(
+                "invalid initialization SQL unexpectedly succeeded",
+            ));
+        }
+        Err(error) => {
+            let text = error.to_string();
+            assert!(
+                text.contains("rollback DETACH succeeded"),
+                "expected DETACH rollback, got: {text}"
+            );
+        }
+    }
+    let admin = xtdb_raw_admin(env_u16("XFEAT_XF17_XTDB_KAFKA_PORT", 35436)).await?;
+    wait_for_detached(&admin, &organization_database_name(org_rollback)).await?;
+    let recovered = router
+        .provision_organization_database(
+            org_rollback,
+            &shared_row.id,
+            &["CREATE TABLE recovered (_id, organization_id);".to_string()],
+        )
+        .await?;
+    assert!(recovered.initialized);
+
+    // ---------------------------------------------------------------------
+    // run_transitions: T1 -> T2 -> repeat T1 is idempotent and preserves T2.
+    // ---------------------------------------------------------------------
+    let actor_a = Uuid::now_v7();
+    let run_id = Uuid::now_v7();
+    let t1 = Uuid::now_v7();
+    let t2 = Uuid::now_v7();
+    client_a
+        .batch_execute(&format!(
+            "INSERT INTO runs RECORDS {{ _id: UUID '{run_id}', organization_id: UUID '{org_a}', \
+             status: 'leased', fencing_token: 1::BIGINT }};"
+        ))
+        .await?;
+    let t1_response = "{\"status\":\"running\",\"fencing_token\":1}".to_string();
+    let t1_request = RunTransitionRequest {
+        organization_id: org_a,
+        actor_organization_member_id: actor_a,
+        client_ip_hmac: "hmac-sha256:xf17-test".to_string(),
+        run_id,
+        transition_id: t1,
+        expected_from_status: "leased".to_string(),
+        to_status: "running".to_string(),
+        worker_fencing_token: 1,
+        resulting_fencing_token: 1,
+        response_json: t1_response.clone(),
+        domain_event_type: "run.started".to_string(),
+        payload_json: t1_response.clone(),
+        audit_action: "run.start".to_string(),
+    };
+    let first = record_run_transition(&client_a, &t1_request).await?;
+    assert!(!first.replay);
+    assert!(first.tx_id.is_some());
+    assert_eq!(first.response_json, t1_response);
+
+    let t2_response = "{\"status\":\"succeeded\",\"fencing_token\":2}".to_string();
+    let t2_request = RunTransitionRequest {
+        transition_id: t2,
+        expected_from_status: "running".to_string(),
+        to_status: "succeeded".to_string(),
+        resulting_fencing_token: 2,
+        response_json: t2_response.clone(),
+        domain_event_type: "run.succeeded".to_string(),
+        payload_json: t2_response.clone(),
+        audit_action: "run.succeed".to_string(),
+        ..t1_request.clone()
+    };
+    let second = record_run_transition(&client_a, &t2_request).await?;
+    assert!(!second.replay);
+    assert_eq!(count_rows_xtdb(&client_a, "run_transitions").await?, 2);
+    assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 2);
+    assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 2);
+
+    let replay = record_run_transition(&client_a, &t1_request).await?;
+    assert!(replay.replay);
+    assert!(replay.tx_id.is_none());
+    assert_eq!(replay.from_status, "leased");
+    assert_eq!(replay.to_status, "running");
+    assert_eq!(replay.resulting_fencing_token, 1);
+    assert_eq!(replay.response_json, t1_response);
+    assert_eq!(count_rows_xtdb(&client_a, "run_transitions").await?, 2);
+    assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 2);
+    assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 2);
+    let run_row = query_one_xtdb(
+        &client_a,
+        &format!(
+            "SELECT CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS token \
+             FROM runs WHERE _id = UUID '{run_id}'"
+        ),
+    )
+    .await?;
+    assert_eq!(run_row.try_get::<_, String>("status")?, "succeeded");
+    assert_eq!(run_row.try_get::<_, i64>("token")?, 2);
+
+    // Atomic domain mutation: mandatory events are validated.
+    let empty_events = DomainMutationRequest {
+        organization_id: org_a,
+        domain_sql: String::new(),
+        domain_events: Vec::new(),
+        audit_events: vec![AuditEventInput::allow(
+            actor_a,
+            "task.create",
+            "task",
+            Uuid::now_v7(),
+            "hmac-sha256:xf17-test",
+            "{}",
+        )],
+        idempotency: idempotency_request("missing-events", "sha256:missing", "{}", 201),
+    };
+    assert!(matches!(
+        execute_domain_mutation(&client_a, &empty_events).await,
+        Err(XtdbError::Validation(_))
+    ));
+    let empty_audit = DomainMutationRequest {
+        organization_id: org_a,
+        domain_sql: String::new(),
+        domain_events: vec![DomainEventInput::for_organization_member(
+            "task",
+            Uuid::now_v7(),
+            "task.created",
+            actor_a,
+            "{}",
+        )],
+        audit_events: Vec::new(),
+        idempotency: idempotency_request("missing-audit", "sha256:missing-audit", "{}", 201),
+    };
+    assert!(matches!(
+        execute_domain_mutation(&client_a, &empty_audit).await,
+        Err(XtdbError::Validation(_))
+    ));
+
+    // ---------------------------------------------------------------------
+    // idempotency_records: commit, replay, 409 mismatch and expired overwrite.
+    // ---------------------------------------------------------------------
+    let task_one = Uuid::now_v7();
+    let body_one = format!("{{\"id\":\"{task_one}\",\"name\":\"one\"}}");
+    let mutation_one = DomainMutationRequest {
+        organization_id: org_a,
+        domain_sql: format!(
+            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_one}', organization_id: UUID '{org_a}', status: 'ready' }};"
+        ),
+        domain_events: vec![DomainEventInput::for_organization_member(
+            "task",
+            task_one,
+            "task.created",
+            actor_a,
+            body_one.clone(),
+        )],
+        audit_events: vec![AuditEventInput::allow(
+            actor_a,
+            "task.create",
+            "task",
+            task_one,
+            "hmac-sha256:xf17-test",
+            format!("{{\"task_id\":\"{task_one}\"}}"),
+        )],
+        idempotency: idempotency_request("key-one", "sha256:hash-one", &body_one, 201),
+    };
+    let committed = execute_domain_mutation(&client_a, &mutation_one).await?;
+    match committed {
+        DomainMutationOutcome::Committed {
+            response_status,
+            response_body_json,
+            tx_id,
+        } => {
+            assert_eq!(response_status, 201);
+            assert_eq!(response_body_json, body_one);
+            assert!(tx_id >= 0);
+        }
+        other => return Err(test_error(format!("expected commit, got {other:?}"))),
+    }
+    assert_eq!(count_rows_xtdb(&client_a, "tasks").await?, 1);
+    assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 3);
+    assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 3);
+
+    let task_two = Uuid::now_v7();
+    let body_two = format!("{{\"id\":\"{task_two}\",\"name\":\"two\"}}");
+    let replay_request = DomainMutationRequest {
+        domain_sql: format!(
+            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_two}', organization_id: UUID '{org_a}', status: 'ready' }};"
+        ),
+        domain_events: vec![DomainEventInput::for_organization_member(
+            "task",
+            task_two,
+            "task.created",
+            actor_a,
+            body_two.clone(),
+        )],
+        audit_events: vec![AuditEventInput::allow(
+            actor_a,
+            "task.create",
+            "task",
+            task_two,
+            "hmac-sha256:xf17-test",
+            "{}",
+        )],
+        idempotency: idempotency_request("key-one", "sha256:hash-one", &body_two, 201),
+        ..mutation_one.clone()
+    };
+    match execute_domain_mutation(&client_a, &replay_request).await? {
+        DomainMutationOutcome::Replayed {
+            response_status,
+            response_body_json,
+        } => {
+            assert_eq!(response_status, 201);
+            assert_eq!(response_body_json, body_one);
+        }
+        other => return Err(test_error(format!("expected replay, got {other:?}"))),
+    }
+    assert_eq!(count_rows_xtdb(&client_a, "tasks").await?, 1);
+    assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 3);
+    assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 3);
+
+    let conflict_request = DomainMutationRequest {
+        idempotency: idempotency_request("key-one", "sha256:hash-conflict", &body_two, 201),
+        ..replay_request
+    };
+    let conflict = execute_domain_mutation(&client_a, &conflict_request).await?;
+    assert_eq!(conflict, DomainMutationOutcome::Conflict409);
+    assert_eq!(count_rows_xtdb(&client_a, "tasks").await?, 1);
+    assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 3);
+    assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 3);
+
+    // Expired idempotency record is overwritten by a new request.
+    let principal = "member:xf17-principal".to_string();
+    let expired_key = "key-expired";
+    let expired_record_id =
+        idempotency_record_id(org_a, &principal, "POST", "/v1/tasks", expired_key);
+    client_a
+        .batch_execute(&format!(
+            "INSERT INTO idempotency_records RECORDS {{ \
+             _id: {}, organization_id: UUID '{org_a}', principal_id: {}, method: 'POST', \
+             path: '/v1/tasks', request_hash: 'sha256:expired-old', \
+             result_entity_type: 'task', result_entity_id: UUID '{}', \
+             response_status: 500::BIGINT, response_body_json: '{{\"expired\":true}}', \
+             expires_at: TIMESTAMP '2020-01-01T00:00:00Z' }};",
+            sql_literal(&expired_record_id),
+            sql_literal(&principal),
+            Uuid::now_v7(),
+        ))
+        .await?;
+    let task_three = Uuid::now_v7();
+    let body_three = format!("{{\"id\":\"{task_three}\",\"name\":\"three\"}}");
+    let expired_rotation = DomainMutationRequest {
+        organization_id: org_a,
+        domain_sql: format!(
+            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_three}', organization_id: UUID '{org_a}', status: 'ready' }};"
+        ),
+        domain_events: vec![DomainEventInput::for_organization_member(
+            "task",
+            task_three,
+            "task.created",
+            actor_a,
+            body_three.clone(),
+        )],
+        audit_events: vec![AuditEventInput::allow(
+            actor_a,
+            "task.create",
+            "task",
+            task_three,
+            "hmac-sha256:xf17-test",
+            "{}",
+        )],
+        idempotency: idempotency_request(expired_key, "sha256:hash-new", &body_three, 201),
+    };
+    match execute_domain_mutation(&client_a, &expired_rotation).await? {
+        DomainMutationOutcome::Committed {
+            response_status,
+            response_body_json,
+            ..
+        } => {
+            assert_eq!(response_status, 201);
+            assert_eq!(response_body_json, body_three);
+        }
+        other => {
+            return Err(test_error(format!(
+                "expected expired overwrite, got {other:?}"
+            )));
+        }
+    }
+    let stored = query_one_xtdb(
+        &client_a,
+        &format!(
+            "SELECT CAST(request_hash AS VARCHAR) AS request_hash, \
+             CAST(response_status AS BIGINT) AS response_status \
+             FROM idempotency_records WHERE _id = {}",
+            sql_literal(&expired_record_id)
+        ),
+    )
+    .await?;
+    assert_eq!(
+        stored.try_get::<_, String>("request_hash")?,
+        "sha256:hash-new"
+    );
+    assert_eq!(stored.try_get::<_, i64>("response_status")?, 201);
+    assert_eq!(count_rows_xtdb(&client_a, "tasks").await?, 2);
+    assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 4);
+    assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 4);
+
+    // ---------------------------------------------------------------------
+    // Concurrent dag_versions CAS on the dedicated !Local cluster.
+    // ---------------------------------------------------------------------
+    let client_c = router.client_for(org_c).await?;
+    let project_id = Uuid::now_v7();
+    let scope_id = format!("project:{project_id}");
+    client_c
+        .batch_execute(&format!(
+            "INSERT INTO dag_versions RECORDS {{ _id: {}, organization_id: UUID '{org_c}', version: 0::BIGINT }};",
+            sql_literal(&scope_id),
+        ))
+        .await?;
+    let writers = 10_usize;
+    let edges_per_writer = 2_usize;
+    let barrier = Arc::new(Barrier::new(writers));
+    let mut handles = Vec::with_capacity(writers);
+    let mut planned: HashSet<(Uuid, Uuid)> = HashSet::new();
+    for writer in 0..writers {
+        let client = client_c.clone();
+        let barrier = barrier.clone();
+        let mut edges = Vec::with_capacity(edges_per_writer);
+        for _ in 0..edges_per_writer {
+            let task_id = Uuid::now_v7();
+            let blocked_by = Uuid::now_v7();
+            planned.insert((task_id, blocked_by));
+            edges.push((task_id, blocked_by));
+        }
+        let actor = Uuid::now_v7();
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let mut conflicts = 0_u32;
+            for (task_id, blocked_by_task_id) in edges {
+                let request = TaskDependencyRequest {
+                    organization_id: org_c,
+                    actor_organization_member_id: actor,
+                    client_ip_hmac: "hmac-sha256:xf17-cas".to_string(),
+                    project_id,
+                    task_id,
+                    blocked_by_task_id,
+                };
+                match add_task_dependency(&client, &request).await {
+                    Ok(TaskDependencyOutcome::Committed {
+                        attempts,
+                        conflicts: c,
+                        ..
+                    }) => {
+                        conflicts += c;
+                        let _ = attempts;
+                    }
+                    Ok(other) => {
+                        return Err(format!("writer {writer} unexpected DAG outcome {other:?}"));
+                    }
+                    Err(error) => return Err(format!("writer {writer} DAG error: {error}")),
+                }
+            }
+            Ok::<u32, String>(conflicts)
+        }));
+    }
+    let mut total_conflicts = 0_u32;
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(conflicts)) => total_conflicts += conflicts,
+            Ok(Err(message)) => return Err(test_error(message)),
+            Err(error) => return Err(test_error(format!("DAG writer task failed: {error}"))),
+        }
+    }
+    let committed_edges = writers * edges_per_writer;
+    let version_row = query_one_xtdb(
+        &client_c,
+        &format!(
+            "SELECT CAST(version AS VARCHAR) AS version FROM dag_versions WHERE _id = {}",
+            sql_literal(&scope_id)
+        ),
+    )
+    .await?;
+    let final_version: i64 = version_row.try_get::<_, String>("version")?.parse()?;
+    assert_eq!(final_version as usize, committed_edges);
+    assert_eq!(
+        count_rows_xtdb(&client_c, "task_dependencies").await? as usize,
+        committed_edges
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "domain_events").await? as usize,
+        committed_edges
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "audit_events").await? as usize,
+        committed_edges
+    );
+    let edge_rows = client_c
+        .query(
+            &format!(
+                "SELECT CAST(task_id AS VARCHAR) AS task_id, \
+                 CAST(blocked_by_task_id AS VARCHAR) AS blocked_by_task_id \
+                 FROM task_dependencies WHERE project_id = UUID '{project_id}'"
+            ),
+            &[],
+        )
+        .await?;
+    let mut stored_edges = HashSet::new();
+    for row in edge_rows {
+        let task_id = Uuid::parse_str(&row.try_get::<_, String>("task_id")?)?;
+        let blocked_by = Uuid::parse_str(&row.try_get::<_, String>("blocked_by_task_id")?)?;
+        stored_edges.insert((task_id, blocked_by));
+    }
+    assert_eq!(stored_edges, planned);
+
+    // Cycle rejection leaves the version untouched.
+    let task_a = Uuid::now_v7();
+    let task_b = Uuid::now_v7();
+    let cycle_actor = Uuid::now_v7();
+    let first_cycle_edge = TaskDependencyRequest {
+        organization_id: org_c,
+        actor_organization_member_id: cycle_actor,
+        client_ip_hmac: "hmac-sha256:xf17-cas".to_string(),
+        project_id,
+        task_id: task_a,
+        blocked_by_task_id: task_b,
+    };
+    let committed_cycle_edge = add_task_dependency(&client_c, &first_cycle_edge).await?;
+    assert!(matches!(
+        committed_cycle_edge,
+        TaskDependencyOutcome::Committed { .. }
+    ));
+    let reverse = TaskDependencyRequest {
+        task_id: task_b,
+        blocked_by_task_id: task_a,
+        ..first_cycle_edge
+    };
+    assert!(matches!(
+        add_task_dependency(&client_c, &reverse).await,
+        Err(XtdbError::DagCycle)
+    ));
+    let version_after_cycle = query_one_xtdb(
+        &client_c,
+        &format!(
+            "SELECT CAST(version AS VARCHAR) AS version FROM dag_versions WHERE _id = {}",
+            sql_literal(&scope_id)
+        ),
+    )
+    .await?;
+    assert_eq!(
+        version_after_cycle
+            .try_get::<_, String>("version")?
+            .parse::<i64>()?,
+        final_version + 1
+    );
+    eprintln!(
+        "xf17 xtdb repository: shared_prefix={} dedicated_local_path=organizations/{org_c}/log \
+         idempotency409=true expired_overwrite=true replay_t1_after_t2=true \
+         dag_edges={} dag_version={} dag_conflicts={}",
+        organization_storage_prefix(org_a),
+        committed_edges + 1,
+        final_version + 1,
+        total_conflicts
+    );
+    Ok(())
+}
+
+fn idempotency_request(
+    key: &str,
+    request_hash: &str,
+    response_body_json: &str,
+    response_status: i32,
+) -> IdempotencyRequest {
+    IdempotencyRequest {
+        principal_id: "member:xf17-principal".to_string(),
+        method: "POST".to_string(),
+        path: "/v1/tasks".to_string(),
+        idempotency_key: key.to_string(),
+        request_hash: request_hash.to_string(),
+        result_entity_type: "task".to_string(),
+        result_entity_id: Uuid::now_v7(),
+        response_status,
+        response_body_json: response_body_json.to_string(),
+        expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+    }
+}

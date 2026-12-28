@@ -19,9 +19,12 @@ hmac.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqlx.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 tokio-postgres.workspace = true
 uuid = { workspace = true, features = ["serde"] }
+xfeat-core.workspace = true
+xfeat-pg.workspace = true
 
 [dev-dependencies]
 xfeat-xtdb.workspace = true

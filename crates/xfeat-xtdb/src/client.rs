@@ -8,8 +8,14 @@ use tokio_postgres::{NoTls, Row};
 #[derive(Debug)]
 pub enum XtdbError {
     SqlValidation { database: String, reason: String },
+    Config(String),
     Pool(String),
     Postgres(tokio_postgres::Error),
+    Provisioning(String),
+    AssertConflict(String),
+    Validation(String),
+    NotFound(String),
+    DagCycle,
 }
 
 impl fmt::Display for XtdbError {
@@ -21,8 +27,16 @@ impl fmt::Display for XtdbError {
                     "SQL rejected for database '{database}': {reason}"
                 )
             }
+            Self::Config(reason) => write!(formatter, "XTDB configuration error: {reason}"),
             Self::Pool(reason) => write!(formatter, "XTDB connection pool error: {reason}"),
             Self::Postgres(error) => write!(formatter, "XTDB pgwire error: {error}"),
+            Self::Provisioning(reason) => write!(formatter, "XTDB provisioning error: {reason}"),
+            Self::AssertConflict(reason) => write!(formatter, "XTDB assertion conflict: {reason}"),
+            Self::Validation(reason) => {
+                write!(formatter, "XTDB mutation validation error: {reason}")
+            }
+            Self::NotFound(reason) => write!(formatter, "XTDB record not found: {reason}"),
+            Self::DagCycle => write!(formatter, "task dependency would create a DAG cycle"),
         }
     }
 }
@@ -31,9 +45,36 @@ impl Error for XtdbError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Postgres(error) => Some(error),
-            Self::SqlValidation { .. } | Self::Pool(_) => None,
+            _ => None,
         }
     }
+}
+
+/// Returns the XTDB error code from the pgwire error detail JSON, if present.
+pub fn xtdb_error_code(error: &tokio_postgres::Error) -> Option<String> {
+    let db_error = error.as_db_error()?;
+    if let Some(detail) = db_error.detail()
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(detail)
+        && let Some(code) = value.get("code").and_then(|value| value.as_str())
+    {
+        return Some(code.to_string());
+    }
+    Some(format!(
+        "sqlstate:{}:{}",
+        db_error.code().code(),
+        db_error.message()
+    ))
+}
+
+pub fn is_assert_failed(error: &tokio_postgres::Error) -> bool {
+    xtdb_error_code(error).as_deref() == Some("xtdb/assert-failed")
+}
+
+pub fn xtdb_error_message(error: &tokio_postgres::Error) -> String {
+    if let Some(db_error) = error.as_db_error() {
+        return format!("{}: {}", db_error.code().code(), db_error.message());
+    }
+    error.to_string()
 }
 
 impl From<tokio_postgres::Error> for XtdbError {

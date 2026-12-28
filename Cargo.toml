@@ -9,6 +9,7 @@ members = [
     "crates/xfeat-runtime",
     "crates/xfeat-sandbox",
     "crates/xfeat-secrets",
+    "crates/xfeat-server",
     "crates/xfeat-store",
     "crates/xfeat-ui",
     "crates/xfeat-web",
@@ -63,7 +64,9 @@ wasm-bindgen = "=0.2.131"
 web-sys = "0.3"
 web-time = "1.1.0"
 webpki-roots = "1.0.12"
+zstd = "0.13.3"
 xfeat-core = { path = "crates/xfeat-core" }
+xfeat-pg = { path = "crates/xfeat-pg" }
 xfeat-runtime = { path = "crates/xfeat-runtime" }
 xfeat-secrets = { path = "crates/xfeat-secrets" }
 xfeat-store = { path = "crates/xfeat-store" }
