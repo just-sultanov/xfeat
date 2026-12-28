@@ -10,7 +10,12 @@ publish = false
 workspace = true
 
 [dependencies]
+ed25519-dalek = "2.2.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
+sha2 = "0.10.9"
 webpki-roots = "1.0.12"
+
+[dev-dependencies]
+tempfile = "3.27.0"

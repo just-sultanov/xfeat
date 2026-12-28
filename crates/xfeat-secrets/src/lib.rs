@@ -13,6 +13,7 @@
 pub mod dns;
 pub mod mitm;
 pub mod proxy;
+pub mod ssh_signing;
 pub mod tls;
 
 use std::fmt;
@@ -22,6 +23,13 @@ pub use mitm::{CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, EphemeralCaMitm};
 pub use proxy::{
     ListenerBinding, PeerIdentity, SecretHeader, SecretValue, SecretlessProxy, SocketDialer,
     SystemSocketDialer, TransportPeer, UpstreamTarget,
+};
+pub use ssh_signing::{
+    BotSigningKey, ChangeSetState, CommitIdentity, ParsedCommit, SIGN_ERROR_MAGIC,
+    SIGN_REQUEST_MAGIC, SIGN_RESPONSE_MAGIC, SignedSignature, SigningBinding, SigningPolicy,
+    SigningRequest, SshSigningError, SshSigningProxy, armor_sshsig, base64_decode, base64_encode,
+    decode_signature_response, decode_sshsig_armor, encode_signing_request,
+    parse_commit_for_signing, verify_ssh_git_signature,
 };
 pub use tls::TlsClient;
 

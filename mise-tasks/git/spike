@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+#MISE description="Run the XF-7 safe Git, Git gateway and SSH signing proxy spike"
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+redact="$repo_root/mise-tasks/evidence/redact"
+
+main() {
+cd "$repo_root"
+
+if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+  echo "git:spike: XF-7 sandbox evidence requires Linux x86_64" >&2
+  exit 1
+fi
+for tool in docker zig zstd python3 cargo git ssh-keygen; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "git:spike: missing required tool: $tool" >&2
+    exit 1
+  fi
+done
+for binary in /usr/bin/containerd /usr/bin/ctr; do
+  if [ ! -x "$binary" ]; then
+    echo "git:spike: missing $binary (containerd/ctr are required by the Kata lab)" >&2
+    exit 1
+  fi
+done
+for device in /dev/kvm /dev/vhost-vsock /dev/fuse; do
+  if [ ! -e "$device" ]; then
+    echo "git:spike: missing $device" >&2
+    exit 1
+  fi
+done
+
+gvisor_version='release-20261228.0'
+gvisor_url="https://github.com/gvisor/gvisor/releases/download/${gvisor_version}/gvisor-x86_64.tar.zstd"
+gvisor_sha256='aa9c5deff6f0c112ebccf9342ecf595a875e4a94fc576ae723cdec42a627834d'
+kata_version='4.5.0'
+kata_url="https://github.com/kata-containers/kata-containers/releases/download/${kata_version}/kata-go-static-${kata_version}-amd64.tar.zst"
+kata_sha256='f4159b24c3057f8426f4054cec3cd3721aa6b050b0ca836a3f2e3bf64f213dcf'
+lab_image='debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979'
+
+workdir="$repo_root/target/xf7-spike"
+cache="$workdir/cache"
+mkdir -p "$cache" "$workdir/bin" "$workdir/tools"
+
+fetch_pinned() {
+  local url="$1"
+  local expected="$2"
+  local destination="$3"
+  if [ ! -f "$destination" ]; then
+    curl -fsSL "$url" -o "${destination}.part"
+    mv "${destination}.part" "$destination"
+  fi
+  local actual
+  actual="$(sha256sum "$destination" | awk '{print $1}')"
+  if [ "$actual" != "$expected" ]; then
+    echo "git:spike: checksum mismatch for $destination: $actual" >&2
+    exit 1
+  fi
+}
+
+gvisor_archive="$cache/gvisor-x86_64-${gvisor_version}.tar.zstd"
+kata_archive="$cache/kata-go-static-${kata_version}-amd64.tar.zst"
+fetch_pinned "$gvisor_url" "$gvisor_sha256" "$gvisor_archive"
+fetch_pinned "$kata_url" "$kata_sha256" "$kata_archive"
+if [ ! -x "$workdir/gvisor/runsc" ]; then
+  rm -rf "$workdir/gvisor"
+  mkdir -p "$workdir/gvisor"
+  tar --zstd -xf "$gvisor_archive" -C "$workdir/gvisor"
+fi
+if [ ! -x "$workdir/kata/opt/kata/bin/containerd-shim-kata-v2" ]; then
+  rm -rf "$workdir/kata"
+  mkdir -p "$workdir/kata"
+  tar --zstd -xf "$kata_archive" -C "$workdir/kata"
+fi
+
+echo "git:spike: gVisor $gvisor_version sha256=$gvisor_sha256"
+echo "git:spike: Kata $kata_version sha256=$kata_sha256"
+"$workdir/gvisor/runsc" --version
+"$workdir/kata/opt/kata/bin/kata-runtime" --version || true
+/usr/bin/ctr --version || true
+
+installed_targets="$(rustup target list --installed)"
+case $'\n'"$installed_targets"$'\n' in
+  *$'\nx86_64-unknown-linux-musl\n'*) ;;
+  *) rustup target add x86_64-unknown-linux-musl ;;
+esac
+cat > "$workdir/tools/x86_64-linux-musl-gcc" <<'PY'
+#!/usr/bin/env python3
+import os, sys
+args = [arg for arg in sys.argv[1:] if not arg.startswith("--target=")]
+os.execvp("zig", ["zig", "cc", "-target", "x86_64-linux-musl", *args])
+PY
+cat > "$workdir/tools/x86_64-linux-musl-ar" <<'SH'
+#!/bin/sh
+exec ar "$@"
+SH
+chmod +x "$workdir/tools/x86_64-linux-musl-gcc" "$workdir/tools/x86_64-linux-musl-ar"
+export PATH="$workdir/tools:$PATH"
+
+# Host-side library and end-to-end tests.
+cargo test -p xfeat-secrets --lib
+cargo test -p xfeat-secrets --test ssh_signing_spike -- --test-threads=1 --nocapture
+cargo test -p xfeat-git --lib
+cargo test -p xfeat-git --test gateway_spike -- --nocapture
+
+# Static guest binaries compiled for Alpine/musl-like sandbox execution.
+cargo build -p xfeat-git --target x86_64-unknown-linux-musl --bin xf7-git-gateway-hook --bin xf7-sandbox-test
+cargo build -p xfeat-secrets --target x86_64-unknown-linux-musl --bin xf7-gpg-ssh-stub
+install -m 0755 target/x86_64-unknown-linux-musl/debug/xf7-git-gateway-hook "$workdir/bin/xf7-git-gateway-hook"
+install -m 0755 target/x86_64-unknown-linux-musl/debug/xf7-sandbox-test "$workdir/bin/xf7-sandbox-test"
+install -m 0755 target/x86_64-unknown-linux-musl/debug/xf7-gpg-ssh-stub "$workdir/bin/xf7-gpg-ssh-stub"
+zig cc -target x86_64-linux-musl -static -Os \
+  -o "$workdir/bin/xf7-vsock-client" \
+  crates/xfeat-git/guest/xf7_vsock_client.c
+zig cc -target x86_64-linux-musl -static -Os \
+  -o "$workdir/bin/xf7-vsock-bridge" \
+  crates/xfeat-git/guest/xf7_vsock_bridge.c
+
+locate_test_binary() {
+  python3 -c '
+import json, sys
+name = sys.argv[1]
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    if (
+        message.get("reason") == "compiler-artifact"
+        and message.get("profile", {}).get("test")
+        and message.get("target", {}).get("name") == name
+        and message.get("executable")
+    ):
+        print(message["executable"])
+        break
+' "$1"
+}
+
+lib_test_binary="$(cargo test -p xfeat-git --lib --target x86_64-unknown-linux-musl --no-run --message-format=json \
+  | locate_test_binary xfeat_git)"
+gateway_test_binary="$(cargo test -p xfeat-git --test gateway_spike --target x86_64-unknown-linux-musl --no-run --message-format=json \
+  | locate_test_binary gateway_spike)"
+spike_test_binary="$(cargo test -p xfeat-git --test sandbox_spike --no-run --message-format=json \
+  | locate_test_binary sandbox_spike)"
+if [ -z "$lib_test_binary" ] || [ ! -x "$lib_test_binary" ]; then
+  echo "git:spike: could not locate the xfeat-git lib test binary" >&2
+  exit 1
+fi
+if [ -z "$gateway_test_binary" ] || [ ! -x "$gateway_test_binary" ]; then
+  echo "git:spike: could not locate the gateway_spike integration test binary" >&2
+  exit 1
+fi
+if [ -z "$spike_test_binary" ] || [ ! -x "$spike_test_binary" ]; then
+  echo "git:spike: could not locate the sandbox_spike host test binary" >&2
+  exit 1
+fi
+install -m 0755 "$spike_test_binary" "$workdir/bin/xf7-sandbox-spike-test"
+
+# Build a minimal glibc rootfs with real git + sh, and static musl XF-7 binaries.
+rootfs="$workdir/rootfs"
+rm -rf "$rootfs"
+mkdir -p "$rootfs/bin" "$rootfs/dev" "$rootfs/etc" \
+  "$rootfs/lib/x86_64-linux-gnu" "$rootfs/lib64" \
+  "$rootfs/proc" "$rootfs/run/xf7-host" "$rootfs/sys" \
+  "$rootfs/tmp" "$rootfs/usr/bin" "$rootfs/usr/lib/git-core" \
+  "$rootfs/usr/share/git-core/templates" "$rootfs/workspace"
+cp -L /usr/bin/git "$rootfs/usr/bin/git"
+cp -L /bin/sh "$rootfs/bin/sh"
+cp -L /usr/bin/cat "$rootfs/usr/bin/cat"
+chmod 0755 "$rootfs/usr/bin/git" "$rootfs/bin/sh" "$rootfs/usr/bin/cat"
+cp -a /usr/lib/git-core/. "$rootfs/usr/lib/git-core/"
+cp -a /usr/share/git-core/templates/. "$rootfs/usr/share/git-core/templates/"
+cp -L /lib/x86_64-linux-gnu/libc.so.6 "$rootfs/lib/x86_64-linux-gnu/libc.so.6"
+cp -L /lib/x86_64-linux-gnu/libpcre2-8.so.0 "$rootfs/lib/x86_64-linux-gnu/libpcre2-8.so.0"
+cp -L /lib/x86_64-linux-gnu/libz.so.1 "$rootfs/lib/x86_64-linux-gnu/libz.so.1"
+cp -L /lib64/ld-linux-x86-64.so.2 "$rootfs/lib64/ld-linux-x86-64.so.2"
+: > "$rootfs/dev/null"
+chmod 0666 "$rootfs/dev/null"
+printf 'root:x:0:0:root:/root:/bin/sh\n' > "$rootfs/etc/passwd"
+printf 'root:x:0:\n' > "$rootfs/etc/group"
+printf 'ssh-ed25519 AAAA guest-placeholder\n' > "$rootfs/botkey.pub"
+install -m 0755 "$workdir/bin/xf7-vsock-client" "$rootfs/xf7-vsock-client"
+install -m 0755 "$workdir/bin/xf7-git-gateway-hook" "$rootfs/xf7-git-gateway-hook"
+install -m 0755 "$workdir/bin/xf7-sandbox-test" "$rootfs/xf7-sandbox-test"
+install -m 0755 "$workdir/bin/xf7-gpg-ssh-stub" "$rootfs/xf7-gpg-ssh-stub"
+install -m 0755 "$lib_test_binary" "$rootfs/xf7-xfeat-git-lib-tests"
+install -m 0755 "$gateway_test_binary" "$rootfs/xf7-xfeat-git-gateway-tests"
+
+XFEAT_XF7_WORK_DIR="$workdir" \
+XFEAT_XF7_ROOTFS="$rootfs" \
+XFEAT_XF7_GVISOR_BIN="$workdir/gvisor/runsc" \
+  "$workdir/bin/xf7-sandbox-spike-test" gvisor_ --ignored --test-threads=1 --nocapture
+
+docker run --rm --privileged \
+  --device /dev/kvm \
+  --device /dev/vhost-vsock \
+  --device /dev/fuse \
+  --network host \
+  --cgroupns=host \
+  --shm-size=4g \
+  -v "$workdir:/work" \
+  -v "$workdir/kata/opt/kata:/opt/kata:ro" \
+  -v /usr/bin/containerd:/usr/bin/containerd:ro \
+  -v /usr/bin/ctr:/usr/bin/ctr:ro \
+  -e PATH=/opt/kata/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  -e XFEAT_XF7_KATA_ROOTFS=/work/rootfs \
+  -e XFEAT_XF7_VSOCK_BRIDGE=/work/bin/xf7-vsock-bridge \
+  "$lab_image" \
+  /work/bin/xf7-sandbox-spike-test kata_ --ignored --test-threads=1 --nocapture
+}
+
+main "$@" 2>&1 | "$redact"
