@@ -21,6 +21,8 @@ mise run setup      # install pinned tools, git hooks and locked APM skills
 mise run check      # validate config, Rust checks, linters and the dev Compose model
 ```
 
+`mise run setup` installs the pinned tools, git hooks and locked APM skills explicitly. Implicit mise auto-install is disabled in `mise.toml` (`auto_install = false`), so `mise run check` and other validation tasks use the already-installed tool set without triggering downloads or builds. The pinned `sqlx-cli` is built with only the `postgres` and `rustls` features, so no `pkg-config` or OpenSSL development headers are required.
+
 For the local dev stack use `mise run dev:up`, then `mise run dev:health` and `mise run dev:down`. All build, test and verification commands go through `mise run ...`; see [AGENTS.md](AGENTS.md) for repository conventions and the task workflow.
 
 ## Documentation
