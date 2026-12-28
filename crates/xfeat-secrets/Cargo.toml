@@ -1,0 +1,16 @@
+[package]
+name = "xfeat-secrets"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.16.0"
+webpki-roots = "1.0.12"

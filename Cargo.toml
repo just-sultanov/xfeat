@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/xfeat-desktop", "crates/xfeat-sandbox", "crates/xfeat-store", "crates/xfeat-ui", "crates/xfeat-web", "crates/xfeat-xtdb"]
+members = ["crates/xfeat-desktop", "crates/xfeat-sandbox", "crates/xfeat-secrets", "crates/xfeat-store", "crates/xfeat-ui", "crates/xfeat-web", "crates/xfeat-xtdb"]
 
 [workspace.package]
 edition = "2024"
