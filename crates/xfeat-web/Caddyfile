@@ -1,0 +1,14 @@
+{
+	admin off
+}
+
+http://127.0.0.1:8787 {
+	root * {$XFEAT_WEB_ROOT}
+	header {
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Embedder-Policy "require-corp"
+		Cross-Origin-Resource-Policy "same-origin"
+		X-Content-Type-Options "nosniff"
+	}
+	file_server
+}

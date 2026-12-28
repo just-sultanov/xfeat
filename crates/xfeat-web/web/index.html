@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>XFeat XF-10 GPUI Web spike</title>
+    <link rel="icon" href="data:," />
+    <style>
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #f3f4f6;
+      }
+    </style>
+  </head>
+  <body>
+    <script type="module">
+      import init, { xfeat_snapshot } from "./xfeat_web.js";
+
+      await init();
+      window.xfeat_snapshot = xfeat_snapshot;
+      window.xfeat_ready = true;
+    </script>
+  </body>
+</html>
