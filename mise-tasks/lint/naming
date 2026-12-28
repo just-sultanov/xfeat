@@ -16,7 +16,7 @@ is_excluded() {
     docs/glossary.md|\
     docs/adr/0017-full-names-without-abbreviations.md|\
     ai/xfeat-skills/skills/xfeat-repo-workflow/SKILL.md|\
-    ai/xfeat-skills/skills/xfeat-rev7-review/SKILL.md|\
+    ai/xfeat-skills/skills/xfeat-review/SKILL.md|\
     .git/*|.plans/*|apm_modules/*|.agents/*|.apm-local/*)
       return 0
       ;;
