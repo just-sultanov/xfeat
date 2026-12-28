@@ -1,0 +1,207 @@
+[check] $ <repo>/mise-tasks/check
+[check] check: rustc 1.100.1
+[check] check: Cargo workspace manifest valid
+[check] [rust:check] $ cargo fmt --all -- --check
+[check] [rust:check] $ cargo clippy --workspace --all-targets -- -D warnings
+[check] [rust:check]     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.39s
+[check] [rust:check] $ cargo test --workspace --lib
+[check] [rust:check]     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.35s
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-git/9e407fdcf55faeb3/out/xfeat_git-9e407fdcf55faeb3)
+[check] [rust:check] 
+[check] [rust:check] running 16 tests
+[check] [rust:check] test branch::tests::rejects_forbidden_refnames_and_namespaces ... ok
+[check] [rust:check] test branch::tests::computes_expected_branch_and_validates_refname ... ok
+[check] [rust:check] test branch::tests::truncates_long_branch_token_with_repository_suffix ... ok
+[check] [rust:check] test lfs::tests::metadata_loopback_and_mapped_ipv6_lfs_hrefs_are_blocked ... ok
+[check] [rust:check] test lfs::tests::redirects_are_blocked_for_lfs ... ok
+[check] [rust:check] test lfs::tests::same_origin_href_can_receive_git_authorization ... ok
+[check] [rust:check] test gateway::tests::config_round_trip_and_peer_binding ... ok
+[check] [rust:check] test lfs::tests::valid_global_href_pins_ip_and_strips_third_party_credentials ... ok
+[check] [rust:check] test gateway::tests::signed_commit_parser_extracts_ssh_signature ... ok
+[check] [rust:check] test materialize::tests::rejects_archive_entries_through_symlinks_and_hardlinks ... ok
+[check] [rust:check] test gateway::tests::hook_rejects_closed_changeset_and_multiple_refs ... ok
+[check] [rust:check] test gateway::tests::ref_update_parser_and_protected_ref_rules ... ok
+[check] [rust:check] test materialize::tests::refuses_non_empty_destination ... ok
+[check] [rust:check] test materialize::tests::rejects_symlink_escaping_workspace_root ... ok
+[check] [rust:check] test materialize::tests::materializes_without_checkout_filters_or_hooks ... ok
+[check] [rust:check] test materialize::tests::rejects_absolute_symlink_and_nested_symlink_entries ... ok
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+[check] [rust:check] 
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-runtime/66d4e20033f4d3a8/out/xfeat_runtime-66d4e20033f4d3a8)
+[check] [rust:check] 
+[check] [rust:check] running 4 tests
+[check] [rust:check] test snapshot::tests::rejects_path_traversal_on_pack_and_unpack ... ok
+[check] [rust:check] test snapshot::tests::pack_unpack_roundtrip_is_deterministic ... ok
+[check] [rust:check] test snapshot::tests::rejects_workspace_over_disk_mb_limit ... ok
+[check] [rust:check] test snapshot::tests::rejects_archive_over_max_snapshot_mb_limit ... ok
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+[check] [rust:check] 
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-sandbox/46088d2f01703980/out/xfeat_sandbox-46088d2f01703980)
+[check] [rust:check] 
+[check] [rust:check] running 4 tests
+[check] [rust:check] test tests::linux_runtime_matrix_matches_adr_0009 ... ok
+[check] [rust:check] test tests::macos_driver_selects_libkrun_microvm_runtime ... ok
+[check] [rust:check] test tests::vsock_binding_keys_listener_and_checks_peer_cid ... ok
+[check] [rust:check] test tests::start_command_has_vsock_and_no_network_device ... ok
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[check] [rust:check] 
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-secrets/f0e8a5a734092dfe/out/xfeat_secrets-f0e8a5a734092dfe)
+[check] [rust:check] 
+[check] [rust:check] running 14 tests
+[check] [rust:check] test dns::tests::ipv4_filter_rejects_non_global_ranges ... ok
+[check] [rust:check] test dns::tests::ipv6_filter_rejects_mapped_nat64_6to4_teredo_and_private ... ok
+[check] [rust:check] test dns::tests::resolver_blocks_rebinding_and_mapped_ipv6 ... ok
+[check] [rust:check] test proxy::tests::upstream_target_rejects_unvalidated_values ... ok
+[check] [rust:check] test proxy::tests::listener_binding_is_keyed_and_checks_fencing_and_peer ... ok
+[check] [rust:check] test proxy::tests::method_and_path_allowlist_uses_segment_boundaries ... ok
+[check] [rust:check] test proxy::tests::proxy_accepts_global_resolver ... ok
+[check] [rust:check] test ssh_signing::tests::parsed_commit_struct_is_exposed ... ok
+[check] [rust:check] test ssh_signing::tests::wrong_parent_ref_fence_and_closed_changeset_rejected ... ok
+[check] [rust:check] test ssh_signing::tests::ssh_userauth_attempt_on_signing_stream_is_blocked ... ok
+[check] [rust:check] test proxy::tests::secret_debug_is_redacted ... ok
+[check] [rust:check] test ssh_signing::tests::forged_author_and_committer_are_rejected_before_signing ... ok
+[check] [rust:check] test ssh_signing::tests::only_commit_objects_are_parsed_and_signed ... ok
+[check] [rust:check] test ssh_signing::tests::sshsig_roundtrip_and_namespace_are_verified ... ok
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+[check] [rust:check] 
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-store/e6c529e59b09dbb7/out/xfeat_store-e6c529e59b09dbb7)
+[check] [rust:check] 
+[check] [rust:check] running 3 tests
+[check] [rust:check] test worm::tests::deterministic_event_ids_and_changed_payload_fail_validation ... ok
+[check] [rust:check] test blobs::tests::envelope_roundtrip_and_aad_binding ... ok
+[check] [rust:check] test worm::tests::manifest_signature_detects_tampering ... ok
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+[check] [rust:check] 
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-ui/cd63fa63e8aaf3f4/out/xfeat_ui-cd63fa63e8aaf3f4)
+[check] [rust:check] 
+[check] [rust:check] running 2 tests
+[check] [rust:check] test tests::model_transitions_cover_500_rows_and_keyboard_slots ... ok
+[check] [rust:check] test tests::shared_screen_keyboard_focus_a11y_and_clipboard ... ok
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+[check] [rust:check] 
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-web/2d86e9a838e5a212/out/xfeat_web-2d86e9a838e5a212)
+[check] [rust:check] 
+[check] [rust:check] running 0 tests
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[check] [rust:check] 
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-worker/b7cf6b5b9e3d5c23/out/xfeat_worker-b7cf6b5b9e3d5c23)
+[check] [rust:check] 
+[check] [rust:check] running 0 tests
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[check] [rust:check] 
+[check] [rust:check]      Running unittests src/lib.rs (target/debug/build/xfeat-xtdb/95cf16ccac22a2be/out/xfeat_xtdb-95cf16ccac22a2be)
+[check] [rust:check] 
+[check] [rust:check] running 11 tests
+[check] [rust:check] test client::tests::allows_same_database_and_schema_qualified_names ... ok
+[check] [rust:check] test attach::tests::kafka_s3_yaml_contains_per_organization_prefix ... ok
+[check] [rust:check] test attach::tests::local_yaml_contains_separate_paths ... ok
+[check] [rust:check] test attach::tests::organization_names_keep_full_uuid ... ok
+[check] [rust:check] test client::tests::ignores_keywords_inside_dollar_quoted_strings ... ok
+[check] [rust:check] test client::tests::rejects_attach_and_detach_statements ... ok
+[check] [rust:check] test client::tests::rejects_cross_database_qualified_references ... ok
+[check] [rust:check] test pgwire_router::tests::allowlist_matches_exact_user_and_database ... ok
+[check] [rust:check] test pgwire_router::tests::parses_startup_parameters ... ok
+[check] [rust:check] test client::tests::rejects_unterminated_literals ... ok
+[check] [rust:check] test pgwire_router::tests::rejects_unterminated_startup_parameters ... ok
+[check] [rust:check] 
+[check] [rust:check] test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+[check] [rust:check] 
+[check] check: Rust formatting, clippy and library tests valid
+[check] Checking configuration for profile(s): hp
+[check] Found 24 secret(s) in profile(s)
+[check] Found 3 provider(s) in profile
+[check] ✓ Configuration is healthy
+[check] check: fnox config and dev Compose model valid
+[check] [lint:naming] $ <repo>/mise-tasks/lint/naming
+[check] [mise:lint] $ mise fmt --check
+[check] [shellcheck:lint] $ git ls-files -z --cached --others --exclude-standard 'mise-tasks/**' | xargs -0 shellcheck
+[check] [typos:lint] $ git ls-files -z --cached --others --exclude-standard | xargs -0 typos --force-exclude
+[check] [hk:validate] $ hk validate
+[check] [taplo:lint] $ git ls-files -z --cached --others --exclude-standard '*.toml' ':(exclude).agents/**' ':(exclude).opencode/**' ':(exclude)apm_modules/**' | xargs -0 taplo lint
+[check] [markdownlint:lint] $ markdownlint-cli2 '**/*.md'
+[check] [prettier:lint] $ git ls-files -z --cached --others --exclude-standard '*.md' '*.json' | xargs -0 prettier --check
+[check] [betterleaks:scan] $ betterleaks git . -c .betterleaks.toml --redact --no-banner
+[check] [taplo:lint]  INFO taplo:lint_files:collect_files: found files total=16 excluded=0 files=["<repo>/.betterleaks.toml", "<repo>/Cargo.toml", "<repo>/_typos.toml", "<repo>/crates/xfeat-desktop/Cargo.toml", "<repo>/crates/xfeat-git/Cargo.toml", "<repo>/crates/xfeat-runtime/Cargo.toml", "<repo>/crates/xfeat-sandbox/Cargo.toml", "<repo>/crates/xfeat-secrets/Cargo.toml", "<repo>/crates/xfeat-store/Cargo.toml", "<repo>/crates/xfeat-ui/Cargo.toml", "<repo>/crates/xfeat-web/Cargo.toml", "<repo>/crates/xfeat-worker/Cargo.toml", "<repo>/crates/xfeat-xtdb/Cargo.toml", "<repo>/fnox.toml", "<repo>/mise.toml", "<repo>/rust-toolchain.toml"] cwd="<repo>"
+[check] [hk:validate] hk <repo>/hk.pkl is valid
+[check] [apm:sync] $ apm install --frozen
+[check] [prettier:lint] Checking formatting...
+[check] [betterleaks:scan] 5:56PM INF starting scan config_hash=a0391aaafca4e4d91831d4309f30ed75120235d38c8c7c8e6ca3efaf1b7d8c60
+[check] [markdownlint:lint] markdownlint-cli2 v0.25.0 (markdownlint v0.42.2)
+[check] [markdownlint:lint] Finding: **/*.md !.agents/** !.opencode/** !apm_modules/** !assets/** !.plans/**
+[check] [markdownlint:lint] Linting: 60 files
+[check] [betterleaks:scan] 5:56PM INF scanned ~5009359 bytes (5.01 MB) in 1.81s
+[check] [betterleaks:scan] 5:56PM INF no leaks found
+[check] [lint:naming] lint:naming: ok
+[check] [markdownlint:lint] Summary: 0 issues in 0 files
+[check] [prettier:lint] All matched files use Prettier code style!
+[check] [apm:sync] [>] Installing dependencies from apm.yml...
+[check] [apm:sync] [i] Targets: agent-skills, opencode  (source: apm.yml)
+[check] [apm:sync]   [+] ./ai/xfeat-skills (local)
+[check] [apm:sync]   |-- (files unchanged)
+[check] [apm:sync]   [+] github.com/microsoft/apm/packages/apm-guide #v1.0.2 @c4c9fcdd (cached)
+[check] [apm:sync]   |-- (files unchanged)
+[check] [apm:sync]   [+] anthropics/skills #719bc4d770751e89b8937629f83a2f87bcdef070 @719bc4d7 (cached)
+[check] [apm:sync]   |-- (files unchanged)
+[check] [apm:sync]   [+] leonardomso/rust-skills #0e94a9e517cb2539bfd30694f5d785f610c27374 @0e94a9e5 (cached)
+[check] [apm:sync]   |-- (files unchanged)
+[check] [apm:sync]   [+] github.com/trailofbits/skills/plugins/property-based-testing #c8b882174a4a67ef0ff56ea9eb1f02fd62e764e5 @c8b88217 (cached)
+[check] [apm:sync]   |-- (files unchanged)
+[check] [apm:sync]   [+] github.com/cloudflare/security-audit-skill/skills/security-audit #ff8913ca900023b4b50b7d0db54fb9c321d7d29f @ff8913ca (cached)
+[check] [apm:sync]   |-- (files unchanged)
+[check] [apm:sync]   [+] github/awesome-copilot #72b50b3a8e3730d0d4f715cb8202740894414f74 @72b50b3a (cached)
+[check] [apm:sync]   |-- (files unchanged)
+[check] [apm:sync]   [!] agent-skills target does not support these primitives; microsoft/apm/packages/apm-guide (agents) will not deploy them
+[check] [apm:sync] [i] No changes -- install state already up to date in 9.8s.
+[check] [apm:sync] [i] Deployed files verified against apm.lock.yaml.
+[check] [apm:audit] $ apm audit --ci
+[check] [apm:audit] [!] No org policy found at unknown; enforcement skipped (set policy.fetch_failure_default=block in apm.yml to fail closed)
+[check] [apm:audit] [>] Replaying install (cache-only)...
+[check] [apm:audit] [+] Replayed 7 package(s)
+[check] [apm:audit] [>] Diffing scratch vs working tree...
+[check] [apm:audit] [+] No drift detected
+[check] [apm:audit] 
+[check] [apm:audit]                            [>] APM Policy Compliance                            
+[check] [apm:audit] +------------------------------------------------------------------------------+
+[check] [apm:audit] | Status   | Check                      | Message                              |
+[check] [apm:audit] |----------+----------------------------+--------------------------------------|
+[check] [apm:audit] | [+]      | lockfile-exists            | Lockfile present                     |
+[check] [apm:audit] | [+]      | ref-consistency            | All dependency refs match lockfile   |
+[check] [apm:audit] | [+]      | deployment-ledger-owners   | All deployment ledger owners are     |
+[check] [apm:audit] |          |                            | valid                                |
+[check] [apm:audit] | [+]      | lockfile-mirror-consistent | Lockfile hash mirror agrees with     |
+[check] [apm:audit] |          |                            | deployments                          |
+[check] [apm:audit] | [+]      | deployed-files-present     | All deployed files present on disk   |
+[check] [apm:audit] | [+]      | no-orphaned-packages       | No orphaned packages in lockfile     |
+[check] [apm:audit] | [+]      | lockfile-targets-current   | Lockfile records only declared       |
+[check] [apm:audit] |          |                            | targets                              |
+[check] [apm:audit] | [+]      | skill-subset-consistency   | Skill subset selections match        |
+[check] [apm:audit] |          |                            | lockfile                             |
+[check] [apm:audit] | [+]      | config-consistency         | No MCP configs to check              |
+[check] [apm:audit] | [+]      | native-mcp-ownership       | No unrecorded native MCP entries     |
+[check] [apm:audit] |          |                            | differ from their declarations       |
+[check] [apm:audit] | [+]      | content-integrity          | No critical hidden Unicode or hash   |
+[check] [apm:audit] |          |                            | drift detected                       |
+[check] [apm:audit] | [+]      | local-bundle-hooks         | Local bundle hooks are approved      |
+[check] [apm:audit] | [+]      | hook-approval-pins         | Deployed hooks match their approval  |
+[check] [apm:audit] |          |                            | pins                                 |
+[check] [apm:audit] | [+]      | exec-status-current        | Recorded executables decisions match |
+[check] [apm:audit] |          |                            | the executables gate                 |
+[check] [apm:audit] | [+]      | includes-consent           | No local content deployed --         |
+[check] [apm:audit] |          |                            | includes consent check skipped       |
+[check] [apm:audit] | [+]      | drift                      | no drift detected against lockfile   |
+[check] [apm:audit] | [+]      | agents-md-current          | APM-owned AGENTS.md content is       |
+[check] [apm:audit] |          |                            | current                              |
+[check] [apm:audit] +------------------------------------------------------------------------------+
+[check] [apm:audit] 
+[check] [apm:audit] [*] All 17 check(s) passed
+[check] Finished in 32.07s
+[check] check: ok
+[check] Finished in 33.98s
