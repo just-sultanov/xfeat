@@ -1,0 +1,89 @@
+#![forbid(unsafe_code)]
+
+//! Secretless host-side egress primitives for the `XF-6` spike.
+//!
+//! ADR-0012 requires a host-side Egress Proxy with one listener per
+//! `(run_id, binding_id)`, bound to `(run_id, binding_id, fencing_token, peer identity)`.
+//! The guest never receives a raw secret: it sends a request through its own
+//! listener, the proxy strips guest-supplied authorization headers, resolves
+//! DNS itself, rejects any non-global address, pins the verified IP, opens TLS
+//! with the configured upstream host name (`SNI`/`Host`/certificate check),
+//! injects the secret header, and refuses `3xx` redirects.
+
+pub mod dns;
+pub mod mitm;
+pub mod proxy;
+pub mod tls;
+
+use std::fmt;
+
+pub use dns::{IpResolver, SystemIpResolver, is_global_ip, resolve_and_pin};
+pub use mitm::{CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, EphemeralCaMitm};
+pub use proxy::{
+    ListenerBinding, PeerIdentity, SecretHeader, SecretValue, SecretlessProxy, SocketDialer,
+    SystemSocketDialer, TransportPeer, UpstreamTarget,
+};
+pub use tls::TlsClient;
+
+/// Prefix reserved for Secretless Proxy placeholders (`docs/architecture/api-contracts.md`).
+pub const SECRET_REF_PLACEHOLDER_PREFIX: &str = "__XFEAT_SECRET_REF_";
+/// Environment variable used by Anthropic/Claude Code clients for `base_url_rewrite`.
+pub const ANTHROPIC_BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
+/// Environment variable used by OpenAI-compatible clients for `base_url_rewrite`.
+pub const OPENAI_BASE_URL_ENV: &str = "OPENAI_BASE_URL";
+
+/// Stable, secret-free error categories for the egress proxy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EgressError {
+    InvalidRequest(&'static str),
+    BindingMismatch(&'static str),
+    MethodNotAllowed,
+    PathNotAllowed,
+    InvalidUpstream(&'static str),
+    ResolveFailed(String),
+    NoGlobalAddress,
+    NonGlobalAddress(String),
+    ConnectFailed(String),
+    Tls(String),
+    InvalidUpstreamResponse(&'static str),
+    RedirectBlocked(u16),
+    SecretLeakBlocked,
+    ResponseTooLarge,
+    Io(String),
+}
+
+impl fmt::Display for EgressError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(reason) => write!(formatter, "invalid request: {reason}"),
+            Self::BindingMismatch(field) => write!(formatter, "binding mismatch: {field}"),
+            Self::MethodNotAllowed => formatter.write_str("method not allowed"),
+            Self::PathNotAllowed => formatter.write_str("path not allowed"),
+            Self::InvalidUpstream(reason) => write!(formatter, "invalid upstream: {reason}"),
+            Self::ResolveFailed(reason) => write!(formatter, "resolve failed: {reason}"),
+            Self::NoGlobalAddress => formatter.write_str("no global address"),
+            Self::NonGlobalAddress(address) => {
+                write!(formatter, "non-global address blocked: {address}")
+            }
+            Self::ConnectFailed(reason) => write!(formatter, "connect failed: {reason}"),
+            Self::Tls(reason) => write!(formatter, "tls failed: {reason}"),
+            Self::InvalidUpstreamResponse(reason) => {
+                write!(formatter, "invalid upstream response: {reason}")
+            }
+            Self::RedirectBlocked(status) => {
+                write!(formatter, "upstream redirect blocked: status {status}")
+            }
+            Self::SecretLeakBlocked => formatter.write_str("upstream response contained a secret"),
+            Self::ResponseTooLarge => formatter.write_str("upstream response too large"),
+            Self::Io(reason) => write!(formatter, "io error: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for EgressError {}
+
+impl From<std::io::Error> for EgressError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}

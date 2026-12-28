@@ -40,7 +40,7 @@ The command-line interface is `xfeat` with the short alias `xf`.
 
 ## Repository status
 
-The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike, the `crates/xfeat-store` prototype from the `XF-9` backup/restore, Erasure Ledger and WORM Object Lock spike, the `crates/xfeat-sandbox` prototypes from the `XF-5` Linux Kata/gVisor spike and the `XF-13` macOS microVM spike, and the `crates/xfeat-ui`, `crates/xfeat-desktop` and `crates/xfeat-web` prototypes from the `XF-10` GPUI Desktop/Web spike (`mise run ui:spike`); implementation crates are added by the tasks tracked in GitHub Issues.
+The toolchain, dev stack, linting and CI are bootstrapped. The Cargo workspace currently contains the `crates/xfeat-xtdb` prototype from the `XF-2` XTDB spike, the `crates/xfeat-store` prototype from the `XF-9` backup/restore, Erasure Ledger and WORM Object Lock spike, the `crates/xfeat-sandbox` prototypes from the `XF-5` Linux Kata/gVisor spike and the `XF-13` macOS microVM spike, the `crates/xfeat-secrets` prototype from the `XF-6` Secretless Egress Proxy and SSRF/DNS-pinning spike (`mise run secrets:spike`), and the `crates/xfeat-ui`, `crates/xfeat-desktop` and `crates/xfeat-web` prototypes from the `XF-10` GPUI Desktop/Web spike (`mise run ui:spike`); implementation crates are added by the tasks tracked in GitHub Issues.
 
 ## Agent skills
 
