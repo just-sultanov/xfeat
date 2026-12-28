@@ -48,7 +48,7 @@ XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
   cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
 ```
 
-Full stdout/stderr of the clean run is committed at [`docs/spikes/evidence/XF-3/spike-run.log`](evidence/XF-3/spike-run.log). `mise run dev:down` stops the dev stack after the spike.
+Key output excerpts are below and the run is reproducible with `mise run xtdb:spike`. `mise run dev:down` stops the dev stack after the spike.
 
 ## Evidence
 

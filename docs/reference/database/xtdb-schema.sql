@@ -3,7 +3,7 @@
 -- Reference SQL/record schema extracted from the technical specification, §5.3.
 -- Source: XFeat technical specification v1, revision 7 (2026-12-26).
 --
--- NOTE ON TYPES IN XTDB 2.2 (verified in XF-2, docs/spikes/XF-2.md):
+-- NOTE ON TYPES IN XTDB 2.2 (verified on XTDB 2.2.1):
 -- XTDB 2.2.1 has no JSON type. Nested structures and identifier lists stay
 -- JSON-encoded VARCHAR strings (*_json, allowed_*_ids, secret_ids_bound),
 -- parsed with serde_json in Rust. Simple string arrays (tags,
@@ -367,7 +367,7 @@ INSERT INTO domain_events RECORDS {
   actor_type: 'organization_member',
   actor_id: UUID '0193f1a0-4100-7000-8000-000000000001', -- OrganizationMemberId (not the global users.id)
   payload_json: '{"task_id":"0193f1a1-...","priority":20}', -- Projector reads the full runs document from the same XTDB snapshot FOR SYSTEM_TIME AS OF $tx_system_time
-  event_batch_id: UUID '0193f1a4-8100-7000-8000-000000000001' -- same value as xt.txs.user_metadata.event_batch_id; join domain_events._system_from = xt.txs.system_time is unique on XTDB 2.2.1 (docs/spikes/XF-4.md)
+  event_batch_id: UUID '0193f1a4-8100-7000-8000-000000000001' -- same value as xt.txs.user_metadata.event_batch_id; join domain_events._system_from = xt.txs.system_time is unique on XTDB 2.2.1
 };
 
 INSERT INTO audit_events RECORDS {
@@ -395,7 +395,7 @@ INSERT INTO dag_versions RECORDS {
   version: 0
 };
 
--- ERASE and compaction (verified on XTDB 2.2.1 in docs/spikes/XF-3.md):
+-- ERASE and compaction (verified on XTDB 2.2.1):
 -- - ERASE hides/removes the target from current state, FOR ALL VALID_TIME FOR ALL SYSTEM_TIME
 --   and prior FOR SYSTEM_TIME AS OF immediately after commit;
 -- - compaction confirmation combines the absence check with block upload
@@ -404,7 +404,7 @@ INSERT INTO dag_versions RECORDS {
 --   no public per-erasure compaction-complete API;
 -- - new compacted outputs omit erased values, but superseded object-store files remain until
 --   garbageCollector.blocksToKeep / garbageLifetime. purge/erasure SLA checks must prove the GC
---   or prefix-cleanup step (XF-43/XF-9) and re-verify on XTDB upgrades.
+--   or prefix-cleanup step (XF-43/XF-60) and re-verify on XTDB upgrades.
 
 -- ============================================================================
 -- XTDB 2.2 CONSTRAINTS (normative, from §5.3):

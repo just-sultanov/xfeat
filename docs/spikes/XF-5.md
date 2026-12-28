@@ -42,7 +42,7 @@ mise run check
 1. `gvisor_blocks_network_and_uses_per_sandbox_host_unix_gateway` on the host with `runsc --ignore-cgroups --network=none`;
 2. `kata_microvm_isolated_and_parallel_vsock_listeners_reject_neighbors` inside the pinned privileged Debian lab (`containerd --runtime io.containerd.kata.v2`).
 
-The full stdout/stderr of the clean run is committed at [`docs/spikes/evidence/XF-5/spike-run.log`](evidence/XF-5/spike-run.log). The harness implementation lives in `crates/xfeat-sandbox`; the Linux runtime/binding contract (`KATA_RUNTIME`, `KATA_ISOLATION_TIER`, `GVISOR_RUNTIME`, `GVISOR_ISOLATION_TIER`, `GVISOR_HOST_UDS_OPEN_FLAG`, `HostVsockBinding`) is in `crates/xfeat-sandbox/src/lib.rs`.
+The harness implementation lives in `crates/xfeat-sandbox`; the Linux runtime/binding contract (`KATA_RUNTIME`, `KATA_ISOLATION_TIER`, `GVISOR_RUNTIME`, `GVISOR_ISOLATION_TIER`, `GVISOR_HOST_UDS_OPEN_FLAG`, `HostVsockBinding`) is in `crates/xfeat-sandbox/src/lib.rs`.
 
 ## Evidence
 

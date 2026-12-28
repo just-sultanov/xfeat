@@ -52,14 +52,14 @@ XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
   cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
 ```
 
-XF-3 extended the shared `xtdb:spike` task with the `spike_concurrency` test target; the XF-2 run log below predates that extension. Full stdout/stderr of the clean XF-2 run is committed at [`docs/spikes/evidence/XF-2/spike-run.log`](evidence/XF-2/spike-run.log). `mise run dev:down` stops the dev stack after the spike.
+XF-3 extended the shared `xtdb:spike` task with the `spike_concurrency` test target; the key output excerpts are below and the check is reproducible with `mise run xtdb:spike`. `mise run dev:down` stops the dev stack after the spike.
 
 ## Evidence
 
 ### Automated suite (clean run)
 
 - 11 unit tests and 5 integration tests passed; 0 pgwire and 0 type-mapping errors.
-- Key output from [`spike-run.log`](evidence/XF-2/spike-run.log):
+- Key output:
 
 ```text
 prefix isolation: organization A has 5 block objects, organization B has 4 block objects

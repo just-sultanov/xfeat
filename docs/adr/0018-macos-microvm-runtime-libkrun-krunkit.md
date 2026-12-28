@@ -12,7 +12,7 @@ ADR-0009 requires a macOS microVM driver behind `SandboxDriver` with isolation t
 - Docker Sandboxes `sbx` requires a Docker account sign-in before creating local sandboxes (`sbx ls`/`sbx create` return `not signed in to Docker`), uses a separate `sandboxd` daemon, and does not expose the isolation needed for a self-contained `personal_local` worker.
 - Podman `6.2.1` `podman machine --provider libkrun` took 11.357 s to start a machine, gives the guest `eth0` with `host.containers.internal` reaching a host loopback listener, shares host directories via `virtio-fs`, and hosts containers sharing a kernel instead of one microVM per run.
 
-Full evidence and reproduction are in [docs/spikes/XF-13.md](../spikes/XF-13.md) and [evidence/XF-13/spike-run.log](../spikes/evidence/XF-13/spike-run.log).
+The measurements are recorded in Context above; the reproducible check is `mise run sandbox:spike`.
 
 ## Decision
 
@@ -29,7 +29,7 @@ On macOS there is no host `AF_VSOCK` or `sockaddr_vm.svm_cid` check; the guest r
 
 ## References
 
-- Issue #13 (`XF-13`), [Spike evidence](../spikes/XF-13.md)
+- Issue #13 (`XF-13`), [Spike report](../spikes/XF-13.md)
 - Open question Q3 in [Open questions](../reference/open-questions.md)
 - ADR-0009 (two-tier sandbox isolation), ADR-0012 (Secretless-First host-side topology), ADR-0013 (three-tier architecture)
 - Plan B5 in [Roadmap](../planning/roadmap.md)

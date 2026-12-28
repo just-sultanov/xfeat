@@ -50,7 +50,7 @@ This section is a normative part of the specification. If there is a conflict wi
 
 ### 15.5. Static check report and boundaries of the current review
 
-Revision 7 was checked statically for consistency of the text of the two files: versions/revisions, presence of task ID references in the graph, direction of dependencies, key API/task mapping, SQL DDL patterns, lease naming and known cross-section contradictions. SQL DDL was not run against real PostgreSQL 19/XTDB 2.2.1/SeaweedFS 4.59 installations within the document review; therefore all vendor-specific runtime guarantees remain to be closed by `T0-*` spikes and are marked as `[REQUIRES VERIFICATION]`. No item is considered implemented merely because it is described in the specification.
+Revision 7 was checked statically for consistency of the text of the two files: versions/revisions, presence of task ID references in the graph, direction of dependencies, key API/task mapping, SQL DDL patterns, lease naming and known cross-section contradictions. SQL DDL and vendor-specific runtime behavior were subsequently exercised by the Block 0 spikes on the pinned images/binaries (XTDB 2.2.1, PostgreSQL 19, SeaweedFS 4.59, GPUI 0.3.0, Kata Containers 4.5.0, gVisor); the verified outcomes live in the ADRs and architecture docs, while residual production, legal and upgrade-specific items remain `[REQUIRES VERIFICATION]` in the sources and roadmap. No item is considered implemented merely because it is described in the specification.
 
 ---
 
