@@ -1,0 +1,27 @@
+[package]
+name = "xfeat-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chrono = { workspace = true, features = ["serde"] }
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+uuid = { workspace = true, features = ["serde"] }
+xfeat-store.workspace = true
+xfeat-xtdb.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+xfeat-core.workspace = true
+xfeat-pg.workspace = true

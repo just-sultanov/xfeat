@@ -7296,6 +7296,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "xfeat-server"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tokio",
+ "uuid",
+ "xfeat-core",
+ "xfeat-pg",
+ "xfeat-store",
+ "xfeat-xtdb",
+ "zstd",
+]
+
+[[package]]
 name = "xfeat-store"
 version = "0.1.0"
 dependencies = [
@@ -7308,9 +7327,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "sqlx",
  "tokio",
  "tokio-postgres",
  "uuid",
+ "xfeat-core",
+ "xfeat-pg",
  "xfeat-xtdb",
 ]
 
@@ -7358,9 +7380,12 @@ dependencies = [
  "chrono",
  "deadpool-postgres",
  "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
  "tokio",
  "tokio-postgres",
  "uuid",
+ "xfeat-pg",
 ]
 
 [[package]]
@@ -7709,6 +7734,34 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zocket",
+]
+
+[[package]]
+name = "zstd"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b04655dc7bf4abd8ebe23dac6bef20fceea52a29ad19e37a4101b3951d7e8b45"
+dependencies = [
+ "zstd-safe",
+]
+
+[[package]]
+name = "zstd-safe"
+version = "7.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df2575690b2a3eccad509fe7898cdde32a5afca06a06449ff4dcfb318c7b7281"
+dependencies = [
+ "zstd-sys",
+]
+
+[[package]]
+name = "zstd-sys"
+version = "2.2.1+zstd.1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
+dependencies = [
+ "cc",
+ "pkg-config",
 ]
 
 [[package]]
