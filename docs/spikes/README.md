@@ -15,7 +15,7 @@ Rules:
 
 - Vendor-specific guarantees stay `[REQUIRES VERIFICATION]` until a file here (or an ADR) records the evidence that closes them.
 - Link the evidence file from the ADR when it changes a decision, and from the issue when the task is closed.
-- Do not commit real secrets, tokens, or personal data to evidence files or logs. Redact local repository paths, home directories and hostnames in raw logs as `<repo>`, `<home>` and `<host>`; spike tasks pipe their output through `mise-tasks/evidence/redact`, and logs captured outside a task can be cleaned in place with `mise run evidence:redact -- docs/spikes/evidence/XF-<N>/<log>`.
+- Do not commit real secrets, tokens, or personal data to evidence files or logs. Redact local repository paths, home directories and hostnames in raw logs as `<repo>`, `<home>` and `<host>`; spike tasks pipe their inner output through `mise-tasks/evidence/redact`, but mise prints its own invocation header (`$ ~/...`) outside that pipeline. Every captured log under `docs/spikes/evidence/XF-<N>/` must therefore also be passed through `mise run evidence:redact -- docs/spikes/evidence/XF-<N>/<log>` (or captured as `mise run <task> 2>&1 | mise-tasks/evidence/redact`) and checked before staging: `! grep -nE '~/|/(home|Users)/' docs/spikes/evidence/XF-<N>/<log>`.
 - Validate `fnox check --all` from an isolated copy with no parent/global `fnox.toml` so local configuration cannot mask a missing project provider.
 - Validate reference DDL, YAML and config examples exercised by the spike (for example `docs/reference/database/*.sql` and `ATTACH` snippets in `docs/domain-model.md`) against the exact pinned image tag and digest; when the checked format differs, update the reference files and linked docs in the same change.
 
