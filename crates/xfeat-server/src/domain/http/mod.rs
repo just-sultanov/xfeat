@@ -1,6 +1,7 @@
 //! Router and shared helpers for the `XF-21` domain REST surface.
 
 pub mod agents_tasks;
+pub mod nodes;
 pub mod organizations;
 pub mod projects;
 pub mod runs;
@@ -135,6 +136,12 @@ pub fn domain_router(service: IamService) -> Router {
         .route("/v1/runs/{run_id}/replay", post(runs::replay_run))
         .route("/v1/runs/{run_id}/manifest", get(runs::get_run_manifest))
         .route("/v1/audit-events", get(runs::list_audit_events))
+        .route("/v1/nodes/join-tokens", post(nodes::create_node_join_token))
+        .route("/v1/nodes", get(nodes::list_nodes))
+        .route(
+            "/v1/nodes/{node_id}",
+            patch(nodes::update_node).delete(nodes::delete_node),
+        )
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(service.clone())
         .layer(middleware::from_fn_with_state(
@@ -568,11 +575,11 @@ pub(super) async fn execute_domain_mutation_http(
                 status,
                 body_json,
             } => {
-                let body: Value = serde_json::from_str(&body_json).unwrap_or_else(|_| Value::Null);
+                let body: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
                 Ok(json_response(status, body, false, Some(tx_id)))
             }
             IdempotentDomainOutcome::Replayed { status, body_json } => {
-                let body: Value = serde_json::from_str(&body_json).unwrap_or_else(|_| Value::Null);
+                let body: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
                 Ok(json_response(status, body, true, None))
             }
             IdempotentDomainOutcome::Conflict409 => Err(AuthError::conflict(

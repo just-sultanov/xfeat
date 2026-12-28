@@ -19,20 +19,31 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 jsonwebtoken.workspace = true
+prost-types.workspace = true
+rcgen.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+time.workspace = true
 tokio-postgres.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tower.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 xfeat-core.workspace = true
 xfeat-pg.workspace = true
+xfeat-proto.workspace = true
 xfeat-store.workspace = true
 xfeat-xtdb.workspace = true
+x509-parser.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

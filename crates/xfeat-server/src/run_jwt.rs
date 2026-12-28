@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use xfeat_core::{OrganizationId, RunId};
+use xfeat_core::{OrganizationId, OrganizationMemberId, RunId};
 
 pub const RUN_SCOPED_JWT_ALGORITHM: &str = "EdDSA";
 pub const RUN_SCOPED_JWT_ISSUER: &str = "xfeat-server";
@@ -62,6 +62,8 @@ pub struct RunScopedJwtClaims {
     pub sub: String,
     pub run_id: RunId,
     pub organization_id: OrganizationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_member_id: Option<OrganizationMemberId>,
     pub fencing_token: u64,
     pub permissions: Vec<String>,
     pub iat: i64,
@@ -95,12 +97,37 @@ impl RunScopedJwtClaims {
             sub: run_id.to_string(),
             run_id,
             organization_id,
+            organization_member_id: None,
             fencing_token,
             permissions,
             iat,
             exp: iat.saturating_add(ttl_seconds),
             jti: Uuid::now_v7().to_string(),
         })
+    }
+
+    /// Builds a Run-Scoped JWT bound additionally to the triggering
+    /// `organization_member_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_bound(
+        run_id: RunId,
+        organization_id: OrganizationId,
+        organization_member_id: OrganizationMemberId,
+        fencing_token: u64,
+        permissions: Vec<String>,
+        timeout: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Self, RunJwtError> {
+        let mut claims = Self::new(
+            run_id,
+            organization_id,
+            fencing_token,
+            permissions,
+            timeout,
+            now,
+        )?;
+        claims.organization_member_id = Some(organization_member_id);
+        Ok(claims)
     }
 
     pub fn remaining_seconds(&self, now: DateTime<Utc>) -> i64 {

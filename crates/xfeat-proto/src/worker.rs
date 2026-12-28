@@ -7,6 +7,15 @@
 pub const WORKER_SERVICE_PROTO: &str =
     include_str!("../../../proto/xfeat/worker/v1/worker_service.proto");
 
+/// Generated `xfeat.worker.v1` messages, client and server bindings.
+pub mod v1 {
+    tonic::include_proto!("xfeat.worker.v1");
+
+    /// Encoded `FileDescriptorSet` for the WorkerService contract.
+    pub const FILE_DESCRIPTOR_SET: &[u8] =
+        tonic::include_file_descriptor_set!("worker_service_descriptor");
+}
+
 pub const WORKER_SERVICE_RPCS: [&str; 16] = [
     "EnrollNode",
     "RenewNodeCert",
@@ -42,5 +51,15 @@ mod tests {
         assert!(WORKER_SERVICE_PROTO.contains(
             "rpc StreamRunIO(stream StreamRunIoRequest) returns (stream StreamRunIoResponse);"
         ));
+    }
+
+    #[test]
+    fn generated_contract_exposes_worker_service_descriptor() {
+        assert!(!v1::FILE_DESCRIPTOR_SET.is_empty());
+        assert!(
+            v1::FILE_DESCRIPTOR_SET
+                .windows(b"WorkerService".len())
+                .any(|window| window == b"WorkerService")
+        );
     }
 }

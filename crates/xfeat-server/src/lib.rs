@@ -21,6 +21,7 @@ pub mod projector;
 pub mod reconciler;
 pub mod run_jwt;
 pub mod stale_read;
+pub mod worker;
 pub mod worm_audit;
 
 pub use auth::{

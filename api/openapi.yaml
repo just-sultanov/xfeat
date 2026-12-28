@@ -1604,6 +1604,107 @@ paths:
         "403":
           $ref: "#/components/responses/Forbidden"
 
+  /v1/nodes/join-tokens:
+    post:
+      operationId: createNodeJoinToken
+      summary: Issue a one-time worker node join token
+      description: |
+        Generates a 256-bit one-time join token (TTL <= 15 minutes) with a
+        SHA-256 lookup synchronization. `shared_organization` requires
+        `organization_admin+`; `project_dedicated` requires `project_admin` on
+        the target project; `personal_local` binds the token to the caller's
+        own user. Auditors are denied with `403 NODE_JOIN_TOKEN_FORBIDDEN`.
+        The raw token is returned once and is never stored or replayable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateNodeJoinTokenRequest"
+      responses:
+        "201":
+          description: One-time join token issued.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NodeJoinTokenResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+  /v1/nodes:
+    get:
+      operationId: listNodes
+      summary: List registered worker nodes
+      description: |
+        Lists `worker_nodes` filtered by the caller's role: `organization_owner`
+        and `organization_admin` see all nodes of the organization; members see
+        their own `personal_local` nodes and `project_dedicated` nodes of
+        projects they administer.
+      parameters:
+        - $ref: "#/components/parameters/nodes_organization_id_query"
+      responses:
+        "200":
+          description: Worker node list.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkerNodeListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /v1/nodes/{node_id}:
+    parameters:
+      - $ref: "#/components/parameters/node_id"
+    patch:
+      operationId: updateNode
+      summary: Update mutable worker node fields
+      description: |
+        Only `name` and operational `status` (`online`, `draining`,
+        `offline`) may change. Attempts to change `scope`, `project_id`,
+        `owner_user_id`, `attestation_status`, `supported_isolation_tiers`,
+        `sandbox_runtimes`, `installed_agent_runtimes`, `max_concurrency` or
+        `labels` fail with `422 IMMUTABLE_NODE_FIELD`; revocation uses DELETE.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateNodeRequest"
+      responses:
+        "200":
+          description: Updated worker node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkerNode"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+    delete:
+      operationId: deleteNode
+      summary: Immediately revoke a worker node
+      description: |
+        Performs a soft revoke (`worker_nodes.status = 'revoked'`). The unified
+        gRPC interceptor rejects all subsequent RPCs from that certificate.
+      responses:
+        "204":
+          description: Worker node revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -1652,6 +1753,22 @@ components:
       name: run_id
       in: path
       required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    node_id:
+      name: node_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    nodes_organization_id_query:
+      name: organization_id
+      in: query
+      required: false
       schema:
         type: string
         format: uuid
@@ -3173,3 +3290,173 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AuditEvent"
+    CreateNodeJoinTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [scope]
+      properties:
+        organization_id:
+          type: string
+          format: uuid
+        scope:
+          type: string
+          enum: [shared_organization, project_dedicated, personal_local]
+        project_id:
+          type: [string, "null"]
+          format: uuid
+        expires_in_seconds:
+          type: integer
+          minimum: 1
+          maximum: 900
+          default: 900
+    NodeJoinTokenResponse:
+      type: object
+      required:
+        - id
+        - token
+        - organization_id
+        - scope
+        - project_id
+        - owner_user_id
+        - expires_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        token:
+          type: string
+          description: Raw 256-bit join token; returned once and never stored.
+        organization_id:
+          type: string
+          format: uuid
+        scope:
+          type: string
+          enum: [shared_organization, project_dedicated, personal_local]
+        project_id:
+          type: [string, "null"]
+          format: uuid
+        owner_user_id:
+          type: [string, "null"]
+          format: uuid
+        expires_at:
+          type: string
+          format: date-time
+    WorkerNode:
+      type: object
+      required:
+        - id
+        - organization_id
+        - name
+        - scope
+        - project_id
+        - owner_user_id
+        - attestation_status
+        - status
+        - os
+        - arch
+        - supported_isolation_tiers
+        - sandbox_runtimes
+        - installed_agent_runtimes
+        - labels
+        - max_concurrency
+        - cert_fingerprint
+        - last_heartbeat_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        scope:
+          type: string
+          enum: [shared_organization, project_dedicated, personal_local]
+        project_id:
+          type: [string, "null"]
+          format: uuid
+        owner_user_id:
+          type: [string, "null"]
+          format: uuid
+        attestation_status:
+          type: string
+          enum: [operator_managed, attested, unattested]
+        status:
+          type: string
+          enum: [online, draining, offline, revoked]
+        os:
+          type: string
+          enum: [linux, macos, windows]
+        arch:
+          type: string
+          enum: [x86_64, aarch64]
+        supported_isolation_tiers:
+          type: array
+          items:
+            type: string
+            enum: [microvm, userspace_kernel]
+        sandbox_runtimes:
+          type: array
+          items:
+            type: string
+            enum:
+              [
+                kata,
+                gvisor,
+                libkrun,
+                docker_sandbox,
+                podman_microvm,
+                windows_whp,
+              ]
+        installed_agent_runtimes:
+          type: array
+          items:
+            type: string
+        labels:
+          type: object
+        max_concurrency:
+          type: integer
+          minimum: 1
+        cert_fingerprint:
+          type: string
+        last_heartbeat_at:
+          type: string
+          format: date-time
+    WorkerNodeListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/WorkerNode"
+    UpdateNodeRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+        status:
+          type: string
+          enum: [online, draining, offline]
+        scope:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.
+        project_id:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.
+        owner_user_id:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.
+        attestation_status:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.
+        supported_isolation_tiers:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.
+        sandbox_runtimes:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.
+        installed_agent_runtimes:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.
+        max_concurrency:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.
+        labels:
+          description: Immutable; rejected with 422 IMMUTABLE_NODE_FIELD.

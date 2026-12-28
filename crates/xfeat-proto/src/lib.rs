@@ -7,6 +7,22 @@ pub mod rest;
 pub mod worker;
 pub mod ws;
 
+pub use worker::{
+    WORKER_SERVICE_PROTO, WORKER_SERVICE_RPCS,
+    v1::{
+        self as worker_v1, AgentRuntimeKind as ProtoAgentRuntimeKind, ClaimRunRequest,
+        ClaimRunResponse, ClaimedRun, CommitUsageRequest, CommitUsageResponse, EnrollNodeRequest,
+        EnrollNodeResponse, ExtendLeaseRequest, ExtendLeaseResponse, HeartbeatNodeRequest,
+        HeartbeatNodeResponse, PrepareRunContextRequest, PrepareRunContextResponse,
+        RenewNodeCertRequest, RenewNodeCertResponse, ReportRunTransitionRequest,
+        ReportRunTransitionResponse, RunInputManifest, RunStatus, SandboxRuntime,
+        SecretDeliveryMode, StreamRunIoRequest, StreamRunIoResponse, UsageEventStatus,
+        WorkerNodeScope,
+        worker_service_client::WorkerServiceClient,
+        worker_service_server::{WorkerService, WorkerServiceServer},
+    },
+};
+
 pub use rest::{
     CSRF_TOKEN_HEADER, CreateRunRequest, CreateTaskRequest, DEFAULT_PAGE_SIZE,
     EffectivePolicyResponse, IDEMPOTENCY_KEY_HEADER, MAX_PAGE_SIZE, MAX_REQUEST_BODY_BYTES, Page,

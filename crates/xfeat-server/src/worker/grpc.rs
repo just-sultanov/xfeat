@@ -1,0 +1,3368 @@
+//! gRPC `WorkerService` implementation, unified mTLS node interceptor and
+//! server lifecycle (`XF-22`).
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::error::Error;
+use std::fmt;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use sqlx::Row as _;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tonic::codegen::http::{
+    HeaderValue, Request as HttpRequest, Response as HttpResponse, StatusCode,
+};
+use tonic::codegen::tokio_stream::Stream;
+use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
+use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
+use tonic::{Request, Response, Status};
+use tower::{Layer, Service};
+use uuid::Uuid;
+use xfeat_core::{
+    AgentRuntimeKind, IsolationTier, OrganizationId, OrganizationMemberId, RunId, RunStatus,
+    SandboxAttestationStatus, SandboxPolicy, SandboxRuntime, WorkerNodeScope,
+};
+use xfeat_pg::TenantPrincipal;
+use xfeat_proto::worker_v1::{
+    self, ClaimRunRequest, ClaimRunResponse, ClaimedRun, CommitUsageRequest, CommitUsageResponse,
+    EnrollNodeRequest, EnrollNodeResponse, ExtendLeaseRequest, ExtendLeaseResponse,
+    HeartbeatNodeRequest, HeartbeatNodeResponse, PrepareRunContextRequest,
+    PrepareRunContextResponse, RegisterWorkspaceBaseBundleRequest,
+    RegisterWorkspaceBaseBundleResponse, RenewNodeCertRequest, RenewNodeCertResponse,
+    ReportRunTransitionRequest, ReportRunTransitionResponse, RunInputManifest, StreamRunIoRequest,
+    StreamRunIoResponse,
+    worker_service_server::{WorkerService, WorkerServiceServer},
+};
+use xfeat_store::{BlobStoreContext, S3BlobStore};
+use xfeat_xtdb::{
+    AuditEventInput, DomainEventInput, RunTransitionRequest, XtdbClient, XtdbError,
+    XtdbTenantRouter, execute_domain_operation, record_run_transition,
+};
+
+use super::ca::{
+    IssuedServerCertificate, NodeCertAuthority, certificate_is_current, parse_node_certificate,
+};
+use crate::iam::IamService;
+use crate::run_jwt::{RunScopedJwtClaims, RunScopedJwtKeyRing, intersect_permissions};
+
+const DEFAULT_RUN_TIMEOUT_SECONDS: u64 = 1800;
+const DEFAULT_ENROLL_LIMIT: usize = 10;
+const DEFAULT_ENROLL_WINDOW_SECONDS: u64 = 60;
+const WORKER_NODE_ACTOR: &str = "worker_node";
+const GRPC_CLIENT_IP_HMAC: &str = "grpc-worker-node";
+
+const FULL_RUN_SCOPES: [&str; 10] = [
+    "memory.search",
+    "memory.propose",
+    "task.create_subtask",
+    "task.delegate_to_team_agent",
+    "agent.catalog_search",
+    "ui.render_surface",
+    "repository.catalog_search",
+    "repository.request_access",
+    "repository.read_file",
+    "repository.grep",
+];
+
+const READ_ONLY_RUN_SCOPES: [&str; 5] = [
+    "memory.search",
+    "agent.catalog_search",
+    "repository.catalog_search",
+    "repository.read_file",
+    "repository.grep",
+];
+
+#[derive(Clone)]
+pub struct NodeIdentity {
+    pub organization_id: Uuid,
+    pub node_id: Uuid,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub owner_user_id: Option<Uuid>,
+    pub attestation_status: String,
+    pub cert_fingerprint: String,
+    pub cert_expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for NodeIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("NodeIdentity")
+            .field("organization_id", &self.organization_id)
+            .field("node_id", &self.node_id)
+            .field("scope", &self.scope)
+            .field("project_id", &self.project_id)
+            .field("owner_user_id", &self.owner_user_id)
+            .field("attestation_status", &self.attestation_status)
+            .field("cert_fingerprint", &self.cert_fingerprint)
+            .field("cert_expires_at", &self.cert_expires_at)
+            .finish()
+    }
+}
+
+/// In-memory IP rate limiter for `EnrollNode` (single UNAUTHENTICATED error).
+pub struct EnrollRateLimiter {
+    max_attempts: usize,
+    window: Duration,
+    attempts: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+}
+
+impl fmt::Debug for EnrollRateLimiter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EnrollRateLimiter")
+            .field("max_attempts", &self.max_attempts)
+            .field("window", &self.window)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for EnrollRateLimiter {
+    fn default() -> Self {
+        Self {
+            max_attempts: DEFAULT_ENROLL_LIMIT,
+            window: Duration::from_secs(DEFAULT_ENROLL_WINDOW_SECONDS),
+            attempts: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl EnrollRateLimiter {
+    pub fn with_limits(max_attempts: usize, window: Duration) -> Self {
+        Self {
+            max_attempts: max_attempts.max(1),
+            window,
+            attempts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let Ok(mut guard) = self.attempts.lock() else {
+            return false;
+        };
+        let entries = guard.entry(ip).or_default();
+        entries.retain(|instant| now.duration_since(*instant) <= self.window);
+        if entries.len() >= self.max_attempts {
+            return false;
+        }
+        entries.push(now);
+        true
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkerGrpcService {
+    pub iam: IamService,
+    pub ca: NodeCertAuthority,
+    pub jwt_keyring: Arc<RunScopedJwtKeyRing>,
+    pub blob_store: Option<Arc<S3BlobStore>>,
+    pub enroll_limiter: Arc<EnrollRateLimiter>,
+}
+
+impl fmt::Debug for WorkerGrpcService {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WorkerGrpcService")
+            .field("ca", &self.ca)
+            .field("jwt_keyring", &self.jwt_keyring)
+            .field("blob_store", &self.blob_store)
+            .field("enroll_limiter", &self.enroll_limiter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkerGrpcService {
+    pub fn new(
+        iam: IamService,
+        ca: NodeCertAuthority,
+        jwt_keyring: Arc<RunScopedJwtKeyRing>,
+    ) -> Self {
+        Self {
+            iam,
+            ca,
+            jwt_keyring,
+            blob_store: None,
+            enroll_limiter: Arc::new(EnrollRateLimiter::default()),
+        }
+    }
+
+    pub fn with_blob_store(mut self, blob_store: Arc<S3BlobStore>) -> Self {
+        self.blob_store = Some(blob_store);
+        self
+    }
+
+    pub fn with_enroll_rate_limiter(mut self, limiter: Arc<EnrollRateLimiter>) -> Self {
+        self.enroll_limiter = limiter;
+        self
+    }
+}
+
+#[derive(Debug)]
+pub enum WorkerGrpcServerError {
+    Io(std::io::Error),
+    Tonic(tonic::transport::Error),
+    InvalidTls(String),
+}
+
+impl fmt::Display for WorkerGrpcServerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "worker gRPC listener error: {error}"),
+            Self::Tonic(error) => write!(formatter, "worker gRPC server error: {error}"),
+            Self::InvalidTls(reason) => write!(formatter, "worker gRPC TLS error: {reason}"),
+        }
+    }
+}
+
+impl Error for WorkerGrpcServerError {}
+
+impl From<std::io::Error> for WorkerGrpcServerError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<tonic::transport::Error> for WorkerGrpcServerError {
+    fn from(error: tonic::transport::Error) -> Self {
+        Self::Tonic(error)
+    }
+}
+
+pub struct WorkerGrpcServerHandle {
+    addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl WorkerGrpcServerHandle {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.task.await;
+    }
+}
+
+/// Spawns the mTLS `WorkerService` server with optional client certificates
+/// (unauthenticated `EnrollNode` still connects over TLS and authenticates with
+/// a one-time join token).
+pub async fn spawn_worker_grpc_server(
+    bind: &str,
+    service: WorkerGrpcService,
+    server_certificate: &IssuedServerCertificate,
+) -> Result<WorkerGrpcServerHandle, WorkerGrpcServerError> {
+    let listener = TcpListener::bind(bind).await?;
+    let addr = listener.local_addr()?;
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let identity = Identity::from_pem(
+        server_certificate.certificate_pem.as_bytes(),
+        server_certificate.private_key_pem.as_bytes(),
+    );
+    let ca = Certificate::from_pem(server_certificate.ca_certificate_pem.as_bytes());
+    let tls = ServerTlsConfig::new()
+        .identity(identity)
+        .client_ca_root(ca)
+        .client_auth_optional(true);
+    let auth_layer = NodeAuthLayer {
+        service: service.clone(),
+    };
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let server = match Server::builder()
+            .tls_config(tls)
+            .map(|builder| builder.layer(auth_layer))
+        {
+            Ok(mut builder) => builder.add_service(WorkerServiceServer::new(service)),
+            Err(_) => return,
+        };
+        let _ = server
+            .serve_with_incoming_shutdown(incoming, async move {
+                loop {
+                    if shutdown_rx.changed().await.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+            })
+            .await;
+    });
+    Ok(WorkerGrpcServerHandle {
+        addr,
+        shutdown_tx,
+        task,
+    })
+}
+
+#[derive(Clone)]
+struct NodeAuthLayer {
+    service: WorkerGrpcService,
+}
+
+impl<S> Layer<S> for NodeAuthLayer
+where
+    S: Service<
+            HttpRequest<tonic::body::Body>,
+            Response = HttpResponse<tonic::body::Body>,
+            Error = Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    type Service = NodeAuthService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        NodeAuthService {
+            inner,
+            service: self.service.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct NodeAuthService<S> {
+    inner: S,
+    service: WorkerGrpcService,
+}
+
+impl<S> Service<HttpRequest<tonic::body::Body>> for NodeAuthService<S>
+where
+    S: Service<
+            HttpRequest<tonic::body::Body>,
+            Response = HttpResponse<tonic::body::Body>,
+            Error = Infallible,
+        > + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = HttpResponse<tonic::body::Body>;
+    type Error = Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(context)
+    }
+
+    fn call(&mut self, mut request: HttpRequest<tonic::body::Body>) -> Self::Future {
+        let mut inner = self.inner.clone();
+        let service = self.service.clone();
+        Box::pin(async move {
+            let peer_cert = request
+                .extensions()
+                .get::<TlsConnectInfo<TcpConnectInfo>>()
+                .and_then(|info| info.peer_certs())
+                .and_then(|certs| certs.first().cloned());
+            if let Some(der) = peer_cert {
+                match authenticate_peer_certificate(&service, der.as_ref()).await {
+                    Ok(identity) => {
+                        request.extensions_mut().insert(identity);
+                    }
+                    Err(status) => {
+                        return Ok(grpc_status_response(status));
+                    }
+                }
+            }
+            inner.call(request).await
+        })
+    }
+}
+
+fn percent_encode_grpc_message(message: &str) -> String {
+    let mut output = String::new();
+    for byte in message.bytes() {
+        if (0x20..=0x7e).contains(&byte) && byte != b'%' {
+            output.push(byte as char);
+        } else {
+            output.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    output
+}
+
+fn grpc_status_response(status: Status) -> HttpResponse<tonic::body::Body> {
+    let mut builder = HttpResponse::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/grpc")
+        .header("grpc-status", status.code() as i32);
+    if !status.message().is_empty()
+        && let Ok(value) = HeaderValue::from_str(&percent_encode_grpc_message(status.message()))
+    {
+        builder = builder.header("grpc-message", value);
+    }
+    builder
+        .body(tonic::body::Body::empty())
+        .unwrap_or_else(|_| HttpResponse::new(tonic::body::Body::empty()))
+}
+
+type NodeJoinTokenRow = (
+    Uuid,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+);
+
+type NodeAuthRow = (
+    Uuid,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    String,
+    String,
+    String,
+);
+
+async fn authenticate_peer_certificate(
+    service: &WorkerGrpcService,
+    der: &[u8],
+) -> Result<NodeIdentity, Status> {
+    let parsed = parse_node_certificate(der)
+        .map_err(|_| Status::unauthenticated("invalid node certificate"))?;
+    if !certificate_is_current(&parsed, Utc::now()) {
+        return Err(Status::unauthenticated(
+            "node certificate is expired or not yet valid",
+        ));
+    }
+    let organization_id = OrganizationId::from_uuid(parsed.organization_id)
+        .map_err(|_| Status::unauthenticated("invalid organization id in certificate"))?;
+    let mut tx = service
+        .iam
+        .pools
+        .begin_tenant_tx(
+            organization_id,
+            TenantPrincipal::RunWorker,
+            &service.iam.signer,
+        )
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+    let row: Option<NodeAuthRow> = sqlx::query_as(
+        "SELECT id, scope, project_id, owner_user_id, attestation_status, status, cert_fingerprint \
+             FROM worker_nodes WHERE id = $1",
+    )
+    .bind(parsed.node_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| Status::unavailable(error.to_string()))?;
+    let _ = tx.rollback().await;
+    let Some((node_id, scope, project_id, owner_user_id, attestation_status, status, fingerprint)) =
+        row
+    else {
+        return Err(Status::unauthenticated(
+            "node certificate is not registered",
+        ));
+    };
+    if status == "revoked" {
+        return Err(Status::unauthenticated(
+            "worker node certificate is revoked",
+        ));
+    }
+    if fingerprint != parsed.fingerprint || scope != parsed.scope {
+        return Err(Status::unauthenticated(
+            "node certificate fingerprint no longer matches the registry",
+        ));
+    }
+    Ok(NodeIdentity {
+        organization_id: parsed.organization_id,
+        node_id,
+        scope,
+        project_id,
+        owner_user_id,
+        attestation_status,
+        cert_fingerprint: fingerprint,
+        cert_expires_at: parsed.not_after,
+    })
+}
+
+fn require_node<T>(request: &Request<T>) -> Result<NodeIdentity, Status> {
+    request
+        .extensions()
+        .get::<NodeIdentity>()
+        .cloned()
+        .ok_or_else(|| Status::unauthenticated("node mTLS certificate is required"))
+}
+
+fn grpc_error_from_xtdb(error: XtdbError) -> Status {
+    match error {
+        XtdbError::AssertConflict(_) => Status::failed_precondition(error.to_string()),
+        XtdbError::Validation(_) | XtdbError::DagCycle => {
+            Status::invalid_argument(error.to_string())
+        }
+        _ => Status::unavailable(error.to_string()),
+    }
+}
+
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn uuid_sql_literal(value: Uuid) -> String {
+    format!("UUID '{value}'")
+}
+
+fn proto_timestamp(value: DateTime<Utc>) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: value.timestamp(),
+        nanos: value.timestamp_subsec_nanos() as i32,
+    }
+}
+
+fn parse_xtdb_timestamp(text: &str) -> Result<DateTime<Utc>, Status> {
+    let normalized = if let Some(position) = text.rfind('[') {
+        &text[..position]
+    } else {
+        text
+    };
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(normalized) {
+        return Ok(parsed.with_timezone(&Utc));
+    }
+    let spaced = normalized.replace(' ', "T");
+    DateTime::parse_from_rfc3339(&spaced)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|error| Status::internal(format!("invalid XTDB timestamp '{text}': {error}")))
+}
+
+fn format_xtdb_timestamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+fn scope_from_proto(value: i32) -> Result<WorkerNodeScope, Status> {
+    worker_v1::WorkerNodeScope::try_from(value)
+        .map_err(|_| Status::unauthenticated("invalid node enrollment request"))
+        .and_then(|scope| match scope {
+            worker_v1::WorkerNodeScope::Unspecified => {
+                Err(Status::unauthenticated("invalid node enrollment request"))
+            }
+            worker_v1::WorkerNodeScope::SharedOrganization => {
+                Ok(WorkerNodeScope::SharedOrganization)
+            }
+            worker_v1::WorkerNodeScope::ProjectDedicated => Ok(WorkerNodeScope::ProjectDedicated),
+            worker_v1::WorkerNodeScope::PersonalLocal => Ok(WorkerNodeScope::PersonalLocal),
+        })
+}
+
+fn sandbox_runtime_from_proto(value: i32) -> Result<SandboxRuntime, Status> {
+    let runtime = worker_v1::SandboxRuntime::try_from(value)
+        .map_err(|_| Status::unauthenticated("invalid node enrollment request"))?;
+    let parsed = match runtime {
+        worker_v1::SandboxRuntime::Unspecified => {
+            return Err(Status::unauthenticated("invalid node enrollment request"));
+        }
+        worker_v1::SandboxRuntime::Kata => "kata",
+        worker_v1::SandboxRuntime::Gvisor => "gvisor",
+        worker_v1::SandboxRuntime::Libkrun => "libkrun",
+        worker_v1::SandboxRuntime::DockerSandbox => "docker_sandbox",
+        worker_v1::SandboxRuntime::PodmanMicrovm => "podman_microvm",
+        worker_v1::SandboxRuntime::WindowsWhp => "windows_whp",
+    };
+    SandboxRuntime::parse(parsed)
+        .map_err(|_| Status::unauthenticated("invalid node enrollment request"))
+}
+
+fn agent_runtime_from_proto(value: i32) -> Result<AgentRuntimeKind, Status> {
+    let runtime = worker_v1::AgentRuntimeKind::try_from(value)
+        .map_err(|_| Status::unauthenticated("invalid node enrollment request"))?;
+    let parsed = match runtime {
+        worker_v1::AgentRuntimeKind::Unspecified => {
+            return Err(Status::unauthenticated("invalid node enrollment request"));
+        }
+        worker_v1::AgentRuntimeKind::ClaudeCodeCli => "claude_code_cli",
+        worker_v1::AgentRuntimeKind::CodexCli => "codex_cli",
+        worker_v1::AgentRuntimeKind::OpencodeCli => "opencode_cli",
+        worker_v1::AgentRuntimeKind::PiCli => "pi_cli",
+        worker_v1::AgentRuntimeKind::AntigravityCli => "antigravity_cli",
+        worker_v1::AgentRuntimeKind::AcpGeneric => "acp_generic",
+        worker_v1::AgentRuntimeKind::MockDeterministic => "mock_deterministic",
+    };
+    AgentRuntimeKind::parse(parsed)
+        .map_err(|_| Status::unauthenticated("invalid node enrollment request"))
+}
+
+fn isolation_tier_from_str(value: &str) -> Result<worker_v1::IsolationTier, Status> {
+    match value {
+        "userspace_kernel" => Ok(worker_v1::IsolationTier::UserspaceKernel),
+        "microvm" => Ok(worker_v1::IsolationTier::Microvm),
+        other => Err(Status::internal(format!(
+            "unknown isolation tier '{other}'"
+        ))),
+    }
+}
+
+fn sandbox_runtime_to_proto(value: &str) -> Result<worker_v1::SandboxRuntime, Status> {
+    match value {
+        "kata" => Ok(worker_v1::SandboxRuntime::Kata),
+        "gvisor" => Ok(worker_v1::SandboxRuntime::Gvisor),
+        "libkrun" => Ok(worker_v1::SandboxRuntime::Libkrun),
+        "docker_sandbox" => Ok(worker_v1::SandboxRuntime::DockerSandbox),
+        "podman_microvm" => Ok(worker_v1::SandboxRuntime::PodmanMicrovm),
+        "windows_whp" => Ok(worker_v1::SandboxRuntime::WindowsWhp),
+        other => Err(Status::internal(format!(
+            "unknown sandbox runtime '{other}'"
+        ))),
+    }
+}
+
+fn agent_runtime_to_proto(value: &str) -> Result<worker_v1::AgentRuntimeKind, Status> {
+    match value {
+        "claude_code_cli" => Ok(worker_v1::AgentRuntimeKind::ClaudeCodeCli),
+        "codex_cli" => Ok(worker_v1::AgentRuntimeKind::CodexCli),
+        "opencode_cli" => Ok(worker_v1::AgentRuntimeKind::OpencodeCli),
+        "pi_cli" => Ok(worker_v1::AgentRuntimeKind::PiCli),
+        "antigravity_cli" => Ok(worker_v1::AgentRuntimeKind::AntigravityCli),
+        "acp_generic" => Ok(worker_v1::AgentRuntimeKind::AcpGeneric),
+        "mock_deterministic" => Ok(worker_v1::AgentRuntimeKind::MockDeterministic),
+        other => Err(Status::internal(format!("unknown agent runtime '{other}'"))),
+    }
+}
+
+fn attestation_to_proto(value: &str) -> Result<worker_v1::SandboxAttestationStatus, Status> {
+    match value {
+        "operator_managed" => Ok(worker_v1::SandboxAttestationStatus::OperatorManaged),
+        "attested" => Ok(worker_v1::SandboxAttestationStatus::Attested),
+        "unattested" => Ok(worker_v1::SandboxAttestationStatus::Unattested),
+        other => Err(Status::internal(format!(
+            "unknown attestation status '{other}'"
+        ))),
+    }
+}
+
+fn run_status_from_proto(value: i32, field: &str) -> Result<RunStatus, Status> {
+    let status = worker_v1::RunStatus::try_from(value)
+        .map_err(|_| Status::invalid_argument(format!("invalid {field}")))?;
+    let parsed = match status {
+        worker_v1::RunStatus::Unspecified => {
+            return Err(Status::invalid_argument(format!("{field} is required")));
+        }
+        worker_v1::RunStatus::Queued => "queued",
+        worker_v1::RunStatus::Leased => "leased",
+        worker_v1::RunStatus::Running => "running",
+        worker_v1::RunStatus::WaitingHuman => "waiting_human",
+        worker_v1::RunStatus::Succeeded => "succeeded",
+        worker_v1::RunStatus::Failed => "failed",
+        worker_v1::RunStatus::Cancelled => "cancelled",
+        worker_v1::RunStatus::TimedOut => "timed_out",
+    };
+    RunStatus::parse(parsed).map_err(|_| Status::invalid_argument(format!("invalid {field}")))
+}
+
+fn run_status_to_proto(value: &str) -> Result<worker_v1::RunStatus, Status> {
+    match value {
+        "queued" => Ok(worker_v1::RunStatus::Queued),
+        "leased" => Ok(worker_v1::RunStatus::Leased),
+        "running" => Ok(worker_v1::RunStatus::Running),
+        "waiting_human" => Ok(worker_v1::RunStatus::WaitingHuman),
+        "succeeded" => Ok(worker_v1::RunStatus::Succeeded),
+        "failed" => Ok(worker_v1::RunStatus::Failed),
+        "cancelled" => Ok(worker_v1::RunStatus::Cancelled),
+        "timed_out" => Ok(worker_v1::RunStatus::TimedOut),
+        other => Err(Status::internal(format!("unknown run status '{other}'"))),
+    }
+}
+
+async fn xtdb_client_for(
+    service: &WorkerGrpcService,
+    organization_id: Uuid,
+) -> Result<XtdbClient, Status> {
+    let router: &XtdbTenantRouter = service
+        .iam
+        .xtdb
+        .as_ref()
+        .ok_or_else(|| Status::unavailable("XTDB tenant router is not configured"))?;
+    match router.client_for(organization_id).await {
+        Ok(client) => Ok(client),
+        Err(XtdbError::Config(_)) => {
+            let row: Option<(String, String)> = sqlx::query_as(
+                "SELECT xtdb_cluster_id, xtdb_database_name FROM organizations WHERE id = $1::UUID",
+            )
+            .bind(organization_id)
+            .fetch_optional(service.iam.pools.admin())
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+            let Some((cluster_id, database_name)) = row else {
+                return Err(Status::not_found("organization not found"));
+            };
+            router
+                .register_organization(organization_id, &cluster_id, &database_name)
+                .map_err(grpc_error_from_xtdb)?;
+            router
+                .client_for(organization_id)
+                .await
+                .map_err(grpc_error_from_xtdb)
+        }
+        Err(error) => Err(grpc_error_from_xtdb(error)),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AuthorizedRun {
+    run_id: Uuid,
+    project_id: Uuid,
+    task_id: Uuid,
+    agent_id: Uuid,
+    triggered_by_organization_member_id: Uuid,
+    status: String,
+    fencing_token: i64,
+    assigned_node_id: Option<Uuid>,
+    selected_sandbox_runtime: Option<String>,
+    context_manifest_id: Option<Uuid>,
+    effective_node_selector_json: String,
+    attempt: i32,
+    resume_count: i32,
+}
+
+async fn authorize_active_run(
+    service: &WorkerGrpcService,
+    node: &NodeIdentity,
+    run_id: Uuid,
+    fencing_token: u64,
+) -> Result<AuthorizedRun, Status> {
+    let client = xtdb_client_for(service, node.organization_id).await?;
+    let rows = client
+        .query(
+            "SELECT CAST(project_id AS VARCHAR) AS project_id, \
+             CAST(task_id AS VARCHAR) AS task_id, CAST(agent_id AS VARCHAR) AS agent_id, \
+             CAST(triggered_by_organization_member_id AS VARCHAR) AS triggered_by_organization_member_id, \
+             CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token, \
+             CAST(assigned_node_id AS VARCHAR) AS assigned_node_id, \
+             CAST(selected_sandbox_runtime AS VARCHAR) AS selected_sandbox_runtime, \
+             CAST(context_manifest_id AS VARCHAR) AS context_manifest_id, \
+             CAST(effective_node_selector_json AS VARCHAR) AS effective_node_selector_json \
+             FROM runs WHERE _id = $1::UUID",
+            &[&run_id.to_string()],
+        )
+        .await
+        .map_err(grpc_error_from_xtdb)?;
+    let Some(row) = rows.first() else {
+        return Err(Status::not_found("run not found"));
+    };
+    let text = |column: &str| -> Result<String, Status> {
+        row.try_get::<_, String>(column)
+            .map_err(|error| Status::internal(format!("reading XTDB column {column}: {error}")))
+    };
+    let optional_text = |column: &str| -> Result<Option<String>, Status> {
+        row.try_get::<_, Option<String>>(column)
+            .map_err(|error| Status::internal(format!("reading XTDB column {column}: {error}")))
+    };
+    let status = text("status")?;
+    let authoritative_token: i64 = row
+        .try_get("fencing_token")
+        .map_err(|error| Status::internal(format!("reading fencing_token: {error}")))?;
+    let presented = i64::try_from(fencing_token)
+        .map_err(|_| Status::invalid_argument("fencing_token overflow"))?;
+    if authoritative_token != presented {
+        return Err(Status::failed_precondition(
+            "stale fencing_token: does not match authoritative runs.fencing_token",
+        ));
+    }
+    let organization_id = OrganizationId::from_uuid(node.organization_id)
+        .map_err(|_| Status::internal("invalid node organization id"))?;
+    let mut tx = service
+        .iam
+        .pools
+        .begin_tenant_tx(
+            organization_id,
+            TenantPrincipal::RunWorker,
+            &service.iam.signer,
+        )
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+    let lease: Option<(i32, i32)> = sqlx::query_as(
+        "SELECT q.attempt, q.resume_count \
+         FROM run_leases lease \
+         JOIN run_queue q ON q.organization_id = lease.organization_id AND q.run_id = lease.run_id \
+         WHERE lease.organization_id = $1 AND lease.run_id = $2 AND lease.node_id = $3 \
+           AND lease.lease_expires_at > now()",
+    )
+    .bind(node.organization_id)
+    .bind(run_id)
+    .bind(node.node_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| Status::unavailable(error.to_string()))?;
+    let _ = tx.rollback().await;
+    let Some((attempt, resume_count)) = lease else {
+        return Err(Status::failed_precondition(
+            "active run_leases row for this run/node is required",
+        ));
+    };
+    Ok(AuthorizedRun {
+        run_id,
+        project_id: Uuid::parse_str(&text("project_id")?)
+            .map_err(|_| Status::internal("invalid run project_id"))?,
+        task_id: Uuid::parse_str(&text("task_id")?)
+            .map_err(|_| Status::internal("invalid run task_id"))?,
+        agent_id: Uuid::parse_str(&text("agent_id")?)
+            .map_err(|_| Status::internal("invalid run agent_id"))?,
+        triggered_by_organization_member_id: Uuid::parse_str(&text(
+            "triggered_by_organization_member_id",
+        )?)
+        .map_err(|_| Status::internal("invalid triggered_by_organization_member_id"))?,
+        status,
+        fencing_token: authoritative_token,
+        assigned_node_id: optional_text("assigned_node_id")?
+            .map(|value| Uuid::parse_str(&value))
+            .transpose()
+            .map_err(|_| Status::internal("invalid assigned_node_id"))?,
+        selected_sandbox_runtime: optional_text("selected_sandbox_runtime")?,
+        context_manifest_id: optional_text("context_manifest_id")?
+            .map(|value| Uuid::parse_str(&value))
+            .transpose()
+            .map_err(|_| Status::internal("invalid context_manifest_id"))?,
+        effective_node_selector_json: optional_text("effective_node_selector_json")?
+            .unwrap_or_else(|| "{}".to_string()),
+        attempt,
+        resume_count,
+    })
+}
+
+fn protocol_error(message: impl Into<String>) -> Status {
+    Status::invalid_argument(message)
+}
+
+#[derive(Default)]
+struct RunTimeoutContext {
+    parent_policy_floor_json: Value,
+    policy_json: Value,
+}
+
+async fn load_organization_policy(
+    service: &WorkerGrpcService,
+    organization_id: Uuid,
+) -> Result<RunTimeoutContext, Status> {
+    let row: Option<(Value, Value)> = sqlx::query_as(
+        "SELECT parent_policy_floor_json, policy_json FROM organizations WHERE id = $1",
+    )
+    .bind(organization_id)
+    .fetch_optional(service.iam.pools.admin())
+    .await
+    .map_err(|error| Status::unavailable(error.to_string()))?;
+    let Some((parent_policy_floor_json, policy_json)) = row else {
+        return Err(Status::not_found("organization not found"));
+    };
+    Ok(RunTimeoutContext {
+        parent_policy_floor_json,
+        policy_json,
+    })
+}
+
+fn organization_policy_from_value(value: &Value) -> SandboxPolicy {
+    value
+        .get("sandbox_policy")
+        .and_then(|policy| serde_json::from_value::<SandboxPolicy>(policy.clone()).ok())
+        .unwrap_or_default()
+}
+
+async fn load_policy_layers(
+    service: &WorkerGrpcService,
+    client: &XtdbClient,
+    organization_id: Uuid,
+    project_id: Uuid,
+    agent_id: Uuid,
+) -> Result<(Vec<SandboxPolicy>, Value, Value, Value), Status> {
+    let org = load_organization_policy(service, organization_id).await?;
+    let parent_floor: SandboxPolicy =
+        serde_json::from_value(org.parent_policy_floor_json.clone()).unwrap_or_default();
+    let org_policy = organization_policy_from_value(&org.policy_json);
+
+    let project_rows = client
+        .query(
+            "SELECT CAST(sandbox_policy_json AS VARCHAR) AS sandbox_policy_json, \
+             CAST(require_attested_sandbox AS VARCHAR) AS require_attested_sandbox \
+             FROM projects WHERE _id = $1::UUID",
+            &[&project_id.to_string()],
+        )
+        .await
+        .map_err(grpc_error_from_xtdb)?;
+    let project_row = project_rows
+        .first()
+        .ok_or_else(|| Status::not_found("project not found"))?;
+    let project_policy_json_text: String = project_row
+        .try_get("sandbox_policy_json")
+        .map_err(|error| Status::internal(error.to_string()))?;
+    let project_policy_json: Value = serde_json::from_str(&project_policy_json_text)
+        .map_err(|error| Status::internal(format!("invalid project policy JSON: {error}")))?;
+    let mut project_policy: SandboxPolicy =
+        serde_json::from_value(project_policy_json.clone()).unwrap_or_default();
+    let project_required_attested: String = project_row
+        .try_get("require_attested_sandbox")
+        .map_err(|error| Status::internal(error.to_string()))?;
+    if project_required_attested == "true" {
+        project_policy.require_attested_sandbox = Some(true);
+    }
+
+    let agent_rows = client
+        .query(
+            "SELECT CAST(sandbox_policy_json AS VARCHAR) AS sandbox_policy_json, \
+             CAST(profile_version AS BIGINT) AS profile_version, \
+             CAST(agent_runtime_kind AS VARCHAR) AS agent_runtime_kind, \
+             CAST(model_id AS VARCHAR) AS model_id, \
+             CAST(sandbox_image AS VARCHAR) AS sandbox_image, \
+             CAST(skills_refs_json AS VARCHAR) AS skills_refs_json, \
+             CAST(skills_lock_sha256 AS VARCHAR) AS skills_lock_sha256, \
+             CAST(default_repositories_json AS VARCHAR) AS default_repositories_json, \
+             CAST(capabilities_json AS VARCHAR) AS capabilities_json, \
+             CAST(system_prompt_sha256 AS VARCHAR) AS system_prompt_sha256 \
+             FROM agents WHERE _id = $1::UUID",
+            &[&agent_id.to_string()],
+        )
+        .await
+        .map_err(grpc_error_from_xtdb)?;
+    let agent_row = agent_rows
+        .first()
+        .ok_or_else(|| Status::not_found("agent not found"))?;
+    let agent_policy_json_text: String = agent_row
+        .try_get("sandbox_policy_json")
+        .map_err(|error| Status::internal(error.to_string()))?;
+    let agent_policy_json: Value = serde_json::from_str(&agent_policy_json_text)
+        .map_err(|error| Status::internal(format!("invalid agent policy JSON: {error}")))?;
+    let agent_policy: SandboxPolicy =
+        serde_json::from_value(agent_policy_json.clone()).unwrap_or_default();
+
+    let agent_snapshot = json!({
+        "agent_id": agent_id,
+        "profile_version": agent_row.try_get::<_, i64>("profile_version").ok(),
+        "agent_runtime_kind": agent_row.try_get::<_, Option<String>>("agent_runtime_kind").ok().flatten(),
+        "model_id": agent_row.try_get::<_, Option<String>>("model_id").ok().flatten(),
+        "sandbox_image": agent_row.try_get::<_, Option<String>>("sandbox_image").ok().flatten(),
+        "skills_refs_json": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("skills_refs_json").unwrap_or_else(|_| "[]".to_string())).unwrap_or_else(|_| json!([])),
+        "skills_lock_sha256": agent_row.try_get::<_, Option<String>>("skills_lock_sha256").ok().flatten(),
+        "default_repositories_json": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("default_repositories_json").unwrap_or_else(|_| "[]".to_string())).unwrap_or_else(|_| json!([])),
+        "capabilities_json": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("capabilities_json").unwrap_or_else(|_| "{}".to_string())).unwrap_or_else(|_| json!({})),
+        "system_prompt_sha256": agent_row.try_get::<_, Option<String>>("system_prompt_sha256").ok().flatten(),
+        "sandbox_policy_json": agent_policy_json,
+    });
+    Ok((
+        vec![parent_floor, org_policy, project_policy, agent_policy],
+        agent_snapshot,
+        project_policy_json,
+        agent_policy_json,
+    ))
+}
+
+fn effective_policy(layers: &[SandboxPolicy]) -> Result<SandboxPolicy, Status> {
+    SandboxPolicy::merge_floor_layers(layers)
+        .map_err(|error| Status::invalid_argument(error.message().to_string()))
+}
+
+fn run_timeout_from_policy(policy: &SandboxPolicy) -> u64 {
+    policy
+        .resources
+        .as_ref()
+        .and_then(|resources| resources.timeout_sec)
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(DEFAULT_RUN_TIMEOUT_SECONDS)
+}
+
+async fn compute_run_jwt_inputs(
+    service: &WorkerGrpcService,
+    organization_id: Uuid,
+    project_id: Uuid,
+    agent_id: Uuid,
+    triggered_by_organization_member_id: Uuid,
+) -> Result<(u64, Vec<String>), Status> {
+    let client = xtdb_client_for(service, organization_id).await?;
+    let (layers, _agent_snapshot, _project_policy, _agent_policy) =
+        load_policy_layers(service, &client, organization_id, project_id, agent_id).await?;
+    let policy = effective_policy(&layers)?;
+    let timeout_sec = run_timeout_from_policy(&policy);
+
+    let organization_core_id = OrganizationId::from_uuid(organization_id)
+        .map_err(|_| Status::internal("organization id is not UUIDv7"))?;
+    let mut tx = service
+        .iam
+        .pools
+        .begin_tenant_tx(
+            organization_core_id,
+            TenantPrincipal::RunWorker,
+            &service.iam.signer,
+        )
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+    let row: Option<(String, Option<String>, Uuid)> = sqlx::query_as(
+        "SELECT m.role, mp.project_role, p.user_id \
+         FROM organization_user_profiles p \
+         JOIN organization_memberships m \
+           ON m.organization_id = p.organization_id AND m.user_id = p.user_id \
+         LEFT JOIN organization_membership_projects mp \
+           ON mp.organization_id = p.organization_id AND mp.user_id = p.user_id \
+          AND mp.project_id = $3 \
+         WHERE p.organization_id = $1 AND p.organization_member_id = $2 AND NOT p.is_erased",
+    )
+    .bind(organization_id)
+    .bind(triggered_by_organization_member_id)
+    .bind(project_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|error| Status::unavailable(error.to_string()))?;
+    let Some((org_role, project_role, _user_id)) = row else {
+        let _ = tx.rollback().await;
+        return Err(Status::failed_precondition(
+            "run triggerer has no active organization profile",
+        ));
+    };
+    let user_scopes: Vec<String> = match (org_role.as_str(), project_role.as_deref()) {
+        ("organization_owner" | "organization_admin", _) => {
+            FULL_RUN_SCOPES.iter().map(|s| (*s).to_string()).collect()
+        }
+        ("member", Some("project_admin" | "member")) => {
+            FULL_RUN_SCOPES.iter().map(|s| (*s).to_string()).collect()
+        }
+        _ => READ_ONLY_RUN_SCOPES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+    let grant_rows: Vec<Vec<String>> = sqlx::query_scalar(
+        "SELECT allowed_scopes FROM agent_grants \
+         WHERE organization_id = $1 AND agent_id = $2 \
+           AND revoked_at IS NULL \
+           AND (expires_at IS NULL OR expires_at > now()) \
+           AND $3::UUID = ANY(project_ids)",
+    )
+    .bind(organization_id)
+    .bind(agent_id)
+    .bind(project_id)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|error| Status::unavailable(error.to_string()))?;
+    let _ = tx.rollback().await;
+    let allowed_scopes: Vec<String> = grant_rows.into_iter().flatten().collect();
+    let permissions = intersect_permissions(&user_scopes, &allowed_scopes);
+    Ok((timeout_sec, permissions))
+}
+
+fn build_run_scoped_jwt(
+    service: &WorkerGrpcService,
+    organization_id: Uuid,
+    organization_member_id: Uuid,
+    run_id: Uuid,
+    fencing_token: i64,
+    timeout_sec: u64,
+    permissions: Vec<String>,
+) -> Result<String, Status> {
+    let organization_core_id = OrganizationId::from_uuid(organization_id)
+        .map_err(|_| Status::internal("organization id is not UUIDv7"))?;
+    let member_id = OrganizationMemberId::from_uuid(organization_member_id)
+        .map_err(|_| Status::internal("organization_member_id is not UUIDv7"))?;
+    let run_core_id =
+        RunId::from_uuid(run_id).map_err(|_| Status::internal("run id is not UUIDv7"))?;
+    let token =
+        u64::try_from(fencing_token).map_err(|_| Status::internal("negative fencing_token"))?;
+    let claims = RunScopedJwtClaims::new_bound(
+        run_core_id,
+        organization_core_id,
+        member_id,
+        token,
+        permissions,
+        Duration::from_secs(timeout_sec),
+        Utc::now(),
+    )
+    .map_err(|error| Status::internal(error.to_string()))?;
+    service
+        .jwt_keyring
+        .sign(&claims)
+        .map_err(|error| Status::internal(error.to_string()))
+}
+impl WorkerGrpcService {
+    async fn enroll_node_impl(
+        &self,
+        request: Request<EnrollNodeRequest>,
+    ) -> Result<Response<EnrollNodeResponse>, Status> {
+        let client_ip = request
+            .remote_addr()
+            .map(|address| address.ip())
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        if !self.enroll_limiter.allow(client_ip) {
+            return Err(Status::unauthenticated("invalid node enrollment request"));
+        }
+        let enroll = request.into_inner();
+        let error = || Status::unauthenticated("invalid node enrollment request");
+        if enroll.join_token.trim().is_empty()
+            || enroll.name.trim().is_empty()
+            || enroll.name.chars().count() > 200
+            || enroll.certificate_request_pem.trim().is_empty()
+        {
+            return Err(error());
+        }
+        let os = match enroll.os.as_str() {
+            "linux" | "macos" | "windows" => enroll.os.clone(),
+            _ => return Err(error()),
+        };
+        let arch = match enroll.arch.as_str() {
+            "x86_64" | "aarch64" => enroll.arch.clone(),
+            _ => return Err(error()),
+        };
+        if enroll.max_concurrency == 0 || enroll.max_concurrency > 1024 {
+            return Err(error());
+        }
+        let requested_scope = scope_from_proto(enroll.scope).map_err(|_| error())?;
+        let requested_project_id = match enroll.project_id.as_deref() {
+            Some(text) if !text.is_empty() => Some(Uuid::parse_str(text).map_err(|_| error())?),
+            _ => None,
+        };
+        if requested_scope != WorkerNodeScope::ProjectDedicated && requested_project_id.is_some() {
+            return Err(error());
+        }
+        if requested_scope == WorkerNodeScope::ProjectDedicated && requested_project_id.is_none() {
+            return Err(error());
+        }
+        let mut sandbox_runtimes = Vec::new();
+        for value in &enroll.sandbox_runtimes {
+            let runtime = sandbox_runtime_from_proto(*value).map_err(|_| error())?;
+            if !sandbox_runtimes.contains(&runtime.as_str().to_string()) {
+                sandbox_runtimes.push(runtime.as_str().to_string());
+            }
+        }
+        if sandbox_runtimes.is_empty() {
+            return Err(error());
+        }
+        sandbox_runtimes.sort();
+        let mut installed_agent_runtimes = Vec::new();
+        for value in &enroll.installed_agent_runtimes {
+            let runtime = agent_runtime_from_proto(*value).map_err(|_| error())?;
+            if !installed_agent_runtimes.contains(&runtime.as_str().to_string()) {
+                installed_agent_runtimes.push(runtime.as_str().to_string());
+            }
+        }
+        installed_agent_runtimes.sort();
+        let mut tiers = Vec::new();
+        for runtime in &sandbox_runtimes {
+            let parsed = SandboxRuntime::parse(runtime).map_err(|_| error())?;
+            let tier = parsed.isolation_tier().as_str().to_string();
+            if !tiers.contains(&tier) {
+                tiers.push(tier);
+            }
+        }
+        tiers.sort_by(|left, right| {
+            let rank = |value: &str| match value {
+                "microvm" => 2,
+                _ => 1,
+            };
+            rank(right).cmp(&rank(left))
+        });
+        if tiers.is_empty() {
+            return Err(error());
+        }
+        let labels: Value = serde_json::to_value(&enroll.labels).map_err(|_| error())?;
+        let requested_attestation = match enroll.attestation_status {
+            Some(value) => {
+                let status =
+                    worker_v1::SandboxAttestationStatus::try_from(value).map_err(|_| error())?;
+                match status {
+                    worker_v1::SandboxAttestationStatus::Unspecified => {
+                        return Err(error());
+                    }
+                    worker_v1::SandboxAttestationStatus::OperatorManaged => {
+                        Some(SandboxAttestationStatus::OperatorManaged)
+                    }
+                    worker_v1::SandboxAttestationStatus::Attested => {
+                        Some(SandboxAttestationStatus::Attested)
+                    }
+                    worker_v1::SandboxAttestationStatus::Unattested => {
+                        Some(SandboxAttestationStatus::Unattested)
+                    }
+                }
+            }
+            None => None,
+        };
+        let attestation = match (requested_scope, requested_attestation) {
+            (WorkerNodeScope::PersonalLocal, None | Some(SandboxAttestationStatus::Unattested)) => {
+                SandboxAttestationStatus::Unattested
+            }
+            (WorkerNodeScope::PersonalLocal, Some(SandboxAttestationStatus::Attested)) => {
+                SandboxAttestationStatus::Attested
+            }
+            (
+                WorkerNodeScope::SharedOrganization | WorkerNodeScope::ProjectDedicated,
+                None | Some(SandboxAttestationStatus::OperatorManaged),
+            ) => SandboxAttestationStatus::OperatorManaged,
+            (
+                WorkerNodeScope::SharedOrganization | WorkerNodeScope::ProjectDedicated,
+                Some(SandboxAttestationStatus::Attested),
+            ) => SandboxAttestationStatus::Attested,
+            _ => return Err(error()),
+        };
+        let token_sha256 = super::ca::sha256_hex(enroll.join_token.trim().as_bytes());
+        let organization_uuid: Option<Uuid> =
+            sqlx::query_scalar("SELECT resolve_join_token_organization($1::TEXT)")
+                .bind(&token_sha256)
+                .fetch_one(self.iam.pools.app())
+                .await
+                .map_err(|error| Status::unavailable(error.to_string()))?;
+        let Some(organization_uuid) = organization_uuid else {
+            return Err(error());
+        };
+        let organization_id = OrganizationId::from_uuid(organization_uuid).map_err(|_| error())?;
+        let mut tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let token_row: Option<NodeJoinTokenRow> = sqlx::query_as(
+            "SELECT id, scope, project_id, owner_user_id, expires_at, consumed_at \
+                 FROM node_join_tokens WHERE token_sha256 = $1 FOR UPDATE",
+        )
+        .bind(&token_sha256)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        let Some((
+            token_id,
+            token_scope,
+            token_project_id,
+            token_owner_user_id,
+            expires_at,
+            consumed_at,
+        )) = token_row
+        else {
+            let _ = tx.rollback().await;
+            return Err(error());
+        };
+        if consumed_at.is_some()
+            || expires_at <= Utc::now()
+            || token_scope != requested_scope.as_str()
+            || token_project_id != requested_project_id
+        {
+            let _ = tx.rollback().await;
+            return Err(error());
+        }
+        if requested_scope == WorkerNodeScope::PersonalLocal {
+            let Some(owner_user_id) = token_owner_user_id else {
+                let _ = tx.rollback().await;
+                return Err(error());
+            };
+            let owner_active: bool = sqlx::query_scalar(
+                "SELECT EXISTS ( \
+                   SELECT 1 FROM organization_user_profiles p \
+                   JOIN organization_memberships m \
+                     ON m.organization_id = p.organization_id AND m.user_id = p.user_id \
+                   WHERE p.organization_id = $1 AND p.user_id = $2 \
+                     AND NOT p.is_erased AND m.role <> 'auditor')",
+            )
+            .bind(organization_uuid)
+            .bind(owner_user_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+            if !owner_active {
+                let _ = tx.rollback().await;
+                return Err(error());
+            }
+        }
+        let node_id = Uuid::now_v7();
+        let issued = self
+            .ca
+            .issue_node_certificate(
+                &enroll.certificate_request_pem,
+                organization_uuid,
+                node_id,
+                requested_scope.as_str(),
+            )
+            .map_err(|_| error())?;
+        let consumed: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE node_join_tokens SET consumed_at = now() \
+             WHERE id = $1 AND consumed_at IS NULL AND expires_at > now() RETURNING id",
+        )
+        .bind(token_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        if consumed.is_none() {
+            let _ = tx.rollback().await;
+            return Err(error());
+        }
+        sqlx::query(
+            "INSERT INTO worker_nodes \
+             (id, organization_id, name, scope, project_id, owner_user_id, attestation_status, \
+              status, os, arch, supported_isolation_tiers, sandbox_runtimes, \
+              installed_agent_runtimes, labels, max_concurrency, cert_fingerprint) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'online', $8, $9, $10, $11, $12, $13, $14, $15)",
+        )
+        .bind(node_id)
+        .bind(organization_uuid)
+        .bind(enroll.name.trim())
+        .bind(requested_scope.as_str())
+        .bind(requested_project_id)
+        .bind(token_owner_user_id)
+        .bind(attestation.as_str())
+        .bind(&os)
+        .bind(&arch)
+        .bind(&tiers)
+        .bind(&sandbox_runtimes)
+        .bind(&installed_agent_runtimes)
+        .bind(sqlx::types::Json(&labels))
+        .bind(i32::try_from(enroll.max_concurrency).map_err(|_| error())?)
+        .bind(&issued.cert_fingerprint)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+
+        let tier_values = tiers
+            .iter()
+            .map(|tier| isolation_tier_from_str(tier).map(|value| value as i32))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Response::new(EnrollNodeResponse {
+            organization_id: organization_uuid.to_string(),
+            node_id: node_id.to_string(),
+            certificate_pem: issued.certificate_pem,
+            ca_chain_pem: issued.ca_chain_pem,
+            expires_at: Some(proto_timestamp(issued.expires_at)),
+            cert_fingerprint: issued.cert_fingerprint,
+            supported_isolation_tiers: tier_values,
+        }))
+    }
+
+    async fn renew_node_cert_impl(
+        &self,
+        node: &NodeIdentity,
+        request: RenewNodeCertRequest,
+    ) -> Result<RenewNodeCertResponse, Status> {
+        let issued = self
+            .ca
+            .issue_node_certificate(
+                &request.certificate_request_pem,
+                node.organization_id,
+                node.node_id,
+                &node.scope,
+            )
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        let organization_id = OrganizationId::from_uuid(node.organization_id)
+            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let mut tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let updated: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE worker_nodes SET cert_fingerprint = $1 \
+             WHERE id = $2 AND status <> 'revoked' RETURNING id",
+        )
+        .bind(&issued.cert_fingerprint)
+        .bind(node.node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        if updated.is_none() {
+            let _ = tx.rollback().await;
+            return Err(Status::unauthenticated("worker node is revoked or missing"));
+        }
+        tx.commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        Ok(RenewNodeCertResponse {
+            certificate_pem: issued.certificate_pem,
+            ca_chain_pem: issued.ca_chain_pem,
+            expires_at: Some(proto_timestamp(issued.expires_at)),
+            cert_fingerprint: issued.cert_fingerprint,
+        })
+    }
+
+    async fn heartbeat_node_impl(
+        &self,
+        node: &NodeIdentity,
+    ) -> Result<HeartbeatNodeResponse, Status> {
+        let organization_id = OrganizationId::from_uuid(node.organization_id)
+            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let mut tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let updated: Option<Uuid> = sqlx::query_scalar(
+            "UPDATE worker_nodes \
+             SET last_heartbeat_at = now(), \
+                 status = CASE WHEN status = 'revoked' THEN status ELSE 'online' END \
+             WHERE id = $1 RETURNING id",
+        )
+        .bind(node.node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        if updated.is_none() {
+            let _ = tx.rollback().await;
+            return Err(Status::unauthenticated("worker node not found"));
+        }
+        tx.commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let leader_epoch: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(epoch, 0) FROM leader_leases \
+             WHERE lease_name = 'control_plane_primary' AND lease_expires_at > now()",
+        )
+        .fetch_optional(self.iam.pools.app())
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?
+        .unwrap_or(0);
+        Ok(HeartbeatNodeResponse {
+            server_time: Some(proto_timestamp(Utc::now())),
+            leader_epoch,
+        })
+    }
+}
+
+struct ClaimCandidate {
+    run_id: Uuid,
+    organization_id: Uuid,
+    project_id: Uuid,
+    task_id: Uuid,
+    agent_id: Uuid,
+    triggered_by_organization_member_id: Uuid,
+    attempt: i32,
+    prev_fencing_token: i64,
+    next_fencing_token: i64,
+    selected_sandbox_runtime: String,
+    required_isolation_tier: String,
+    require_attested_sandbox: bool,
+    allowed_sandbox_runtimes: Vec<String>,
+    agent_runtime_kind: String,
+    required_labels: Value,
+    priority: i32,
+    claim_id: Uuid,
+}
+
+fn select_sandbox_runtime(
+    node_runtimes: &[String],
+    node_tiers: &[String],
+    required_tier: &str,
+    allowed: &[String],
+) -> Result<Option<String>, Status> {
+    let required = IsolationTier::parse(required_tier)
+        .map_err(|error| Status::internal(error.message().to_string()))?;
+    let mut candidates = Vec::new();
+    for runtime in node_runtimes {
+        let parsed = SandboxRuntime::parse(runtime)
+            .map_err(|error| Status::internal(error.message().to_string()))?;
+        let tier = parsed.isolation_tier();
+        if tier.rank() < required.rank() {
+            continue;
+        }
+        if !node_tiers.iter().any(|value| value == tier.as_str()) {
+            continue;
+        }
+        if !allowed.is_empty() && !allowed.iter().any(|value| value == runtime) {
+            continue;
+        }
+        candidates.push((tier.rank(), runtime.clone()));
+    }
+    candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+    Ok(candidates.into_iter().next().map(|(_, runtime)| runtime))
+}
+
+fn json_string_map(value: &Value) -> Result<HashMap<String, String>, Status> {
+    let Some(object) = value.as_object() else {
+        return Ok(HashMap::new());
+    };
+    let mut map = HashMap::new();
+    for (key, item) in object {
+        if let Some(text) = item.as_str() {
+            map.insert(key.clone(), text.to_string());
+        }
+    }
+    Ok(map)
+}
+
+impl WorkerGrpcService {
+    async fn claim_run_impl(&self, node: &NodeIdentity) -> Result<Option<ClaimedRun>, Status> {
+        let organization_id = OrganizationId::from_uuid(node.organization_id)
+            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let mut tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let node_row: Option<(Vec<String>, Vec<String>, i32)> = sqlx::query_as(
+            "SELECT sandbox_runtimes, supported_isolation_tiers, max_concurrency \
+             FROM worker_nodes WHERE id = $1 AND status = 'online' FOR UPDATE",
+        )
+        .bind(node.node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        let Some((node_runtimes, node_tiers, _max_concurrency)) = node_row else {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        };
+        let claim_id = Uuid::now_v7();
+        let row = sqlx::query(
+            "WITH active_cnt AS ( \
+                 SELECT ( \
+                     (SELECT count(*)::int FROM run_leases \
+                      WHERE organization_id = $1 AND node_id = $2) \
+                     + \
+                     (SELECT count(*)::int FROM run_queue \
+                      WHERE organization_id = $1 AND claiming_node_id = $2 AND status = 'claiming') \
+                 ) AS cnt \
+             ), \
+             next_run AS ( \
+                 SELECT q.run_id, q.organization_id, q.fencing_token, q.project_id, q.task_id, \
+                        q.agent_id, q.triggered_by_organization_member_id, q.attempt, \
+                        q.resume_count, q.required_isolation_tier, q.require_attested_sandbox, \
+                        q.allowed_sandbox_runtimes, q.agent_runtime_kind, q.required_labels, \
+                        q.priority \
+                 FROM run_queue q \
+                 CROSS JOIN active_cnt a \
+                 JOIN worker_nodes n ON n.id = $2 AND n.organization_id = q.organization_id \
+                 WHERE a.cnt < n.max_concurrency \
+                   AND q.organization_id = $1 \
+                   AND q.status = 'ready' \
+                   AND q.visible_at <= now() \
+                   AND q.required_scope = n.scope \
+                   AND (n.scope <> 'project_dedicated' OR q.project_id = n.project_id) \
+                   AND ( \
+                       n.scope <> 'personal_local' \
+                       OR EXISTS ( \
+                           SELECT 1 FROM organization_user_profiles p \
+                           JOIN organization_memberships m \
+                             ON m.organization_id = p.organization_id AND m.user_id = p.user_id \
+                           LEFT JOIN organization_membership_projects mp \
+                             ON mp.organization_id = p.organization_id \
+                            AND mp.user_id = p.user_id AND mp.project_id = q.project_id \
+                           WHERE p.organization_id = n.organization_id \
+                             AND p.user_id = n.owner_user_id \
+                             AND p.organization_member_id = q.triggered_by_organization_member_id \
+                             AND NOT p.is_erased \
+                             AND (m.role IN ('organization_owner', 'organization_admin') \
+                                  OR (m.role = 'member' \
+                                      AND mp.project_role IN ('project_admin', 'member'))) \
+                       ) \
+                   ) \
+                   AND (NOT q.require_attested_sandbox \
+                        OR n.attestation_status IN ('operator_managed', 'attested')) \
+                   AND (q.target_node_id IS NULL OR q.target_node_id = n.id) \
+                   AND q.agent_runtime_kind = ANY(n.installed_agent_runtimes) \
+                   AND EXISTS ( \
+                       SELECT 1 FROM unnest(n.sandbox_runtimes) AS r \
+                       WHERE isolation_tier_rank(runtime_isolation_tier(r)) \
+                               >= isolation_tier_rank(q.required_isolation_tier) \
+                         AND runtime_isolation_tier(r) = ANY(n.supported_isolation_tiers) \
+                         AND (cardinality(q.allowed_sandbox_runtimes) = 0 \
+                              OR r = ANY(q.allowed_sandbox_runtimes)) \
+                   ) \
+                   AND n.labels @> q.required_labels \
+                 ORDER BY q.priority DESC, q.created_at ASC \
+                 FOR UPDATE OF q SKIP LOCKED \
+                 LIMIT 1 \
+             ) \
+             UPDATE run_queue q \
+             SET status = 'claiming', claiming_node_id = $2, claim_id = $3, \
+                 claim_expires_at = now() + interval '15 seconds' \
+             FROM next_run nr \
+             WHERE q.run_id = nr.run_id AND q.organization_id = nr.organization_id \
+             RETURNING q.run_id, q.organization_id, q.project_id, q.task_id, q.agent_id, \
+                       q.triggered_by_organization_member_id, q.attempt, \
+                       q.fencing_token, q.required_isolation_tier, q.require_attested_sandbox, \
+                       q.allowed_sandbox_runtimes, q.agent_runtime_kind, q.required_labels, \
+                       q.priority",
+        )
+        .bind(node.organization_id)
+        .bind(node.node_id)
+        .bind(claim_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        let Some(row) = row else {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        };
+        let run_id: Uuid = row
+            .try_get("run_id")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let candidate_organization_id: Uuid = row
+            .try_get("organization_id")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let project_id: Uuid = row
+            .try_get("project_id")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let task_id: Uuid = row
+            .try_get("task_id")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let agent_id: Uuid = row
+            .try_get("agent_id")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let triggered_by_organization_member_id: Uuid = row
+            .try_get("triggered_by_organization_member_id")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let attempt: i32 = row
+            .try_get("attempt")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let prev_fencing_token: i64 = row
+            .try_get("fencing_token")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let required_isolation_tier: String = row
+            .try_get("required_isolation_tier")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let require_attested_sandbox: bool = row
+            .try_get("require_attested_sandbox")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let allowed_sandbox_runtimes: Vec<String> = row
+            .try_get("allowed_sandbox_runtimes")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let agent_runtime_kind: String = row
+            .try_get("agent_runtime_kind")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let required_labels: Value = row
+            .try_get("required_labels")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let priority: i32 = row
+            .try_get("priority")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let Some(selected_sandbox_runtime) = select_sandbox_runtime(
+            &node_runtimes,
+            &node_tiers,
+            &required_isolation_tier,
+            &allowed_sandbox_runtimes,
+        )?
+        else {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        };
+        tx.commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let next_fencing_token = prev_fencing_token
+            .checked_add(1)
+            .ok_or_else(|| Status::internal("fencing_token overflow"))?;
+        let candidate = ClaimCandidate {
+            run_id,
+            organization_id: candidate_organization_id,
+            project_id,
+            task_id,
+            agent_id,
+            triggered_by_organization_member_id,
+            attempt,
+            prev_fencing_token,
+            next_fencing_token,
+            selected_sandbox_runtime,
+            required_isolation_tier,
+            require_attested_sandbox,
+            allowed_sandbox_runtimes,
+            agent_runtime_kind,
+            required_labels,
+            priority,
+            claim_id,
+        };
+
+        let client = xtdb_client_for(self, node.organization_id).await?;
+        let domain_sql = format!(
+            "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'queued' AND fencing_token = {}::BIGINT), 'claim fencing mismatch'; \
+             UPDATE runs SET status = 'leased', assigned_node_id = {}, selected_sandbox_runtime = {}, fencing_token = {}::BIGINT WHERE _id = {};",
+            uuid_sql_literal(candidate.run_id),
+            candidate.prev_fencing_token,
+            uuid_sql_literal(node.node_id),
+            sql_literal(&candidate.selected_sandbox_runtime),
+            candidate.next_fencing_token,
+            uuid_sql_literal(candidate.run_id),
+        );
+        let payload = json!({
+            "run_id": candidate.run_id,
+            "organization_id": candidate.organization_id,
+            "node_id": node.node_id,
+            "fencing_token": candidate.next_fencing_token,
+            "selected_sandbox_runtime": candidate.selected_sandbox_runtime,
+            "attempt": candidate.attempt,
+        })
+        .to_string();
+        let domain_events = vec![DomainEventInput {
+            entity_type: "run".to_string(),
+            entity_id: candidate.run_id,
+            event_type: "run.leased".to_string(),
+            actor_type: WORKER_NODE_ACTOR.to_string(),
+            actor_id: Some(node.node_id),
+            payload_json: payload.clone(),
+        }];
+        let audit_events = vec![AuditEventInput {
+            actor_type: WORKER_NODE_ACTOR.to_string(),
+            actor_id: Some(node.node_id),
+            action: "run.claim".to_string(),
+            resource_type: "run".to_string(),
+            resource_id: Some(candidate.run_id),
+            decision: "allow".to_string(),
+            client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
+            metadata_json: payload,
+        }];
+        let xtdb_tx_id = match execute_domain_operation(
+            &client,
+            candidate.organization_id,
+            &domain_sql,
+            &domain_events,
+            &audit_events,
+        )
+        .await
+        {
+            Ok(tx_id) => tx_id,
+            Err(XtdbError::AssertConflict(_)) => {
+                let rows = client
+                    .query(
+                        "SELECT CAST(status AS VARCHAR) AS status FROM runs WHERE _id = $1::UUID",
+                        &[&candidate.run_id.to_string()],
+                    )
+                    .await
+                    .map_err(grpc_error_from_xtdb)?;
+                if let Some(row) = rows.first() {
+                    let status: String = row
+                        .try_get("status")
+                        .map_err(|error| Status::internal(error.to_string()))?;
+                    if matches!(
+                        status.as_str(),
+                        "waiting_human" | "succeeded" | "failed" | "cancelled" | "timed_out"
+                    ) {
+                        let mut cleanup = self
+                            .iam
+                            .pools
+                            .begin_tenant_tx(
+                                organization_id,
+                                TenantPrincipal::RunWorker,
+                                &self.iam.signer,
+                            )
+                            .await
+                            .map_err(|error| Status::unavailable(error.to_string()))?;
+                        let queue_status = match status.as_str() {
+                            "waiting_human" => "paused_waiting_human",
+                            _ => "completed",
+                        };
+                        sqlx::query(
+                            "UPDATE run_queue SET status = $3, claiming_node_id = NULL, \
+                             claim_id = NULL, claim_expires_at = NULL, human_wait_expires_at = NULL \
+                             WHERE organization_id = $1 AND run_id = $2 AND status = 'claiming' \
+                               AND claim_id = $4",
+                        )
+                        .bind(node.organization_id)
+                        .bind(candidate.run_id)
+                        .bind(queue_status)
+                        .bind(candidate.claim_id)
+                        .execute(&mut *cleanup)
+                        .await
+                        .map_err(|error| Status::unavailable(error.to_string()))?;
+                        let _ = cleanup.commit().await;
+                    }
+                }
+                return Ok(None);
+            }
+            Err(error) => return Err(grpc_error_from_xtdb(error)),
+        };
+
+        let mut lease_tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let lease_row: Option<(DateTime<Utc>,)> = sqlx::query_as(
+            "WITH finalized AS ( \
+                 UPDATE run_queue \
+                 SET status = 'leased', fencing_token = $5, \
+                     queue_version_tx_id = GREATEST(queue_version_tx_id, $6), \
+                     claiming_node_id = NULL, claim_id = NULL, claim_expires_at = NULL \
+                 WHERE organization_id = $1 AND run_id = $2 AND status = 'claiming' \
+                   AND claim_id = $3 AND claim_expires_at > now() \
+                 RETURNING run_id, organization_id, fencing_token \
+             ) \
+             INSERT INTO run_leases \
+             (run_id, organization_id, node_id, selected_sandbox_runtime, fencing_token, \
+              lease_expires_at, cancel_requested, heartbeat_at) \
+             SELECT f.run_id, f.organization_id, $4, $7, f.fencing_token, \
+                    now() + interval '25 seconds', false, now() \
+             FROM finalized f \
+             ON CONFLICT (run_id) DO UPDATE \
+             SET node_id = EXCLUDED.node_id, \
+                 selected_sandbox_runtime = EXCLUDED.selected_sandbox_runtime, \
+                 fencing_token = EXCLUDED.fencing_token, \
+                 lease_expires_at = EXCLUDED.lease_expires_at, \
+                 cancel_requested = false, \
+                 heartbeat_at = now() \
+             RETURNING lease_expires_at",
+        )
+        .bind(node.organization_id)
+        .bind(candidate.run_id)
+        .bind(candidate.claim_id)
+        .bind(node.node_id)
+        .bind(candidate.next_fencing_token)
+        .bind(xtdb_tx_id)
+        .bind(&candidate.selected_sandbox_runtime)
+        .fetch_optional(&mut *lease_tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        let Some((lease_expires_at,)) = lease_row else {
+            let _ = lease_tx.rollback().await;
+            return Ok(None);
+        };
+        lease_tx
+            .commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+
+        let (timeout_sec, permissions) = compute_run_jwt_inputs(
+            self,
+            candidate.organization_id,
+            candidate.project_id,
+            candidate.agent_id,
+            candidate.triggered_by_organization_member_id,
+        )
+        .await?;
+        let run_scoped_jwt = build_run_scoped_jwt(
+            self,
+            candidate.organization_id,
+            candidate.triggered_by_organization_member_id,
+            candidate.run_id,
+            candidate.next_fencing_token,
+            timeout_sec,
+            permissions,
+        )?;
+        let run = ClaimedRun {
+            run_id: candidate.run_id.to_string(),
+            organization_id: candidate.organization_id.to_string(),
+            project_id: candidate.project_id.to_string(),
+            task_id: candidate.task_id.to_string(),
+            agent_id: candidate.agent_id.to_string(),
+            triggered_by_organization_member_id: candidate
+                .triggered_by_organization_member_id
+                .to_string(),
+            attempt: u32::try_from(candidate.attempt)
+                .map_err(|_| Status::internal("run attempt overflow"))?,
+            fencing_token: u64::try_from(candidate.next_fencing_token)
+                .map_err(|_| Status::internal("negative fencing_token"))?,
+            selected_sandbox_runtime: sandbox_runtime_to_proto(&candidate.selected_sandbox_runtime)?
+                as i32,
+            required_isolation_tier: isolation_tier_from_str(&candidate.required_isolation_tier)?
+                as i32,
+            require_attested_sandbox: candidate.require_attested_sandbox,
+            allowed_sandbox_runtimes: candidate
+                .allowed_sandbox_runtimes
+                .iter()
+                .map(|runtime| sandbox_runtime_to_proto(runtime).map(|value| value as i32))
+                .collect::<Result<Vec<_>, _>>()?,
+            agent_runtime_kind: agent_runtime_to_proto(&candidate.agent_runtime_kind)? as i32,
+            required_labels: json_string_map(&candidate.required_labels)?,
+            priority: candidate.priority,
+            lease_expires_at: Some(proto_timestamp(lease_expires_at)),
+            run_scoped_jwt,
+            timeout_sec,
+        };
+        Ok(Some(run))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ManifestRecord {
+    organization_id: Uuid,
+    run_id: Uuid,
+    assigned_node_id: Option<Uuid>,
+    snapshot_system_time: DateTime<Utc>,
+    snapshot_tx_id: i64,
+    snapshot_valid_time: DateTime<Utc>,
+    task_version: i64,
+    agent_profile_version: i64,
+    skill_bundles_pinned_json: Value,
+    skills_lock_sha256: String,
+    agent_config_snapshot_s3_key: String,
+    agent_config_sha256: String,
+    required_isolation_tier: String,
+    selected_sandbox_runtime: String,
+    sandbox_attestation_status: String,
+    effective_sandbox_policy_s3_key: String,
+    sandbox_policy_sha256: String,
+    workspace_repositories_json: Value,
+    sandbox_image_digest: String,
+    memory_refs_json: Value,
+    secret_ids_bound: Value,
+    secret_names_bound: Value,
+    prompt_bundle_s3_key: String,
+    prompt_bundle_sha256: String,
+    prompt_bundle_size_bytes: i64,
+}
+
+fn manifest_column(row: &tokio_postgres::Row, column: &str) -> Result<String, Status> {
+    row.try_get::<_, String>(column)
+        .map_err(|error| Status::internal(format!("reading manifest column {column}: {error}")))
+}
+
+fn manifest_optional_column(
+    row: &tokio_postgres::Row,
+    column: &str,
+) -> Result<Option<String>, Status> {
+    row.try_get::<_, Option<String>>(column)
+        .map_err(|error| Status::internal(format!("reading manifest column {column}: {error}")))
+}
+
+fn parse_json_value(text: Option<String>, fallback: Value) -> Value {
+    match text {
+        Some(text) if !text.is_empty() && text != "null" => {
+            serde_json::from_str(&text).unwrap_or(fallback)
+        }
+        _ => fallback,
+    }
+}
+
+async fn read_manifest(
+    client: &XtdbClient,
+    run_id: Uuid,
+) -> Result<Option<ManifestRecord>, Status> {
+    let rows = client
+        .query(
+            "SELECT CAST(organization_id AS VARCHAR) AS organization_id, \
+             CAST(run_id AS VARCHAR) AS run_id, \
+             CAST(assigned_node_id AS VARCHAR) AS assigned_node_id, \
+             CAST(snapshot_system_time AS VARCHAR) AS snapshot_system_time, \
+             CAST(snapshot_tx_id AS BIGINT) AS snapshot_tx_id, \
+             CAST(snapshot_valid_time AS VARCHAR) AS snapshot_valid_time, \
+             CAST(task_version AS BIGINT) AS task_version, \
+             CAST(agent_profile_version AS BIGINT) AS agent_profile_version, \
+             CAST(skill_bundles_pinned_json AS VARCHAR) AS skill_bundles_pinned_json, \
+             CAST(skills_lock_sha256 AS VARCHAR) AS skills_lock_sha256, \
+             CAST(agent_config_snapshot_s3_key AS VARCHAR) AS agent_config_snapshot_s3_key, \
+             CAST(agent_config_sha256 AS VARCHAR) AS agent_config_sha256, \
+             CAST(required_isolation_tier AS VARCHAR) AS required_isolation_tier, \
+             CAST(selected_sandbox_runtime AS VARCHAR) AS selected_sandbox_runtime, \
+             CAST(sandbox_attestation_status AS VARCHAR) AS sandbox_attestation_status, \
+             CAST(effective_sandbox_policy_s3_key AS VARCHAR) AS effective_sandbox_policy_s3_key, \
+             CAST(sandbox_policy_sha256 AS VARCHAR) AS sandbox_policy_sha256, \
+             CAST(workspace_repositories_json AS VARCHAR) AS workspace_repositories_json, \
+             CAST(sandbox_image_digest AS VARCHAR) AS sandbox_image_digest, \
+             CAST(memory_refs_json AS VARCHAR) AS memory_refs_json, \
+             CAST(secret_ids_bound AS VARCHAR) AS secret_ids_bound, \
+             CAST(secret_names_bound AS VARCHAR) AS secret_names_bound, \
+             CAST(prompt_bundle_s3_key AS VARCHAR) AS prompt_bundle_s3_key, \
+             CAST(prompt_bundle_sha256 AS VARCHAR) AS prompt_bundle_sha256, \
+             CAST(prompt_bundle_size_bytes AS BIGINT) AS prompt_bundle_size_bytes \
+             FROM context_manifests WHERE _id = $1::UUID",
+            &[&run_id.to_string()],
+        )
+        .await
+        .map_err(grpc_error_from_xtdb)?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let parse_uuid = |column: &str| -> Result<Uuid, Status> {
+        Uuid::parse_str(&manifest_column(row, column)?)
+            .map_err(|_| Status::internal(format!("invalid manifest {column}")))
+    };
+    Ok(Some(ManifestRecord {
+        organization_id: parse_uuid("organization_id")?,
+        run_id: parse_uuid("run_id")?,
+        assigned_node_id: manifest_optional_column(row, "assigned_node_id")?
+            .map(|value| Uuid::parse_str(&value))
+            .transpose()
+            .map_err(|_| Status::internal("invalid manifest assigned_node_id"))?,
+        snapshot_system_time: parse_xtdb_timestamp(&manifest_column(row, "snapshot_system_time")?)?,
+        snapshot_tx_id: row
+            .try_get("snapshot_tx_id")
+            .map_err(|error| Status::internal(error.to_string()))?,
+        snapshot_valid_time: parse_xtdb_timestamp(&manifest_column(row, "snapshot_valid_time")?)?,
+        task_version: row
+            .try_get("task_version")
+            .map_err(|error| Status::internal(error.to_string()))?,
+        agent_profile_version: row
+            .try_get("agent_profile_version")
+            .map_err(|error| Status::internal(error.to_string()))?,
+        skill_bundles_pinned_json: parse_json_value(
+            manifest_optional_column(row, "skill_bundles_pinned_json")?,
+            json!([]),
+        ),
+        skills_lock_sha256: manifest_column(row, "skills_lock_sha256")?,
+        agent_config_snapshot_s3_key: manifest_column(row, "agent_config_snapshot_s3_key")?,
+        agent_config_sha256: manifest_column(row, "agent_config_sha256")?,
+        required_isolation_tier: manifest_column(row, "required_isolation_tier")?,
+        selected_sandbox_runtime: manifest_column(row, "selected_sandbox_runtime")?,
+        sandbox_attestation_status: manifest_column(row, "sandbox_attestation_status")?,
+        effective_sandbox_policy_s3_key: manifest_column(row, "effective_sandbox_policy_s3_key")?,
+        sandbox_policy_sha256: manifest_column(row, "sandbox_policy_sha256")?,
+        workspace_repositories_json: parse_json_value(
+            manifest_optional_column(row, "workspace_repositories_json")?,
+            json!([]),
+        ),
+        sandbox_image_digest: manifest_column(row, "sandbox_image_digest")?,
+        memory_refs_json: parse_json_value(
+            manifest_optional_column(row, "memory_refs_json")?,
+            json!([]),
+        ),
+        secret_ids_bound: parse_json_value(
+            manifest_optional_column(row, "secret_ids_bound")?,
+            json!([]),
+        ),
+        secret_names_bound: parse_json_value(
+            manifest_optional_column(row, "secret_names_bound")?,
+            json!([]),
+        ),
+        prompt_bundle_s3_key: manifest_column(row, "prompt_bundle_s3_key")?,
+        prompt_bundle_sha256: manifest_column(row, "prompt_bundle_sha256")?,
+        prompt_bundle_size_bytes: row
+            .try_get("prompt_bundle_size_bytes")
+            .map_err(|error| Status::internal(error.to_string()))?,
+    }))
+}
+
+fn manifest_strings(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn manifest_skill_bundles(value: &Value) -> Vec<worker_v1::SkillBundlePin> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let object = item.as_object()?;
+            Some(worker_v1::SkillBundlePin {
+                skill_bundle_id: object
+                    .get("skill_bundle_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                slug: object
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                version: object
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                bundle_s3_key: object
+                    .get("bundle_s3_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                bundle_sha256: object
+                    .get("bundle_sha256")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+fn manifest_workspace_repositories(value: &Value) -> Vec<worker_v1::WorkspaceRepository> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let object = item.as_object()?;
+            let repository_id = object
+                .get("repository_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let slug = object
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let mode = match object.get("mode").and_then(Value::as_str) {
+                Some("rw") => worker_v1::WorkspaceRepositoryMode::Rw as i32,
+                Some("ro") => worker_v1::WorkspaceRepositoryMode::Ro as i32,
+                _ => worker_v1::WorkspaceRepositoryMode::Unspecified as i32,
+            };
+            Some(worker_v1::WorkspaceRepository {
+                repository_id,
+                slug,
+                mode,
+                base_commit_sha: object
+                    .get("base_commit_sha")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                branch_repository_token: object
+                    .get("branch_repository_token")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            })
+        })
+        .collect()
+}
+
+fn manifest_branches(
+    manifest: &ManifestRecord,
+    task_id: Uuid,
+    attempt: i32,
+) -> Vec<worker_v1::WorkspaceBranch> {
+    let Some(items) = manifest.workspace_repositories_json.as_array() else {
+        return Vec::new();
+    };
+    let mut branches = Vec::new();
+    for item in items {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let mode = object
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if mode != "rw" {
+            continue;
+        }
+        let token = object
+            .get("branch_repository_token")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if token.is_empty() {
+            continue;
+        }
+        branches.push(worker_v1::WorkspaceBranch {
+            repository_id: object
+                .get("repository_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            slug: object
+                .get("slug")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            mode: worker_v1::WorkspaceRepositoryMode::Rw as i32,
+            branch_name: format!("agent/{task_id}/{}/{}/{}", manifest.run_id, attempt, token),
+        });
+    }
+    branches
+}
+
+fn manifest_to_proto(
+    manifest: &ManifestRecord,
+    attempt: i32,
+    resume_count: i32,
+) -> Result<RunInputManifest, Status> {
+    Ok(RunInputManifest {
+        run_id: manifest.run_id.to_string(),
+        organization_id: manifest.organization_id.to_string(),
+        assigned_node_id: manifest
+            .assigned_node_id
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        snapshot_system_time: Some(proto_timestamp(manifest.snapshot_system_time)),
+        snapshot_tx_id: manifest.snapshot_tx_id,
+        snapshot_valid_time: Some(proto_timestamp(manifest.snapshot_valid_time)),
+        task_version: u32::try_from(manifest.task_version)
+            .map_err(|_| Status::internal("manifest task_version overflow"))?,
+        agent_profile_version: u32::try_from(manifest.agent_profile_version)
+            .map_err(|_| Status::internal("manifest agent_profile_version overflow"))?,
+        skill_bundles_pinned: manifest_skill_bundles(&manifest.skill_bundles_pinned_json),
+        skills_lock_sha256: manifest.skills_lock_sha256.clone(),
+        agent_config_snapshot_s3_key: manifest.agent_config_snapshot_s3_key.clone(),
+        agent_config_sha256: manifest.agent_config_sha256.clone(),
+        required_isolation_tier: isolation_tier_from_str(&manifest.required_isolation_tier)? as i32,
+        selected_sandbox_runtime: sandbox_runtime_to_proto(&manifest.selected_sandbox_runtime)?
+            as i32,
+        sandbox_attestation_status: attestation_to_proto(&manifest.sandbox_attestation_status)?
+            as i32,
+        effective_sandbox_policy_s3_key: manifest.effective_sandbox_policy_s3_key.clone(),
+        sandbox_policy_sha256: manifest.sandbox_policy_sha256.clone(),
+        workspace_repositories: manifest_workspace_repositories(
+            &manifest.workspace_repositories_json,
+        ),
+        sandbox_image_digest: manifest.sandbox_image_digest.clone(),
+        memory_refs_json: serde_json::to_string(&manifest.memory_refs_json)
+            .map_err(|error| Status::internal(error.to_string()))?,
+        secret_ids_bound: manifest_strings(&manifest.secret_ids_bound),
+        secret_names_bound: manifest_strings(&manifest.secret_names_bound),
+        prompt_bundle_s3_key: manifest.prompt_bundle_s3_key.clone(),
+        prompt_bundle_sha256: manifest.prompt_bundle_sha256.clone(),
+        prompt_bundle_size_bytes: u64::try_from(manifest.prompt_bundle_size_bytes)
+            .map_err(|_| Status::internal("negative prompt_bundle_size_bytes"))?,
+        attempt: u32::try_from(attempt).map_err(|_| Status::internal("attempt overflow"))?,
+        resume_count: u32::try_from(resume_count)
+            .map_err(|_| Status::internal("resume_count overflow"))?,
+    })
+}
+
+impl WorkerGrpcService {
+    async fn append_reassignment_event(
+        &self,
+        organization_id: Uuid,
+        node: &NodeIdentity,
+        run: &AuthorizedRun,
+    ) -> Result<(), Status> {
+        let client = xtdb_client_for(self, organization_id).await?;
+        let event_id = Uuid::now_v7();
+        let payload = json!({
+            "previous_node_id": run.assigned_node_id,
+            "node_id": node.node_id,
+            "previous_selected_sandbox_runtime": run.selected_sandbox_runtime,
+            "selected_sandbox_runtime": run.selected_sandbox_runtime,
+        })
+        .to_string();
+        let domain_sql = format!(
+            "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'leased' AND fencing_token = {}::BIGINT), 'run_node_reassigned fencing mismatch'; \
+             INSERT INTO context_manifest_events RECORDS {{ _id: {}, organization_id: {}, run_id: {}, context_manifest_id: {}, event_kind: 'run_node_reassigned', payload_json: {} }};",
+            uuid_sql_literal(run.run_id),
+            run.fencing_token,
+            uuid_sql_literal(event_id),
+            uuid_sql_literal(organization_id),
+            uuid_sql_literal(run.run_id),
+            uuid_sql_literal(run.context_manifest_id.unwrap_or(run.run_id)),
+            sql_literal(&payload),
+        );
+        let domain_events = vec![DomainEventInput {
+            entity_type: "context_manifest_event".to_string(),
+            entity_id: event_id,
+            event_type: "context_manifest.run_node_reassigned".to_string(),
+            actor_type: WORKER_NODE_ACTOR.to_string(),
+            actor_id: Some(node.node_id),
+            payload_json: payload.clone(),
+        }];
+        let audit_events = vec![AuditEventInput {
+            actor_type: WORKER_NODE_ACTOR.to_string(),
+            actor_id: Some(node.node_id),
+            action: "context_manifest.run_node_reassigned".to_string(),
+            resource_type: "run".to_string(),
+            resource_id: Some(run.run_id),
+            decision: "allow".to_string(),
+            client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
+            metadata_json: payload,
+        }];
+        execute_domain_operation(
+            &client,
+            organization_id,
+            &domain_sql,
+            &domain_events,
+            &audit_events,
+        )
+        .await
+        .map_err(grpc_error_from_xtdb)?;
+        Ok(())
+    }
+
+    async fn pin_manifest_references(&self, organization_id: Uuid, run_id: Uuid, keys: &[String]) {
+        let Ok(Some((retention_days,))) =
+            sqlx::query_as::<_, (i32,)>("SELECT retention_days FROM organizations WHERE id = $1")
+                .bind(organization_id)
+                .fetch_optional(self.iam.pools.admin())
+                .await
+        else {
+            return;
+        };
+        let Ok(organization_core_id) = OrganizationId::from_uuid(organization_id) else {
+            return;
+        };
+        let Ok(mut pin_tx) = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_core_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+        else {
+            return;
+        };
+        let _ = sqlx::query(
+            "UPDATE s3_blob_references \
+             SET state = 'pinned', \
+                 pinned_until = COALESCE(pinned_until, now() + ($2::BIGINT * interval '1 day')), \
+                 pending_expires_at = NULL \
+             WHERE organization_id = $1 AND entity_type = 'context_manifest' \
+               AND entity_id = $3 AND s3_key = ANY($4) AND state = 'pending'",
+        )
+        .bind(organization_id)
+        .bind(i64::from(retention_days))
+        .bind(run_id)
+        .bind(keys)
+        .execute(&mut *pin_tx)
+        .await;
+        let _ = pin_tx.commit().await;
+    }
+
+    async fn prepare_run_context_impl(
+        &self,
+        node: &NodeIdentity,
+        request: PrepareRunContextRequest,
+    ) -> Result<PrepareRunContextResponse, Status> {
+        let run_id = Uuid::parse_str(&request.run_id)
+            .map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        if active.status != "leased" {
+            return Err(Status::failed_precondition(
+                "PrepareRunContext requires runs.status = 'leased'",
+            ));
+        }
+        let client = xtdb_client_for(self, node.organization_id).await?;
+        let (timeout_sec, permissions) = compute_run_jwt_inputs(
+            self,
+            node.organization_id,
+            active.project_id,
+            active.agent_id,
+            active.triggered_by_organization_member_id,
+        )
+        .await?;
+        let run_scoped_jwt = build_run_scoped_jwt(
+            self,
+            node.organization_id,
+            active.triggered_by_organization_member_id,
+            active.run_id,
+            active.fencing_token,
+            timeout_sec,
+            permissions,
+        )?;
+
+        if active.context_manifest_id.is_some() {
+            let manifest = read_manifest(&client, run_id).await?.ok_or_else(|| {
+                Status::internal("runs.context_manifest_id points to a missing manifest")
+            })?;
+            let selected_runtime = active
+                .selected_sandbox_runtime
+                .clone()
+                .unwrap_or_else(|| manifest.selected_sandbox_runtime.clone());
+            if manifest.assigned_node_id != Some(node.node_id)
+                || manifest.selected_sandbox_runtime != selected_runtime
+            {
+                self.append_reassignment_event(node.organization_id, node, &active)
+                    .await?;
+            }
+            let response_manifest =
+                manifest_to_proto(&manifest, active.attempt, active.resume_count)?;
+            let branches = manifest_branches(&manifest, active.task_id, active.attempt);
+            return Ok(PrepareRunContextResponse {
+                manifest: Some(response_manifest),
+                attempt: u32::try_from(active.attempt)
+                    .map_err(|_| Status::internal("attempt overflow"))?,
+                resume_count: u32::try_from(active.resume_count)
+                    .map_err(|_| Status::internal("resume_count overflow"))?,
+                branches,
+                selected_sandbox_runtime: sandbox_runtime_to_proto(&selected_runtime)? as i32,
+                run_scoped_jwt,
+            });
+        }
+
+        let snapshot_time_rows = client
+            .query("SELECT CAST(CURRENT_TIMESTAMP AS VARCHAR) AS xtdb_now", &[])
+            .await
+            .map_err(grpc_error_from_xtdb)?;
+        let snapshot_now_text = snapshot_time_rows
+            .first()
+            .ok_or_else(|| Status::internal("XTDB CURRENT_TIMESTAMP returned no rows"))?
+            .try_get::<_, String>("xtdb_now")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let snapshot_now = parse_xtdb_timestamp(&snapshot_now_text)?;
+        let tx_rows = client
+            .query(
+                "SELECT COALESCE(MAX(CAST(_id AS BIGINT)), -1) AS tx_id FROM xt.txs",
+                &[],
+            )
+            .await
+            .map_err(grpc_error_from_xtdb)?;
+        let snapshot_tx_id: i64 = tx_rows
+            .first()
+            .ok_or_else(|| Status::internal("xt.txs query returned no rows"))?
+            .try_get("tx_id")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let organization_id = OrganizationId::from_uuid(node.organization_id)
+            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let barrier = self
+            .iam
+            .watermark_gate
+            .check_read(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                snapshot_tx_id,
+                false,
+                self.iam.stale_read_timeout,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        if !matches!(barrier, crate::stale_read::StaleReadOutcome::Fresh { .. }) {
+            return Err(Status::unavailable(
+                "sync_watermarks barrier has not reached snapshot_tx_id",
+            ));
+        }
+
+        let blob_store = self.blob_store.as_ref().ok_or_else(|| {
+            Status::unavailable("blob store is not configured for PrepareRunContext")
+        })?;
+        let (layers, agent_snapshot, _project_policy_json, _agent_policy_json) =
+            load_policy_layers(
+                self,
+                &client,
+                node.organization_id,
+                active.project_id,
+                active.agent_id,
+            )
+            .await?;
+        let policy = effective_policy(&layers)?;
+        let task_rows = client
+            .query(
+                "SELECT CAST(title AS VARCHAR) AS title, \
+                 CAST(description_md AS VARCHAR) AS description_md, \
+                 CAST(version AS BIGINT) AS version \
+                 FROM tasks WHERE _id = $1::UUID",
+                &[&active.task_id.to_string()],
+            )
+            .await
+            .map_err(grpc_error_from_xtdb)?;
+        let task_row = task_rows
+            .first()
+            .ok_or_else(|| Status::not_found("task not found"))?;
+        let task_title: String = task_row
+            .try_get("title")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let task_description: Option<String> = task_row
+            .try_get("description_md")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let task_version: i64 = task_row
+            .try_get("version")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let agent_profile_version = agent_snapshot
+            .get("profile_version")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let skills_lock = agent_snapshot
+            .get("skills_lock_sha256")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| super::ca::sha256_hex(b"[]"));
+        let system_prompt_sha = agent_snapshot
+            .get("system_prompt_sha256")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let skills_refs = agent_snapshot
+            .get("skills_refs_json")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let workspace_repositories = agent_snapshot
+            .get("default_repositories_json")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let sandbox_image_digest = agent_snapshot
+            .get("sandbox_image")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| "sha256:unresolved".to_string());
+        let selector: xfeat_core::NodeSelector =
+            serde_json::from_str(&active.effective_node_selector_json).unwrap_or_default();
+        let required_isolation_tier = selector
+            .required_isolation_tier
+            .or_else(|| {
+                policy
+                    .isolation
+                    .as_ref()
+                    .and_then(|isolation| isolation.required_isolation_tier)
+            })
+            .unwrap_or(IsolationTier::Microvm);
+        let selected_sandbox_runtime = active
+            .selected_sandbox_runtime
+            .clone()
+            .ok_or_else(|| Status::failed_precondition("run has no selected_sandbox_runtime"))?;
+        let prompt_bundle = json!({
+            "run_id": run_id,
+            "organization_id": node.organization_id,
+            "task": {
+                "task_id": active.task_id,
+                "title": task_title,
+                "description_md": task_description,
+                "version": task_version,
+            },
+            "system_prompt_sha256": system_prompt_sha,
+            "skills_lock_sha256": skills_lock,
+            "skills_refs_json": skills_refs,
+        });
+        let prompt_bytes = serde_json::to_vec(&prompt_bundle)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let agent_config_bytes = serde_json::to_vec(&agent_snapshot)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let policy_bytes =
+            serde_json::to_vec(&policy).map_err(|error| Status::internal(error.to_string()))?;
+        let blob_context = BlobStoreContext {
+            organization_id,
+            principal: TenantPrincipal::RunWorker,
+        };
+        let prompt_blob = blob_store
+            .put_pending(
+                blob_context,
+                "context_manifest",
+                run_id,
+                &format!("manifests/{run_id}/prompt_bundle.json"),
+                &prompt_bytes,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let agent_blob = blob_store
+            .put_pending(
+                blob_context,
+                "context_manifest",
+                run_id,
+                &format!("manifests/{run_id}/agent_config.json"),
+                &agent_config_bytes,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let policy_blob = blob_store
+            .put_pending(
+                blob_context,
+                "context_manifest",
+                run_id,
+                &format!("manifests/{run_id}/effective_sandbox_policy.json"),
+                &policy_bytes,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let pinned_keys = vec![
+            prompt_blob.s3_key.clone(),
+            agent_blob.s3_key.clone(),
+            policy_blob.s3_key.clone(),
+        ];
+        let sandbox_attestation = SandboxAttestationStatus::parse(&node.attestation_status)
+            .map_err(|error| Status::internal(error.message().to_string()))?;
+        let workspace_json = serde_json::to_string(&workspace_repositories)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let skills_json = serde_json::to_string(&skills_refs)
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let required_tier = required_isolation_tier.as_str();
+        let snapshot_system_text = format_xtdb_timestamp(snapshot_now);
+        let snapshot_valid_text = format_xtdb_timestamp(snapshot_now);
+        let domain_sql = format!(
+            "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'leased' AND fencing_token = {}::BIGINT AND context_manifest_id IS NULL), 'prepare_run_context fencing mismatch'; \
+             ASSERT NOT EXISTS (SELECT 1 FROM context_manifests WHERE _id = {}), 'context_manifest already exists'; \
+             INSERT INTO context_manifests RECORDS {{ \
+               _id: {}, organization_id: {}, run_id: {}, assigned_node_id: {}, \
+               snapshot_system_time: TIMESTAMP {}, snapshot_tx_id: {}::BIGINT, \
+               snapshot_valid_time: TIMESTAMP {}, task_version: {}::BIGINT, \
+               agent_profile_version: {}::BIGINT, skill_bundles_pinned_json: {}, \
+               skills_lock_sha256: {}, agent_config_snapshot_s3_key: {}, \
+               agent_config_sha256: {}, required_isolation_tier: {}, \
+               selected_sandbox_runtime: {}, sandbox_attestation_status: {}, \
+               effective_sandbox_policy_s3_key: {}, sandbox_policy_sha256: {}, \
+               workspace_repositories_json: {}, sandbox_image_digest: {}, \
+               memory_refs_json: '[]', secret_ids_bound: '[]', secret_names_bound: '[]', \
+               prompt_bundle_s3_key: {}, prompt_bundle_sha256: {}, \
+               prompt_bundle_size_bytes: {}::BIGINT }}; \
+             UPDATE runs SET context_manifest_id = {}, snapshot_system_time = TIMESTAMP {}, \
+               snapshot_valid_time = TIMESTAMP {}, snapshot_tx_id = {}::BIGINT WHERE _id = {};",
+            uuid_sql_literal(run_id),
+            active.fencing_token,
+            uuid_sql_literal(run_id),
+            uuid_sql_literal(run_id),
+            uuid_sql_literal(node.organization_id),
+            uuid_sql_literal(run_id),
+            uuid_sql_literal(node.node_id),
+            sql_literal(&snapshot_system_text),
+            snapshot_tx_id,
+            sql_literal(&snapshot_valid_text),
+            task_version,
+            agent_profile_version,
+            sql_literal(&skills_json),
+            sql_literal(&skills_lock),
+            sql_literal(&agent_blob.s3_key),
+            sql_literal(&agent_blob.sha256_hex),
+            sql_literal(required_tier),
+            sql_literal(&selected_sandbox_runtime),
+            sql_literal(sandbox_attestation.as_str()),
+            sql_literal(&policy_blob.s3_key),
+            sql_literal(&policy_blob.sha256_hex),
+            sql_literal(&workspace_json),
+            sql_literal(&sandbox_image_digest),
+            sql_literal(&prompt_blob.s3_key),
+            sql_literal(&prompt_blob.sha256_hex),
+            prompt_blob.size_bytes,
+            uuid_sql_literal(run_id),
+            sql_literal(&snapshot_system_text),
+            sql_literal(&snapshot_valid_text),
+            snapshot_tx_id,
+            uuid_sql_literal(run_id),
+        );
+        let payload = json!({
+            "run_id": run_id,
+            "snapshot_system_time": snapshot_system_text,
+            "snapshot_valid_time": snapshot_valid_text,
+            "snapshot_tx_id": snapshot_tx_id,
+            "s3_keys": pinned_keys,
+            "selected_sandbox_runtime": selected_sandbox_runtime,
+        })
+        .to_string();
+        let domain_events = vec![DomainEventInput {
+            entity_type: "context_manifest".to_string(),
+            entity_id: run_id,
+            event_type: "context_manifest.created".to_string(),
+            actor_type: WORKER_NODE_ACTOR.to_string(),
+            actor_id: Some(node.node_id),
+            payload_json: payload.clone(),
+        }];
+        let audit_events = vec![AuditEventInput {
+            actor_type: WORKER_NODE_ACTOR.to_string(),
+            actor_id: Some(node.node_id),
+            action: "context_manifest.create".to_string(),
+            resource_type: "context_manifest".to_string(),
+            resource_id: Some(run_id),
+            decision: "allow".to_string(),
+            client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
+            metadata_json: payload,
+        }];
+        match execute_domain_operation(
+            &client,
+            node.organization_id,
+            &domain_sql,
+            &domain_events,
+            &audit_events,
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(XtdbError::AssertConflict(_)) => {
+                let rows = client
+                    .query(
+                        "SELECT CAST(context_manifest_id AS VARCHAR) AS context_manifest_id FROM runs WHERE _id = $1::UUID",
+                        &[&run_id.to_string()],
+                    )
+                    .await
+                    .map_err(grpc_error_from_xtdb)?;
+                let manifest_id = rows.first().and_then(|row| {
+                    row.try_get::<_, Option<String>>("context_manifest_id")
+                        .ok()
+                        .flatten()
+                });
+                if manifest_id.is_none() {
+                    return Err(Status::failed_precondition(
+                        "PrepareRunContext conflict: run is no longer leased with this fencing_token",
+                    ));
+                }
+                let manifest = read_manifest(&client, run_id)
+                    .await?
+                    .ok_or_else(|| Status::internal("context_manifest missing after conflict"))?;
+                let selected_runtime = active
+                    .selected_sandbox_runtime
+                    .clone()
+                    .unwrap_or_else(|| manifest.selected_sandbox_runtime.clone());
+                let response_manifest =
+                    manifest_to_proto(&manifest, active.attempt, active.resume_count)?;
+                let branches = manifest_branches(&manifest, active.task_id, active.attempt);
+                return Ok(PrepareRunContextResponse {
+                    manifest: Some(response_manifest),
+                    attempt: u32::try_from(active.attempt)
+                        .map_err(|_| Status::internal("attempt overflow"))?,
+                    resume_count: u32::try_from(active.resume_count)
+                        .map_err(|_| Status::internal("resume_count overflow"))?,
+                    branches,
+                    selected_sandbox_runtime: sandbox_runtime_to_proto(&selected_runtime)? as i32,
+                    run_scoped_jwt,
+                });
+            }
+            Err(error) => return Err(grpc_error_from_xtdb(error)),
+        }
+
+        // Fast-path two-phase pin; the Projector completes it on PG failure.
+        self.pin_manifest_references(node.organization_id, run_id, &pinned_keys)
+            .await;
+
+        let manifest = ManifestRecord {
+            organization_id: node.organization_id,
+            run_id,
+            assigned_node_id: Some(node.node_id),
+            snapshot_system_time: snapshot_now,
+            snapshot_tx_id,
+            snapshot_valid_time: snapshot_now,
+            task_version,
+            agent_profile_version,
+            skill_bundles_pinned_json: skills_refs.clone(),
+            skills_lock_sha256: skills_lock,
+            agent_config_snapshot_s3_key: agent_blob.s3_key,
+            agent_config_sha256: agent_blob.sha256_hex,
+            required_isolation_tier: required_tier.to_string(),
+            selected_sandbox_runtime: selected_sandbox_runtime.clone(),
+            sandbox_attestation_status: sandbox_attestation.as_str().to_string(),
+            effective_sandbox_policy_s3_key: policy_blob.s3_key,
+            sandbox_policy_sha256: policy_blob.sha256_hex,
+            workspace_repositories_json: workspace_repositories,
+            sandbox_image_digest,
+            memory_refs_json: json!([]),
+            secret_ids_bound: json!([]),
+            secret_names_bound: json!([]),
+            prompt_bundle_s3_key: prompt_blob.s3_key,
+            prompt_bundle_sha256: prompt_blob.sha256_hex,
+            prompt_bundle_size_bytes: prompt_blob.size_bytes,
+        };
+        let response_manifest = manifest_to_proto(&manifest, active.attempt, active.resume_count)?;
+        let branches = manifest_branches(&manifest, active.task_id, active.attempt);
+        Ok(PrepareRunContextResponse {
+            manifest: Some(response_manifest),
+            attempt: u32::try_from(active.attempt)
+                .map_err(|_| Status::internal("attempt overflow"))?,
+            resume_count: u32::try_from(active.resume_count)
+                .map_err(|_| Status::internal("resume_count overflow"))?,
+            branches,
+            selected_sandbox_runtime: sandbox_runtime_to_proto(&selected_sandbox_runtime)? as i32,
+            run_scoped_jwt,
+        })
+    }
+}
+
+impl WorkerGrpcService {
+    async fn report_run_transition_impl(
+        &self,
+        node: &NodeIdentity,
+        request: ReportRunTransitionRequest,
+    ) -> Result<ReportRunTransitionResponse, Status> {
+        let run_id = Uuid::parse_str(&request.run_id)
+            .map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let transition_id = Uuid::parse_str(&request.transition_id)
+            .map_err(|_| protocol_error("transition_id must be a UUID"))?;
+        let expected_from =
+            run_status_from_proto(request.expected_from_status, "expected_from_status")?;
+        let to_status = run_status_from_proto(request.to_status, "to_status")?;
+        expected_from
+            .transition_to(to_status)
+            .map_err(|error| Status::failed_precondition(error.message().to_string()))?;
+        let client = xtdb_client_for(self, node.organization_id).await?;
+        let journal_id = format!("{run_id}:{transition_id}");
+        let journal_rows = client
+            .query(
+                "SELECT CAST(from_status AS VARCHAR) AS from_status, \
+                 CAST(to_status AS VARCHAR) AS to_status, \
+                 CAST(resulting_fencing_token AS BIGINT) AS resulting_fencing_token \
+                 FROM run_transitions WHERE _id = $1::VARCHAR",
+                &[&journal_id],
+            )
+            .await
+            .map_err(grpc_error_from_xtdb)?;
+        if let Some(row) = journal_rows.first() {
+            let stored_to: String = row
+                .try_get("to_status")
+                .map_err(|error| Status::internal(error.to_string()))?;
+            let resulting_fencing_token: i64 = row
+                .try_get("resulting_fencing_token")
+                .map_err(|error| Status::internal(error.to_string()))?;
+            return Ok(ReportRunTransitionResponse {
+                run_id: run_id.to_string(),
+                transition_id: transition_id.to_string(),
+                status: run_status_to_proto(&stored_to)? as i32,
+                fencing_token: u64::try_from(resulting_fencing_token)
+                    .map_err(|_| Status::internal("negative fencing_token"))?,
+                replayed: true,
+            });
+        }
+        let active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        if active.status != expected_from.as_str() {
+            return Err(Status::failed_precondition(format!(
+                "runs.status is '{}', expected '{expected_from}'",
+                active.status
+            )));
+        }
+        let releasing = matches!(
+            to_status,
+            RunStatus::WaitingHuman
+                | RunStatus::Queued
+                | RunStatus::Succeeded
+                | RunStatus::Failed
+                | RunStatus::Cancelled
+                | RunStatus::TimedOut
+        );
+        let resulting_fencing_token = if releasing {
+            active
+                .fencing_token
+                .checked_add(1)
+                .ok_or_else(|| Status::internal("fencing_token overflow"))?
+        } else {
+            active.fencing_token
+        };
+        let response_json = json!({
+            "run_id": run_id,
+            "transition_id": transition_id,
+            "status": to_status.as_str(),
+            "fencing_token": resulting_fencing_token,
+        })
+        .to_string();
+        let payload = json!({
+            "run_id": run_id,
+            "transition_id": transition_id,
+            "from_status": expected_from.as_str(),
+            "to_status": to_status.as_str(),
+            "fencing_token": resulting_fencing_token,
+            "exit_code": request.exit_code,
+            "error_summary": request.error_summary,
+        })
+        .to_string();
+        let transition_request = RunTransitionRequest {
+            organization_id: node.organization_id,
+            actor_organization_member_id: active.triggered_by_organization_member_id,
+            client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
+            run_id,
+            transition_id,
+            expected_from_status: expected_from.as_str().to_string(),
+            to_status: to_status.as_str().to_string(),
+            worker_fencing_token: active.fencing_token,
+            resulting_fencing_token,
+            response_json,
+            domain_event_type: format!("run.{}", to_status.as_str()),
+            payload_json: payload,
+            audit_action: format!("run.transition.{}", to_status.as_str()),
+        };
+        let outcome = record_run_transition(&client, &transition_request)
+            .await
+            .map_err(grpc_error_from_xtdb)?;
+        if !outcome.replay {
+            let organization_id = OrganizationId::from_uuid(node.organization_id)
+                .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+            let mut tx = self
+                .iam
+                .pools
+                .begin_tenant_tx(
+                    organization_id,
+                    TenantPrincipal::RunWorker,
+                    &self.iam.signer,
+                )
+                .await
+                .map_err(|error| Status::unavailable(error.to_string()))?;
+            let queue_status = status_to_queue_status(&outcome.to_status);
+            sqlx::query(
+                "UPDATE run_queue SET status = $3, fencing_token = $4, \
+                 queue_version_tx_id = GREATEST(queue_version_tx_id, $5) \
+                 WHERE organization_id = $1 AND run_id = $2",
+            )
+            .bind(node.organization_id)
+            .bind(run_id)
+            .bind(queue_status)
+            .bind(outcome.resulting_fencing_token)
+            .bind(outcome.tx_id.unwrap_or(0))
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+            if releasing {
+                sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
+                    .bind(node.organization_id)
+                    .bind(run_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|error| Status::unavailable(error.to_string()))?;
+            }
+            tx.commit()
+                .await
+                .map_err(|error| Status::unavailable(error.to_string()))?;
+        }
+        let status_proto = run_status_to_proto(&outcome.to_status)?;
+        Ok(ReportRunTransitionResponse {
+            run_id: run_id.to_string(),
+            transition_id: transition_id.to_string(),
+            status: status_proto as i32,
+            fencing_token: u64::try_from(outcome.resulting_fencing_token)
+                .map_err(|_| Status::internal("negative fencing_token"))?,
+            replayed: outcome.replay,
+        })
+    }
+
+    async fn extend_lease_impl(
+        &self,
+        node: &NodeIdentity,
+        request: ExtendLeaseRequest,
+    ) -> Result<ExtendLeaseResponse, Status> {
+        let run_id = Uuid::parse_str(&request.run_id)
+            .map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let _active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        let organization_id = OrganizationId::from_uuid(node.organization_id)
+            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let mut tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let row: Option<(DateTime<Utc>, bool)> = sqlx::query_as(
+            "UPDATE run_leases \
+             SET lease_expires_at = now() + interval '25 seconds', heartbeat_at = now() \
+             WHERE organization_id = $1 AND run_id = $2 AND node_id = $3 \
+               AND lease_expires_at > now() \
+             RETURNING lease_expires_at, cancel_requested",
+        )
+        .bind(node.organization_id)
+        .bind(run_id)
+        .bind(node.node_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        let Some((lease_expires_at, cancel_requested)) = row else {
+            let _ = tx.rollback().await;
+            return Err(Status::failed_precondition(
+                "active run_leases row for this run/node is required",
+            ));
+        };
+        tx.commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        Ok(ExtendLeaseResponse {
+            lease_expires_at: Some(proto_timestamp(lease_expires_at)),
+            cancel_requested,
+        })
+    }
+
+    async fn commit_usage_impl(
+        &self,
+        node: &NodeIdentity,
+        request: CommitUsageRequest,
+    ) -> Result<CommitUsageResponse, Status> {
+        let run_id = Uuid::parse_str(&request.run_id)
+            .map_err(|_| protocol_error("run_id must be a UUID"))?;
+        if request.request_id.trim().is_empty() {
+            return Err(protocol_error("attempt and request_id are required"));
+        }
+        let attempt =
+            i32::try_from(request.attempt).map_err(|_| protocol_error("attempt overflow"))?;
+        let actual_usd = request.actual_usd.trim().to_string();
+        if actual_usd.is_empty()
+            || !actual_usd
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '.')
+        {
+            return Err(protocol_error("actual_usd must be a non-negative decimal"));
+        }
+        let presented_fencing = i64::try_from(request.fencing_token)
+            .map_err(|_| protocol_error("fencing_token overflow"))?;
+        let organization_id = OrganizationId::from_uuid(node.organization_id)
+            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let mut tx = self
+            .iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let row = sqlx::query(
+            "SELECT id, CAST(fencing_token AS BIGINT) AS fencing_token, \
+             CAST(status AS VARCHAR) AS status, CAST(actual_usd AS VARCHAR) AS actual_usd, \
+             CAST(reserved_usd AS VARCHAR) AS reserved_usd, reserved_budget_ids \
+             FROM usage_events \
+             WHERE organization_id = $1 AND run_id = $2 AND attempt = $3 AND request_id = $4 \
+             FOR UPDATE",
+        )
+        .bind(node.organization_id)
+        .bind(run_id)
+        .bind(attempt)
+        .bind(&request.request_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        let Some(row) = row else {
+            let _ = tx.rollback().await;
+            return Err(Status::not_found("usage reservation not found"));
+        };
+        let usage_event_id: Uuid = row
+            .try_get("id")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let stored_fencing: i64 = row
+            .try_get("fencing_token")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let stored_status: String = row
+            .try_get("status")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let stored_actual_usd: String = row
+            .try_get("actual_usd")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let reserved_usd: String = row
+            .try_get("reserved_usd")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let reserved_budget_ids: Vec<Uuid> = row
+            .try_get("reserved_budget_ids")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        if stored_fencing != presented_fencing {
+            let _ = tx.rollback().await;
+            return Err(Status::failed_precondition(
+                "fencing_token does not match the stored usage reservation",
+            ));
+        }
+        let (status_value, response_actual, proto_status) = match stored_status.as_str() {
+            "committed" => (
+                "committed",
+                stored_actual_usd.clone(),
+                worker_v1::UsageEventStatus::Committed,
+            ),
+            "committed_late" => (
+                "committed_late",
+                stored_actual_usd.clone(),
+                worker_v1::UsageEventStatus::CommittedLate,
+            ),
+            "reserved" | "released" => {
+                let late = stored_status == "released";
+                let new_status = if late { "committed_late" } else { "committed" };
+                let proto = if late {
+                    worker_v1::UsageEventStatus::CommittedLate
+                } else {
+                    worker_v1::UsageEventStatus::Committed
+                };
+                sqlx::query(
+                    "UPDATE usage_events \
+                     SET status = $2, actual_usd = $3::NUMERIC, input_tokens = $4, \
+                         output_tokens = $5, turns = $6 \
+                     WHERE id = $1",
+                )
+                .bind(usage_event_id)
+                .bind(new_status)
+                .bind(&actual_usd)
+                .bind(
+                    i64::try_from(request.input_tokens)
+                        .map_err(|_| protocol_error("input_tokens overflow"))?,
+                )
+                .bind(
+                    i64::try_from(request.output_tokens)
+                        .map_err(|_| protocol_error("output_tokens overflow"))?,
+                )
+                .bind(i64::from(request.turns))
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| {
+                    if error
+                        .as_database_error()
+                        .and_then(|database_error| database_error.code())
+                        .as_deref()
+                        == Some("22P02")
+                    {
+                        Status::invalid_argument("actual_usd is not a valid numeric value")
+                    } else {
+                        Status::unavailable(error.to_string())
+                    }
+                })?;
+                if late {
+                    sqlx::query(
+                        "UPDATE budgets \
+                         SET spent_usd = spent_usd + $2::NUMERIC, \
+                             spent_tokens = spent_tokens + $3, \
+                             spent_turns = spent_turns + $4, \
+                             updated_at = now() \
+                         WHERE organization_id = $1 AND id = ANY($5)",
+                    )
+                    .bind(node.organization_id)
+                    .bind(&actual_usd)
+                    .bind(
+                        i64::try_from(request.input_tokens).unwrap_or(0)
+                            + i64::try_from(request.output_tokens).unwrap_or(0),
+                    )
+                    .bind(i64::from(request.turns))
+                    .bind(&reserved_budget_ids)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|error| Status::unavailable(error.to_string()))?;
+                } else {
+                    sqlx::query(
+                        "UPDATE budgets \
+                         SET reserved_usd = GREATEST(reserved_usd - $2::NUMERIC, 0), \
+                             spent_usd = spent_usd + $3::NUMERIC, \
+                             spent_tokens = spent_tokens + $4, \
+                             spent_turns = spent_turns + $5, \
+                             updated_at = now() \
+                         WHERE organization_id = $1 AND id = ANY($6)",
+                    )
+                    .bind(node.organization_id)
+                    .bind(&reserved_usd)
+                    .bind(&actual_usd)
+                    .bind(
+                        i64::try_from(request.input_tokens).unwrap_or(0)
+                            + i64::try_from(request.output_tokens).unwrap_or(0),
+                    )
+                    .bind(i64::from(request.turns))
+                    .bind(&reserved_budget_ids)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|error| Status::unavailable(error.to_string()))?;
+                }
+                (new_status, actual_usd.clone(), proto)
+            }
+            other => {
+                let _ = tx.rollback().await;
+                return Err(Status::failed_precondition(format!(
+                    "usage event cannot be committed from status '{other}'"
+                )));
+            }
+        };
+        let _ = status_value;
+        tx.commit()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        Ok(CommitUsageResponse {
+            usage_event_id: usage_event_id.to_string(),
+            status: proto_status as i32,
+            actual_usd: response_actual,
+            fencing_token: u64::try_from(stored_fencing)
+                .map_err(|_| Status::internal("negative fencing_token"))?,
+        })
+    }
+
+    async fn require_active_skeleton(
+        &self,
+        node: &NodeIdentity,
+        run_id: &str,
+        fencing_token: u64,
+        rpc: &str,
+    ) -> Result<(), Status> {
+        let run_id =
+            Uuid::parse_str(run_id).map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let _ = authorize_active_run(self, node, run_id, fencing_token).await?;
+        Err(Status::unimplemented(format!(
+            "{rpc} is a v0.1 skeleton after active-run fencing check"
+        )))
+    }
+}
+
+fn status_to_queue_status(status: &str) -> &'static str {
+    match status {
+        "queued" => "ready",
+        "leased" | "running" => "leased",
+        "waiting_human" => "paused_waiting_human",
+        "succeeded" | "failed" | "cancelled" => "completed",
+        "timed_out" => "completed",
+        _ => "completed",
+    }
+}
+
+type BoxStream = Pin<Box<dyn Stream<Item = Result<StreamRunIoResponse, Status>> + Send + 'static>>;
+
+#[tonic::async_trait]
+impl WorkerService for WorkerGrpcService {
+    async fn enroll_node(
+        &self,
+        request: Request<EnrollNodeRequest>,
+    ) -> Result<Response<EnrollNodeResponse>, Status> {
+        self.enroll_node_impl(request).await
+    }
+
+    async fn renew_node_cert(
+        &self,
+        request: Request<RenewNodeCertRequest>,
+    ) -> Result<Response<RenewNodeCertResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        Ok(Response::new(self.renew_node_cert_impl(&node, body).await?))
+    }
+
+    async fn heartbeat_node(
+        &self,
+        request: Request<HeartbeatNodeRequest>,
+    ) -> Result<Response<HeartbeatNodeResponse>, Status> {
+        let node = require_node(&request)?;
+        let _ = request.into_inner();
+        Ok(Response::new(self.heartbeat_node_impl(&node).await?))
+    }
+
+    async fn claim_run(
+        &self,
+        request: Request<ClaimRunRequest>,
+    ) -> Result<Response<ClaimRunResponse>, Status> {
+        let node = require_node(&request)?;
+        let _ = request.into_inner();
+        let run = self.claim_run_impl(&node).await?;
+        Ok(Response::new(ClaimRunResponse { run }))
+    }
+
+    async fn prepare_run_context(
+        &self,
+        request: Request<PrepareRunContextRequest>,
+    ) -> Result<Response<PrepareRunContextResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        Ok(Response::new(
+            self.prepare_run_context_impl(&node, body).await?,
+        ))
+    }
+
+    async fn register_workspace_base_bundle(
+        &self,
+        request: Request<RegisterWorkspaceBaseBundleRequest>,
+    ) -> Result<Response<RegisterWorkspaceBaseBundleResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        self.require_active_skeleton(
+            &node,
+            &body.run_id,
+            body.fencing_token,
+            "RegisterWorkspaceBaseBundle",
+        )
+        .await?;
+        Err(Status::unimplemented("RegisterWorkspaceBaseBundle"))
+    }
+
+    async fn extend_lease(
+        &self,
+        request: Request<ExtendLeaseRequest>,
+    ) -> Result<Response<ExtendLeaseResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        Ok(Response::new(self.extend_lease_impl(&node, body).await?))
+    }
+
+    async fn pause_run_for_human(
+        &self,
+        request: Request<worker_v1::PauseRunForHumanRequest>,
+    ) -> Result<Response<worker_v1::PauseRunForHumanResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        self.require_active_skeleton(&node, &body.run_id, body.fencing_token, "PauseRunForHuman")
+            .await?;
+        Err(Status::unimplemented("PauseRunForHuman"))
+    }
+
+    async fn report_run_transition(
+        &self,
+        request: Request<ReportRunTransitionRequest>,
+    ) -> Result<Response<ReportRunTransitionResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        Ok(Response::new(
+            self.report_run_transition_impl(&node, body).await?,
+        ))
+    }
+
+    async fn reserve_budget(
+        &self,
+        request: Request<worker_v1::ReserveBudgetRequest>,
+    ) -> Result<Response<worker_v1::ReserveBudgetResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        self.require_active_skeleton(&node, &body.run_id, body.fencing_token, "ReserveBudget")
+            .await?;
+        Err(Status::unimplemented("ReserveBudget"))
+    }
+
+    async fn extend_budget_reservation(
+        &self,
+        request: Request<worker_v1::ExtendBudgetReservationRequest>,
+    ) -> Result<Response<worker_v1::ExtendBudgetReservationResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        self.require_active_skeleton(
+            &node,
+            &body.run_id,
+            body.fencing_token,
+            "ExtendBudgetReservation",
+        )
+        .await?;
+        Err(Status::unimplemented("ExtendBudgetReservation"))
+    }
+
+    async fn commit_usage(
+        &self,
+        request: Request<CommitUsageRequest>,
+    ) -> Result<Response<CommitUsageResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        Ok(Response::new(self.commit_usage_impl(&node, body).await?))
+    }
+
+    async fn fetch_run_secrets(
+        &self,
+        request: Request<worker_v1::FetchRunSecretsRequest>,
+    ) -> Result<Response<worker_v1::FetchRunSecretsResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        self.require_active_skeleton(&node, &body.run_id, body.fencing_token, "FetchRunSecrets")
+            .await?;
+        Err(Status::unimplemented("FetchRunSecrets"))
+    }
+
+    async fn get_artifact_upload_url(
+        &self,
+        request: Request<worker_v1::GetArtifactUploadUrlRequest>,
+    ) -> Result<Response<worker_v1::GetArtifactUploadUrlResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        self.require_active_skeleton(
+            &node,
+            &body.run_id,
+            body.fencing_token,
+            "GetArtifactUploadUrl",
+        )
+        .await?;
+        Err(Status::unimplemented("GetArtifactUploadUrl"))
+    }
+
+    async fn upload_artifact_chunk(
+        &self,
+        request: Request<worker_v1::UploadArtifactChunkRequest>,
+    ) -> Result<Response<worker_v1::UploadArtifactChunkResponse>, Status> {
+        let node = require_node(&request)?;
+        let body = request.into_inner();
+        self.require_active_skeleton(
+            &node,
+            &body.run_id,
+            body.fencing_token,
+            "UploadArtifactChunk",
+        )
+        .await?;
+        Err(Status::unimplemented("UploadArtifactChunk"))
+    }
+
+    type StreamRunIOStream = BoxStream;
+
+    async fn stream_run_io(
+        &self,
+        request: Request<tonic::Streaming<StreamRunIoRequest>>,
+    ) -> Result<Response<Self::StreamRunIOStream>, Status> {
+        let node = require_node(&request)?;
+        let mut stream = request.into_inner();
+        let Some(first) = stream.message().await? else {
+            return Err(Status::invalid_argument(
+                "StreamRunIO must begin with RunIoOpen",
+            ));
+        };
+        match first.body {
+            Some(worker_v1::stream_run_io_request::Body::Open(open)) => {
+                self.require_active_skeleton(
+                    &node,
+                    &open.run_id,
+                    open.fencing_token,
+                    "StreamRunIO",
+                )
+                .await?;
+            }
+            _ => {
+                return Err(Status::invalid_argument(
+                    "StreamRunIO must begin with RunIoOpen",
+                ));
+            }
+        }
+        Err(Status::unimplemented("StreamRunIO"))
+    }
+}
