@@ -7,8 +7,11 @@ lockfile_platforms = ["macos-arm64", "linux-x64", "linux-arm64", "windows-x64"]
 # Stable toolchain pinned in rust-toolchain.toml; components and targets are declared here so `mise install` provides them in CI. nightly is used only for xfeat-web WASM.
 rust = [
   { version = "1.100.1", components = "clippy,rustfmt", targets = "wasm32-unknown-unknown" },
-  "nightly-2026-12-20",
+  { version = "nightly-2026-12-20", components = "rust-src", targets = "wasm32-unknown-unknown" },
 ]
+"cargo:wasm-bindgen-cli" = "0.2.131"
+"npm:playwright" = "1.66.1"
+caddy = "2.11.9"
 zig = "0.17.1"
 "aqua:WebAssembly/binaryen" = "133" # provides wasm-opt
 protoc = "37.1"
