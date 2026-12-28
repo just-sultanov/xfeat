@@ -1,8 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/xfeat-core",
     "crates/xfeat-desktop",
     "crates/xfeat-git",
+    "crates/xfeat-proto",
     "crates/xfeat-runtime",
     "crates/xfeat-sandbox",
     "crates/xfeat-secrets",
@@ -24,6 +26,7 @@ publish = false
 base64 = "0.23.1"
 chacha20poly1305 = "0.10.1"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+ciborium = "0.2.2"
 deadpool-postgres = "0.15.0"
 ed25519-dalek = "2.2.0"
 getrandom = "0.4.4"
@@ -34,7 +37,9 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
+schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11.19"
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 tar = "0.4.46"
@@ -47,6 +52,7 @@ wasm-bindgen = "=0.2.131"
 web-sys = "0.3"
 web-time = "1.1.0"
 webpki-roots = "1.0.12"
+xfeat-core = { path = "crates/xfeat-core" }
 xfeat-runtime = { path = "crates/xfeat-runtime" }
 xfeat-secrets = { path = "crates/xfeat-secrets" }
 xfeat-store = { path = "crates/xfeat-store" }

@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "properties": {
+        "event_type": {
+          "type": "string"
+        },
+        "payload": true,
+        "run_id": {
+          "type": "string"
+        },
+        "type": {
+          "const": "run_event",
+          "type": "string"
+        }
+      },
+      "required": ["type", "run_id", "event_type"],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "approval_id": {
+          "type": ["string", "null"]
+        },
+        "kind": {
+          "type": "string"
+        },
+        "project_id": {
+          "type": ["string", "null"]
+        },
+        "run_id": {
+          "type": ["string", "null"]
+        },
+        "type": {
+          "const": "notification",
+          "type": "string"
+        }
+      },
+      "required": ["type", "kind"],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "bytes": {
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ts_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "type": {
+          "const": "pty_out",
+          "type": "string"
+        }
+      },
+      "required": ["type", "seq", "ts_ms", "bytes"],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "type": {
+          "const": "pty_gap",
+          "type": "string"
+        }
+      },
+      "required": ["type"],
+      "type": "object"
+    },
+    {
+      "properties": {
+        "jsonl": {
+          "type": "string"
+        },
+        "surface_id": {
+          "type": "string"
+        },
+        "trust_level": {
+          "type": "string"
+        },
+        "type": {
+          "const": "a2ui_surface",
+          "type": "string"
+        }
+      },
+      "required": ["type", "surface_id", "trust_level", "jsonl"],
+      "type": "object"
+    }
+  ],
+  "title": "ServerMessage"
+}
