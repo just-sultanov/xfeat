@@ -140,7 +140,7 @@ async fn read_cluster_rows(owner: &PgPool) -> TestResult<(XtdbClusterRow, XtdbCl
     }
 }
 
-async fn seed_cluster_and_org(
+async fn seed_cluster_and_organization(
     owner: &PgPool,
     organization_id: Uuid,
     cluster_id: &str,
@@ -219,66 +219,83 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     assert_eq!(shared_row.log_backend, "kafka");
     assert_eq!(dedicated_row.log_backend, "local");
 
-    let org_a = Uuid::now_v7();
-    let org_b = Uuid::now_v7();
-    let org_c = Uuid::now_v7();
-    let org_rollback = Uuid::now_v7();
-    seed_cluster_and_org(&owner, org_a, &shared_row.id, "shared_cluster").await?;
-    seed_cluster_and_org(&owner, org_b, &shared_row.id, "shared_cluster").await?;
-    seed_cluster_and_org(&owner, org_c, &dedicated_row.id, "dedicated_cluster").await?;
-    seed_cluster_and_org(&owner, org_rollback, &shared_row.id, "shared_cluster").await?;
+    let organization_a = Uuid::now_v7();
+    let organization_b = Uuid::now_v7();
+    let organization_c = Uuid::now_v7();
+    let organization_rollback = Uuid::now_v7();
+    seed_cluster_and_organization(&owner, organization_a, &shared_row.id, "shared_cluster").await?;
+    seed_cluster_and_organization(&owner, organization_b, &shared_row.id, "shared_cluster").await?;
+    seed_cluster_and_organization(
+        &owner,
+        organization_c,
+        &dedicated_row.id,
+        "dedicated_cluster",
+    )
+    .await?;
+    seed_cluster_and_organization(
+        &owner,
+        organization_rollback,
+        &shared_row.id,
+        "shared_cluster",
+    )
+    .await?;
 
     // Configuration keeps full UUIDs in S3 prefix / Kafka topic / local paths.
-    let (_, shared_secondary) = router.database_config_for(org_a, &shared_row.id)?;
+    let (_, shared_secondary) = router.database_config_for(organization_a, &shared_row.id)?;
     let shared_yaml = shared_secondary.to_yaml();
     assert!(shared_yaml.contains("log: !Kafka"));
-    assert!(shared_yaml.contains(&format!("prefix: '{}'", organization_storage_prefix(org_a))));
-    assert!(shared_yaml.contains(&format!("topic: 'xtdb-org-{org_a}'")));
-    assert!(shared_yaml.contains(&format!("replicaTopic: 'xtdb-org-{org_a}-replica'")));
-    let (_, local_secondary) = router.database_config_for(org_c, &dedicated_row.id)?;
+    assert!(shared_yaml.contains(&format!(
+        "prefix: '{}'",
+        organization_storage_prefix(organization_a)
+    )));
+    assert!(shared_yaml.contains(&format!("topic: 'xtdb-organization-{organization_a}'")));
+    assert!(shared_yaml.contains(&format!(
+        "replicaTopic: 'xtdb-organization-{organization_a}-replica'"
+    )));
+    let (_, local_secondary) = router.database_config_for(organization_c, &dedicated_row.id)?;
     let local_yaml = local_secondary.to_yaml();
     assert!(local_yaml.contains("log: !Local"));
-    assert!(local_yaml.contains(&format!("organizations/{org_c}/log")));
-    assert!(local_yaml.contains(&format!("organizations/{org_c}/storage")));
+    assert!(local_yaml.contains(&format!("organizations/{organization_c}/log")));
+    assert!(local_yaml.contains(&format!("organizations/{organization_c}/storage")));
 
     let shared_init = [
         "CREATE TABLE runs (_id, organization_id, status, fencing_token); \
          CREATE TABLE run_transitions (_id, organization_id, run_id, transition_id, \
-           from_status, to_status, resulting_fencing_token, response_json); \
+           from_status, to_status, resulting_fencing_token, response); \
          CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
-           event_type, actor_type, actor_id, payload_json, event_batch_id); \
+           event_type, actor_type, actor_id, payload, event_batch_id); \
          CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
-           resource_type, resource_id, decision, client_ip_hmac, metadata_json); \
+           resource_type, resource_id, decision, client_ip_hmac, metadata); \
          CREATE TABLE tasks (_id, organization_id, status); \
          CREATE TABLE idempotency_records (_id, organization_id, principal_id, method, path, \
            request_hash, result_entity_type, result_entity_id, response_status, \
-           response_body_json, expires_at); \
+           response_body, expires_at); \
          CREATE TABLE dag_versions (_id, organization_id, version); \
          CREATE TABLE task_dependencies (_id, organization_id, project_id, task_id, \
            blocked_by_task_id); \
          CREATE TABLE probe_items (_id, organization_id, label);"
             .to_string(),
         format!(
-            "INSERT INTO probe_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{org_a}', label: 'keep-me' }};",
+            "INSERT INTO probe_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_a}', label: 'keep-me' }};",
             Uuid::now_v7()
         ),
     ];
     let provisioned_a = router
-        .provision_organization_database(org_a, &shared_row.id, &shared_init)
+        .provision_organization_database(organization_a, &shared_row.id, &shared_init)
         .await?;
     assert!(provisioned_a.initialized);
     assert_eq!(
         provisioned_a.database_name,
-        organization_database_name(org_a)
+        organization_database_name(organization_a)
     );
 
     let probe_sql = format!(
         "CREATE TABLE probe_items (_id, organization_id, label); \
-         INSERT INTO probe_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{org_b}', label: 'org-b' }};",
+         INSERT INTO probe_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_b}', label: 'organization-b' }};",
         Uuid::now_v7()
     );
     let provisioned_b = router
-        .provision_organization_database(org_b, &shared_row.id, &[probe_sql])
+        .provision_organization_database(organization_b, &shared_row.id, &[probe_sql])
         .await?;
     assert!(provisioned_b.initialized);
 
@@ -287,33 +304,33 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
          CREATE TABLE task_dependencies (_id, organization_id, project_id, task_id, \
            blocked_by_task_id); \
          CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
-           event_type, actor_type, actor_id, payload_json, event_batch_id); \
+           event_type, actor_type, actor_id, payload, event_batch_id); \
          CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
-           resource_type, resource_id, decision, client_ip_hmac, metadata_json);"
+           resource_type, resource_id, decision, client_ip_hmac, metadata);"
             .to_string(),
     ];
     let provisioned_c = router
-        .provision_organization_database(org_c, &dedicated_row.id, &local_init)
+        .provision_organization_database(organization_c, &dedicated_row.id, &local_init)
         .await?;
     assert!(provisioned_c.initialized);
 
     // Repeating ATTACH for an existing database is an idempotent success and
     // does not touch stored rows.
     let repeated_a = router
-        .provision_organization_database(org_a, &shared_row.id, &shared_init)
+        .provision_organization_database(organization_a, &shared_row.id, &shared_init)
         .await?;
     assert_eq!(
         repeated_a.attach,
         xfeat_xtdb::AttachOutcome::AlreadyAttached
     );
     assert!(!repeated_a.initialized);
-    let client_a = router.client_for(org_a).await?;
+    let client_a = router.client_for(organization_a).await?;
     assert_eq!(count_rows_xtdb(&client_a, "probe_items").await?, 1);
 
     // Cross-database qualified references are rejected by the tenant validator.
     let cross_db_sql = format!(
         "SELECT CAST(_id AS VARCHAR) AS id FROM {}.probe_items",
-        organization_database_name(org_b)
+        organization_database_name(organization_b)
     );
     let cross_db = client_a.query(&cross_db_sql, &[]).await;
     assert!(matches!(cross_db, Err(XtdbError::SqlValidation { .. })));
@@ -322,7 +339,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     // actually torn down before an idempotent re-provision succeeds.
     let failed = router
         .provision_organization_database(
-            org_rollback,
+            organization_rollback,
             &shared_row.id,
             &["CREATE TABLE broken (_id".to_string()],
         )
@@ -342,10 +359,10 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
         }
     }
     let admin = xtdb_raw_admin(env_u16("XFEAT_XF17_XTDB_KAFKA_PORT", 35436)).await?;
-    wait_for_detached(&admin, &organization_database_name(org_rollback)).await?;
+    wait_for_detached(&admin, &organization_database_name(organization_rollback)).await?;
     let recovered = router
         .provision_organization_database(
-            org_rollback,
+            organization_rollback,
             &shared_row.id,
             &["CREATE TABLE recovered (_id, organization_id);".to_string()],
         )
@@ -361,13 +378,13 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     let t2 = Uuid::now_v7();
     client_a
         .batch_execute(&format!(
-            "INSERT INTO runs RECORDS {{ _id: UUID '{run_id}', organization_id: UUID '{org_a}', \
+            "INSERT INTO runs RECORDS {{ _id: UUID '{run_id}', organization_id: UUID '{organization_a}', \
              status: 'leased', fencing_token: 1::BIGINT }};"
         ))
         .await?;
     let t1_response = "{\"status\":\"running\",\"fencing_token\":1}".to_string();
     let t1_request = RunTransitionRequest {
-        organization_id: org_a,
+        organization_id: organization_a,
         actor_organization_member_id: actor_a,
         client_ip_hmac: "hmac-sha256:xf17-test".to_string(),
         run_id,
@@ -376,15 +393,15 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
         to_status: "running".to_string(),
         worker_fencing_token: 1,
         resulting_fencing_token: 1,
-        response_json: t1_response.clone(),
+        response: t1_response.clone(),
         domain_event_type: "run.started".to_string(),
-        payload_json: t1_response.clone(),
+        payload: t1_response.clone(),
         audit_action: "run.start".to_string(),
     };
     let first = record_run_transition(&client_a, &t1_request).await?;
     assert!(!first.replay);
     assert!(first.tx_id.is_some());
-    assert_eq!(first.response_json, t1_response);
+    assert_eq!(first.response, t1_response);
 
     let t2_response = "{\"status\":\"succeeded\",\"fencing_token\":2}".to_string();
     let t2_request = RunTransitionRequest {
@@ -392,9 +409,9 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
         expected_from_status: "running".to_string(),
         to_status: "succeeded".to_string(),
         resulting_fencing_token: 2,
-        response_json: t2_response.clone(),
+        response: t2_response.clone(),
         domain_event_type: "run.succeeded".to_string(),
-        payload_json: t2_response.clone(),
+        payload: t2_response.clone(),
         audit_action: "run.succeed".to_string(),
         ..t1_request.clone()
     };
@@ -410,7 +427,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     assert_eq!(replay.from_status, "leased");
     assert_eq!(replay.to_status, "running");
     assert_eq!(replay.resulting_fencing_token, 1);
-    assert_eq!(replay.response_json, t1_response);
+    assert_eq!(replay.response, t1_response);
     assert_eq!(count_rows_xtdb(&client_a, "run_transitions").await?, 2);
     assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 2);
     assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 2);
@@ -427,7 +444,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
 
     // Atomic domain mutation: mandatory events are validated.
     let empty_events = DomainMutationRequest {
-        organization_id: org_a,
+        organization_id: organization_a,
         domain_sql: String::new(),
         domain_events: Vec::new(),
         audit_events: vec![AuditEventInput::allow(
@@ -445,7 +462,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
         Err(XtdbError::Validation(_))
     ));
     let empty_audit = DomainMutationRequest {
-        organization_id: org_a,
+        organization_id: organization_a,
         domain_sql: String::new(),
         domain_events: vec![DomainEventInput::for_organization_member(
             "task",
@@ -468,9 +485,9 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     let task_one = Uuid::now_v7();
     let body_one = format!("{{\"id\":\"{task_one}\",\"name\":\"one\"}}");
     let mutation_one = DomainMutationRequest {
-        organization_id: org_a,
+        organization_id: organization_a,
         domain_sql: format!(
-            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_one}', organization_id: UUID '{org_a}', status: 'ready' }};"
+            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_one}', organization_id: UUID '{organization_a}', status: 'ready' }};"
         ),
         domain_events: vec![DomainEventInput::for_organization_member(
             "task",
@@ -493,11 +510,11 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     match committed {
         DomainMutationOutcome::Committed {
             response_status,
-            response_body_json,
+            response_body,
             tx_id,
         } => {
             assert_eq!(response_status, 201);
-            assert_eq!(response_body_json, body_one);
+            assert_eq!(response_body, body_one);
             assert!(tx_id >= 0);
         }
         other => return Err(test_error(format!("expected commit, got {other:?}"))),
@@ -510,7 +527,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     let body_two = format!("{{\"id\":\"{task_two}\",\"name\":\"two\"}}");
     let replay_request = DomainMutationRequest {
         domain_sql: format!(
-            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_two}', organization_id: UUID '{org_a}', status: 'ready' }};"
+            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_two}', organization_id: UUID '{organization_a}', status: 'ready' }};"
         ),
         domain_events: vec![DomainEventInput::for_organization_member(
             "task",
@@ -533,10 +550,10 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     match execute_domain_mutation(&client_a, &replay_request).await? {
         DomainMutationOutcome::Replayed {
             response_status,
-            response_body_json,
+            response_body,
         } => {
             assert_eq!(response_status, 201);
-            assert_eq!(response_body_json, body_one);
+            assert_eq!(response_body, body_one);
         }
         other => return Err(test_error(format!("expected replay, got {other:?}"))),
     }
@@ -558,14 +575,14 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     let principal = "member:xf17-principal".to_string();
     let expired_key = "key-expired";
     let expired_record_id =
-        idempotency_record_id(org_a, &principal, "POST", "/v1/tasks", expired_key);
+        idempotency_record_id(organization_a, &principal, "POST", "/v1/tasks", expired_key);
     client_a
         .batch_execute(&format!(
             "INSERT INTO idempotency_records RECORDS {{ \
-             _id: {}, organization_id: UUID '{org_a}', principal_id: {}, method: 'POST', \
+             _id: {}, organization_id: UUID '{organization_a}', principal_id: {}, method: 'POST', \
              path: '/v1/tasks', request_hash: 'sha256:expired-old', \
              result_entity_type: 'task', result_entity_id: UUID '{}', \
-             response_status: 500::BIGINT, response_body_json: '{{\"expired\":true}}', \
+             response_status: 500::BIGINT, response_body: '{{\"expired\":true}}', \
              expires_at: TIMESTAMP '2020-01-01T00:00:00Z' }};",
             sql_literal(&expired_record_id),
             sql_literal(&principal),
@@ -575,9 +592,9 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     let task_three = Uuid::now_v7();
     let body_three = format!("{{\"id\":\"{task_three}\",\"name\":\"three\"}}");
     let expired_rotation = DomainMutationRequest {
-        organization_id: org_a,
+        organization_id: organization_a,
         domain_sql: format!(
-            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_three}', organization_id: UUID '{org_a}', status: 'ready' }};"
+            "INSERT INTO tasks RECORDS {{ _id: UUID '{task_three}', organization_id: UUID '{organization_a}', status: 'ready' }};"
         ),
         domain_events: vec![DomainEventInput::for_organization_member(
             "task",
@@ -599,11 +616,11 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     match execute_domain_mutation(&client_a, &expired_rotation).await? {
         DomainMutationOutcome::Committed {
             response_status,
-            response_body_json,
+            response_body,
             ..
         } => {
             assert_eq!(response_status, 201);
-            assert_eq!(response_body_json, body_three);
+            assert_eq!(response_body, body_three);
         }
         other => {
             return Err(test_error(format!(
@@ -633,12 +650,12 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     // ---------------------------------------------------------------------
     // Concurrent dag_versions CAS on the dedicated !Local cluster.
     // ---------------------------------------------------------------------
-    let client_c = router.client_for(org_c).await?;
+    let client_c = router.client_for(organization_c).await?;
     let project_id = Uuid::now_v7();
     let scope_id = format!("project:{project_id}");
     client_c
         .batch_execute(&format!(
-            "INSERT INTO dag_versions RECORDS {{ _id: {}, organization_id: UUID '{org_c}', version: 0::BIGINT }};",
+            "INSERT INTO dag_versions RECORDS {{ _id: {}, organization_id: UUID '{organization_c}', version: 0::BIGINT }};",
             sql_literal(&scope_id),
         ))
         .await?;
@@ -663,7 +680,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
             let mut conflicts = 0_u32;
             for (task_id, blocked_by_task_id) in edges {
                 let request = TaskDependencyRequest {
-                    organization_id: org_c,
+                    organization_id: organization_c,
                     actor_organization_member_id: actor,
                     client_ip_hmac: "hmac-sha256:xf17-cas".to_string(),
                     project_id,
@@ -742,7 +759,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     let task_b = Uuid::now_v7();
     let cycle_actor = Uuid::now_v7();
     let first_cycle_edge = TaskDependencyRequest {
-        organization_id: org_c,
+        organization_id: organization_c,
         actor_organization_member_id: cycle_actor,
         client_ip_hmac: "hmac-sha256:xf17-cas".to_string(),
         project_id,
@@ -778,10 +795,10 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
         final_version + 1
     );
     eprintln!(
-        "xf17 xtdb repository: shared_prefix={} dedicated_local_path=organizations/{org_c}/log \
+        "xf17 xtdb repository: shared_prefix={} dedicated_local_path=organizations/{organization_c}/log \
          idempotency409=true expired_overwrite=true replay_t1_after_t2=true \
          dag_edges={} dag_version={} dag_conflicts={}",
-        organization_storage_prefix(org_a),
+        organization_storage_prefix(organization_a),
         committed_edges + 1,
         final_version + 1,
         total_conflicts
@@ -792,7 +809,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
 fn idempotency_request(
     key: &str,
     request_hash: &str,
-    response_body_json: &str,
+    response_body: &str,
     response_status: i32,
 ) -> IdempotencyRequest {
     IdempotencyRequest {
@@ -804,7 +821,7 @@ fn idempotency_request(
         result_entity_type: "task".to_string(),
         result_entity_id: Uuid::now_v7(),
         response_status,
-        response_body_json: response_body_json.to_string(),
+        response_body: response_body.to_string(),
         expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
     }
 }

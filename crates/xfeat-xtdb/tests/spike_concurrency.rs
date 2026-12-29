@@ -375,11 +375,11 @@ enum AttemptResult {
 enum IdempotencyOutcome {
     Created {
         response_status: i64,
-        response_body_json: String,
+        response_body: String,
     },
     Replayed {
         response_status: i64,
-        response_body_json: String,
+        response_body: String,
     },
     Conflict409,
     Unexpected(String),
@@ -389,7 +389,7 @@ struct IdempotencyRequest {
     key: String,
     organization_id: Uuid,
     request_hash: String,
-    response_body_json: String,
+    response_body: String,
     expires_at: &'static str,
 }
 
@@ -405,7 +405,7 @@ async fn run_idempotent_request(
             "INSERT INTO idempotency_records RECORDS {{ ",
             "_id: {}, organization_id: UUID '{}', principal_id: {}, method: 'POST', path: '/v1/tasks', ",
             "request_hash: {}, result_entity_type: 'task', result_entity_id: UUID '{}', ",
-            "response_status: 201::BIGINT, response_body_json: {}, expires_at: TIMESTAMP '{}' ",
+            "response_status: 201::BIGINT, response_body: {}, expires_at: TIMESTAMP '{}' ",
             "}}; COMMIT;"
         ),
         sql_literal(&request.key),
@@ -414,7 +414,7 @@ async fn run_idempotent_request(
         sql_literal(&format!("member:{}", request.organization_id)),
         sql_literal(&request.request_hash),
         entity_id,
-        sql_literal(&request.response_body_json),
+        sql_literal(&request.response_body),
         request.expires_at,
     );
 
@@ -427,7 +427,7 @@ async fn run_idempotent_request(
     let rows = client
         .query(
             &format!(
-                "SELECT request_hash, response_status, response_body_json FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP",
+                "SELECT request_hash, response_status, response_body FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP",
                 sql_literal(&request.key),
             ),
             &[],
@@ -439,20 +439,18 @@ async fn run_idempotent_request(
         .ok_or_else(|| test_error("idempotency record is missing after transaction resolution"))?;
     let stored_hash: String = row.try_get("request_hash")?;
     let response_status: i64 = row.try_get("response_status")?;
-    let response_body_json: String = row.try_get("response_body_json")?;
+    let response_body: String = row.try_get("response_body")?;
 
     match attempt {
         AttemptResult::Committed => {
-            if stored_hash != request.request_hash
-                || response_body_json != request.response_body_json
-            {
+            if stored_hash != request.request_hash || response_body != request.response_body {
                 return Err(test_error(format!(
-                    "committed idempotency record differs from its insert: stored_hash={stored_hash:?} stored_body={response_body_json:?}"
+                    "committed idempotency record differs from its insert: stored_hash={stored_hash:?} stored_body={response_body:?}"
                 )));
             }
             Ok(IdempotencyOutcome::Created {
                 response_status,
-                response_body_json,
+                response_body,
             })
         }
         AttemptResult::AssertConflict => {
@@ -460,7 +458,7 @@ async fn run_idempotent_request(
                 // Saved response is replayed (HTTP 200-style replay).
                 Ok(IdempotencyOutcome::Replayed {
                     response_status,
-                    response_body_json,
+                    response_body,
                 })
             } else {
                 // request_hash mismatch -> HTTP 409 Conflict, body is not returned.
@@ -474,7 +472,7 @@ async fn run_idempotent_request(
 async fn seed_idempotency_table(client: &Client) -> Result<(), TestError> {
     client
         .batch_execute(
-            "CREATE TABLE idempotency_records (_id, organization_id, principal_id, method, path, request_hash, result_entity_type, result_entity_id, response_status, response_body_json, expires_at);",
+            "CREATE TABLE idempotency_records (_id, organization_id, principal_id, method, path, request_hash, result_entity_type, result_entity_id, response_status, response_body, expires_at);",
         )
         .await?;
     Ok(())
@@ -543,7 +541,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
                 key: key.clone(),
                 organization_id,
                 request_hash: request_hash.clone(),
-                response_body_json: format!("{{\"round\":{round},\"writer\":{client_index}}}"),
+                response_body: format!("{{\"round\":{round},\"writer\":{client_index}}}"),
                 expires_at: "2035-01-01T00:00:00Z",
             })
             .collect();
@@ -568,21 +566,21 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
             match outcome {
                 IdempotencyOutcome::Created {
                     response_status,
-                    response_body_json,
+                    response_body,
                 } => {
                     assert_eq!(index, winner);
                     assert_eq!(*response_status, 201);
-                    assert_eq!(response_body_json, &winner_body);
+                    assert_eq!(response_body, &winner_body);
                 }
                 IdempotencyOutcome::Replayed {
                     response_status,
-                    response_body_json,
+                    response_body,
                 } => {
                     replayed += 1;
                     assert_ne!(index, winner);
                     assert_eq!(*response_status, 201);
                     assert_eq!(
-                        response_body_json, &winner_body,
+                        response_body, &winner_body,
                         "round {round}: losing client must read the winner's saved response"
                     );
                 }
@@ -629,7 +627,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
                 } else {
                     hash_b.clone()
                 },
-                response_body_json: format!("{{\"round\":{round},\"writer\":{client_index}}}"),
+                response_body: format!("{{\"round\":{round},\"writer\":{client_index}}}"),
                 expires_at: "2035-01-01T00:00:00Z",
             })
             .collect();
@@ -659,11 +657,11 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
                 IdempotencyOutcome::Created { .. } => assert_eq!(index, winner),
                 IdempotencyOutcome::Replayed {
                     response_status,
-                    response_body_json,
+                    response_body,
                 } => {
                     replayed += 1;
                     assert_eq!(*response_status, 201);
-                    assert_eq!(response_body_json, &winner_body);
+                    assert_eq!(response_body, &winner_body);
                     assert_eq!(
                         &original_hashes[index], winner_hash,
                         "only matching request_hash may replay the saved response"
@@ -695,7 +693,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
         let old_body = format!("{{\"expired\":true,\"round\":{round}}}");
         client
             .batch_execute(&format!(
-                "INSERT INTO idempotency_records RECORDS {{ _id: {key}, organization_id: UUID '{organization_id}', principal_id: 'member:expired', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:old-{round}', result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 500::BIGINT, response_body_json: {}, expires_at: TIMESTAMP '2020-01-01T00:00:00Z' }};",
+                "INSERT INTO idempotency_records RECORDS {{ _id: {key}, organization_id: UUID '{organization_id}', principal_id: 'member:expired', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:old-{round}', result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 500::BIGINT, response_body: {}, expires_at: TIMESTAMP '2020-01-01T00:00:00Z' }};",
                 Uuid::now_v7(),
                 sql_literal(&old_body),
                 key = sql_literal(&key),
@@ -707,7 +705,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
                 key: key.clone(),
                 organization_id,
                 request_hash: request_hash.clone(),
-                response_body_json: format!(
+                response_body: format!(
                     "{{\"expired\":false,\"round\":{round},\"writer\":{client_index}}}"
                 ),
                 expires_at: "2035-01-01T00:00:00Z",
@@ -734,19 +732,19 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
             match outcome {
                 IdempotencyOutcome::Created {
                     response_status,
-                    response_body_json,
+                    response_body,
                 } => {
                     assert_eq!(index, winner);
                     assert_eq!(*response_status, 201);
-                    assert_eq!(response_body_json, &winner_body);
+                    assert_eq!(response_body, &winner_body);
                 }
                 IdempotencyOutcome::Replayed {
                     response_status,
-                    response_body_json,
+                    response_body,
                 } => {
                     replayed += 1;
                     assert_eq!(*response_status, 201);
-                    assert_eq!(response_body_json, &winner_body);
+                    assert_eq!(response_body, &winner_body);
                 }
                 IdempotencyOutcome::Conflict409 => {
                     panic!("expired round {round}: same request_hash must not yield 409");
@@ -762,7 +760,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
         let old_exists = client
             .query(
                 &format!(
-                    "SELECT COUNT(*) AS count FROM idempotency_records WHERE _id = {} AND response_body_json = {}",
+                    "SELECT COUNT(*) AS count FROM idempotency_records WHERE _id = {} AND response_body = {}",
                     sql_literal(&key),
                     sql_literal(&old_body)
                 ),
@@ -778,7 +776,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
     let erased_body = format!("{{\"pii\":\"erase-marker-{organization_id}\"}}");
     client
         .batch_execute(&format!(
-            "INSERT INTO idempotency_records RECORDS {{ _id: {key}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-old', result_entity_type: 'task', result_entity_id: UUID '{entity}', response_status: 201::BIGINT, response_body_json: {body}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }};",
+            "INSERT INTO idempotency_records RECORDS {{ _id: {key}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-old', result_entity_type: 'task', result_entity_id: UUID '{entity}', response_status: 201::BIGINT, response_body: {body}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }};",
             key = sql_literal(&erased_key),
             body = sql_literal(&erased_body),
             entity = Uuid::now_v7(),
@@ -840,7 +838,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
     let new_body = format!("{{\"reused\":true,\"id\":\"{organization_id}\"}}");
     client
         .batch_execute(&format!(
-            "BEGIN READ WRITE; ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-new', result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body_json: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
+            "BEGIN READ WRITE; ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-new', result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
             sql_literal(&erased_key),
             sql_literal(&erased_key),
             Uuid::now_v7(),
@@ -865,13 +863,13 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
     let new_rows = client
         .query(
             &format!(
-                "SELECT response_body_json FROM idempotency_records FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE _id = {}",
+                "SELECT response_body FROM idempotency_records FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE _id = {}",
                 sql_literal(&erased_key)
             ),
             &[],
         )
         .await?;
-    let stored_body: String = new_rows[0].try_get("response_body_json")?;
+    let stored_body: String = new_rows[0].try_get("response_body")?;
     assert_eq!(stored_body, new_body, "old erased body must not survive");
     let as_of_old_after_reuse = client
         .query(
@@ -1494,7 +1492,7 @@ async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
 
     client
         .batch_execute(
-            "CREATE TABLE people (_id, organization_id, name, status); CREATE TABLE idempotency_records (_id, organization_id, principal_id, method, path, request_hash, result_entity_type, result_entity_id, response_status, response_body_json, expires_at);",
+            "CREATE TABLE people (_id, organization_id, name, status); CREATE TABLE idempotency_records (_id, organization_id, principal_id, method, path, request_hash, result_entity_type, result_entity_id, response_status, response_body, expires_at);",
         )
         .await?;
 
@@ -1512,7 +1510,7 @@ async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
     let idem_body = format!("{{\"pii\":\"{marker}\"}}");
     client
         .batch_execute(&format!(
-            "INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-spike', result_entity_type: 'task', result_entity_id: UUID '{entity}', response_status: 201::BIGINT, response_body_json: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }};",
+            "INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-spike', result_entity_type: 'task', result_entity_id: UUID '{entity}', response_status: 201::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }};",
             sql_literal(&idem_key),
             sql_literal(&idem_body),
             entity = Uuid::now_v7(),
@@ -1683,7 +1681,7 @@ async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
     let new_body = "{\"reused\":true}";
     client
         .batch_execute(&format!(
-            "BEGIN READ WRITE; ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: {}, result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body_json: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
+            "BEGIN READ WRITE; ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: {}, result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
             sql_literal(&idem_key),
             sql_literal(&idem_key),
             sql_literal(new_hash),
@@ -1694,7 +1692,7 @@ async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
     let rows = client
         .query(
             &format!(
-                "SELECT response_body_json FROM idempotency_records FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE _id = {}",
+                "SELECT response_body FROM idempotency_records FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE _id = {}",
                 sql_literal(&idem_key)
             ),
             &[],
@@ -1705,7 +1703,7 @@ async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
         1,
         "reused key must have exactly one history row"
     );
-    let stored_body: String = rows[0].try_get("response_body_json")?;
+    let stored_body: String = rows[0].try_get("response_body")?;
     assert_eq!(stored_body, new_body);
 
     cleanup_database(&admin, &database_name, &prefix).await?;
@@ -1724,7 +1722,7 @@ async fn as_of_latency_on_10000_records() -> TestResult {
     let (organization_id, database_name, prefix, client) =
         attach_organization_database(&admin, port).await?;
     client
-        .batch_execute("CREATE TABLE latency_records (_id, organization_id, seq, payload_json);")
+        .batch_execute("CREATE TABLE latency_records (_id, organization_id, seq, payload);")
         .await?;
 
     let mut ids = Vec::with_capacity(AS_OF_RECORD_COUNT);
@@ -1739,7 +1737,7 @@ async fn as_of_latency_on_10000_records() -> TestResult {
                 records.push_str(", ");
             }
             records.push_str(&format!(
-                "{{ _id: UUID '{id}', organization_id: UUID '{organization_id}', seq: {index}::BIGINT, payload_json: '{{\"n\":{index},\"text\":\"latency-payload-{index}\"}}' }}"
+                "{{ _id: UUID '{id}', organization_id: UUID '{organization_id}', seq: {index}::BIGINT, payload: '{{\"n\":{index},\"text\":\"latency-payload-{index}\"}}' }}"
             ));
         }
         client
@@ -1810,13 +1808,13 @@ async fn as_of_latency_on_10000_records() -> TestResult {
         let started = Instant::now();
         let rows = client
             .query(
-                "SELECT CAST(_id AS VARCHAR) AS id, CAST(payload_json AS VARCHAR) AS payload_json FROM latency_records FOR SYSTEM_TIME AS OF $1::TIMESTAMPTZ WHERE _id = $2::UUID",
+                "SELECT CAST(_id AS VARCHAR) AS id, CAST(payload AS VARCHAR) AS payload FROM latency_records FOR SYSTEM_TIME AS OF $1::TIMESTAMPTZ WHERE _id = $2::UUID",
                 &[&as_of_text, &id_text],
             )
             .await?;
         point_ms.push(started.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(rows.len(), 1);
-        let payload: String = rows[0].try_get("payload_json")?;
+        let payload: String = rows[0].try_get("payload")?;
         assert!(payload.contains("latency-payload-"));
     }
 
@@ -1976,7 +1974,7 @@ async fn x_tx_id_correlation_and_system_time_uniqueness_under_concurrency() -> T
         attach_organization_database(&admin, port).await?;
     client
         .batch_execute(
-            "CREATE TABLE probe_entities (_id, organization_id, label); CREATE TABLE probe_events (_id, organization_id, entity_type, entity_id, event_type, actor_type, actor_id, payload_json, event_batch_id);",
+            "CREATE TABLE probe_entities (_id, organization_id, label); CREATE TABLE probe_events (_id, organization_id, entity_type, entity_id, event_type, actor_type, actor_id, payload, event_batch_id);",
         )
         .await?;
 
@@ -1992,7 +1990,7 @@ async fn x_tx_id_correlation_and_system_time_uniqueness_under_concurrency() -> T
         .try_get("tx_id")?;
     assert_eq!(
         first_tx_id, 0,
-        "fresh organization_<id> database starts xt.txs._id at 0"
+        "fresh organization_<uuid_with_underscores> database starts xt.txs._id at 0"
     );
 
     let actor_id = Uuid::parse_str("0193f1a0-4100-7000-8000-000000000001")?;
@@ -2003,7 +2001,7 @@ async fn x_tx_id_correlation_and_system_time_uniqueness_under_concurrency() -> T
     let singleton_sql = format!(
         "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); \
          INSERT INTO probe_entities RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', label: 'singleton' }}; \
-         INSERT INTO probe_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', entity_type: 'probe_entity', entity_id: UUID '{}', event_type: 'probe.created', actor_type: 'organization_member', actor_id: UUID '{}', payload_json: '{{}}', event_batch_id: '{}' }}; \
+         INSERT INTO probe_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', entity_type: 'probe_entity', entity_id: UUID '{}', event_type: 'probe.created', actor_type: 'organization_member', actor_id: UUID '{}', payload: '{{}}', event_batch_id: '{}' }}; \
          COMMIT;",
         singleton_request_id,
         singleton_batch_id,
@@ -2126,7 +2124,7 @@ async fn x_tx_id_correlation_and_system_time_uniqueness_under_concurrency() -> T
                 let sql = format!(
                     "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); \
                      INSERT INTO probe_entities RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', label: 'writer-{writer_index}-round-{round}' }}; \
-                     INSERT INTO probe_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', entity_type: 'probe_entity', entity_id: UUID '{}', event_type: 'probe.created', actor_type: 'organization_member', actor_id: UUID '{}', payload_json: '{{}}', event_batch_id: '{}' }}; \
+                     INSERT INTO probe_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{}', entity_type: 'probe_entity', entity_id: UUID '{}', event_type: 'probe.created', actor_type: 'organization_member', actor_id: UUID '{}', payload: '{{}}', event_batch_id: '{}' }}; \
                      COMMIT;",
                     request_id,
                     batch_id,
@@ -2322,7 +2320,7 @@ struct ProjectorEvent {
     event_id: String,
     event_type: String,
     event_batch_id: String,
-    payload_json: String,
+    payload: String,
 }
 
 struct SimulatedProjector {
@@ -2380,7 +2378,7 @@ impl SimulatedProjector {
         }
 
         let sql = format!(
-            "SELECT CAST(t._id AS BIGINT) AS tx_id, CAST(d._id AS VARCHAR) AS event_id, CAST(d.event_type AS VARCHAR) AS event_type, CAST(d.event_batch_id AS VARCHAR) AS event_batch_id, CAST(d.payload_json AS VARCHAR) AS payload_json \
+            "SELECT CAST(t._id AS BIGINT) AS tx_id, CAST(d._id AS VARCHAR) AS event_id, CAST(d.event_type AS VARCHAR) AS event_type, CAST(d.event_batch_id AS VARCHAR) AS event_batch_id, CAST(d.payload AS VARCHAR) AS payload \
              FROM domain_events FOR ALL SYSTEM_TIME FOR ALL VALID_TIME d \
              JOIN xt.txs t ON d._system_from = t.system_time \
              WHERE t.committed = true AND t._id BETWEEN {min_tx_id}::BIGINT AND {max_tx_id}::BIGINT \
@@ -2399,7 +2397,7 @@ impl SimulatedProjector {
                 event_id: row.try_get("event_id")?,
                 event_type: row.try_get("event_type")?,
                 event_batch_id: row.try_get("event_batch_id")?,
-                payload_json: row.try_get("payload_json")?,
+                payload: row.try_get("payload")?,
             };
             grouped_events.entry(event.tx_id).or_default().push(event);
         }
@@ -2468,7 +2466,7 @@ impl SimulatedProjector {
                 .unwrap_or_default();
             let has_poison = events
                 .iter()
-                .any(|event| event.payload_json.contains("\"simulate_poison\":true"));
+                .any(|event| event.payload.contains("\"simulate_poison\":true"));
             if has_poison && !self.repaired_poison {
                 self.blocked_at = Some(tx.tx_id);
                 break;
@@ -2532,7 +2530,7 @@ async fn two_step_projector_batch_integrity_watermarks_and_erase() -> TestResult
 
     client
         .batch_execute(
-            "CREATE TABLE projector_entities (_id, organization_id, label); CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, event_type, actor_type, actor_id, payload_json, event_batch_id);",
+            "CREATE TABLE projector_entities (_id, organization_id, label); CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, event_type, actor_type, actor_id, payload, event_batch_id);",
         )
         .await?;
     let first_tx_id: i64 = client
@@ -2556,8 +2554,8 @@ async fn two_step_projector_batch_integrity_watermarks_and_erase() -> TestResult
     let tx1_sql = format!(
         "INSERT INTO projector_entities RECORDS {{ _id: UUID '{entity_one}', organization_id: UUID '{organization_id}', label: 'entity-one' }}; \
          INSERT INTO domain_events RECORDS \
-         {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.created', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{}}', event_batch_id: '{tx1_batch}' }}, \
-         {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.labeled', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{}}', event_batch_id: '{tx1_batch}' }};",
+         {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.created', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload: '{{}}', event_batch_id: '{tx1_batch}' }}, \
+         {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.labeled', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload: '{{}}', event_batch_id: '{tx1_batch}' }};",
         Uuid::now_v7(),
         Uuid::now_v7()
     );
@@ -2568,7 +2566,7 @@ async fn two_step_projector_batch_integrity_watermarks_and_erase() -> TestResult
     let mut big_event_values = Vec::with_capacity(BIG_BATCH_EVENTS);
     for index in 0..BIG_BATCH_EVENTS {
         big_event_values.push(format!(
-            "{{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.big.{index}', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{\"index\":{index}}}', event_batch_id: '{tx2_batch}' }}",
+            "{{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'entity.big.{index}', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload: '{{\"index\":{index}}}', event_batch_id: '{tx2_batch}' }}",
             Uuid::now_v7()
         ));
     }
@@ -2583,7 +2581,7 @@ async fn two_step_projector_batch_integrity_watermarks_and_erase() -> TestResult
     let poison_payload = r#"{"simulate_poison":true}"#;
     let tx3_sql = format!(
         "INSERT INTO projector_entities RECORDS {{ _id: UUID '{entity_two}', organization_id: UUID '{organization_id}', label: 'entity-two' }}; \
-         INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_two}', event_type: 'entity.poison', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: {}, event_batch_id: '{tx3_batch}' }};",
+         INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_two}', event_type: 'entity.poison', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload: {}, event_batch_id: '{tx3_batch}' }};",
         Uuid::now_v7(),
         sql_literal(poison_payload)
     );
@@ -2593,7 +2591,7 @@ async fn two_step_projector_batch_integrity_watermarks_and_erase() -> TestResult
     let tx4_request = Uuid::now_v7().to_string();
     let tx4_sql = format!(
         "INSERT INTO projector_entities RECORDS {{ _id: UUID '{entity_three}', organization_id: UUID '{organization_id}', label: 'erase-target' }}; \
-         INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_three}', event_type: 'erase_target.created', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{}}', event_batch_id: '{tx4_batch}' }};",
+         INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_three}', event_type: 'erase_target.created', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload: '{{}}', event_batch_id: '{tx4_batch}' }};",
         Uuid::now_v7()
     );
     let tx4_id = commit_metadata_tx(&client, &tx4_request, &tx4_batch, &tx4_sql).await?;
@@ -2659,7 +2657,7 @@ async fn two_step_projector_batch_integrity_watermarks_and_erase() -> TestResult
     let tx7_batch = Uuid::now_v7().to_string();
     let tx7_request = Uuid::now_v7().to_string();
     let tx7_sql = format!(
-        "INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'after.erase', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload_json: '{{}}', event_batch_id: '{tx7_batch}' }};",
+        "INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'projector_entity', entity_id: UUID '{entity_one}', event_type: 'after.erase', actor_type: 'organization_member', actor_id: UUID '{actor_id}', payload: '{{}}', event_batch_id: '{tx7_batch}' }};",
         Uuid::now_v7()
     );
     let tx7_id = commit_metadata_tx(&client, &tx7_request, &tx7_batch, &tx7_sql).await?;
@@ -2922,7 +2920,7 @@ async fn wait_recovery_failure(timeout: Duration) -> Result<String, TestError> {
             Ok((200, _))
         ) {
             return Err(test_error(
-                "recovery XTDB unexpectedly became ready with a missing org_b log",
+                "recovery XTDB unexpectedly became ready with a missing organization_b log",
             ));
         }
         if !container_running().unwrap_or(false) {
@@ -2930,7 +2928,7 @@ async fn wait_recovery_failure(timeout: Duration) -> Result<String, TestError> {
         }
         if Instant::now() > deadline {
             return Err(test_error(
-                "recovery XTDB did not fail while org_b log was missing",
+                "recovery XTDB did not fail while organization_b log was missing",
             ));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2954,8 +2952,8 @@ fn recovery_kafka_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
 
 fn recovery_local_config() -> SecondaryDatabaseConfig {
     SecondaryDatabaseConfig::Local(LocalConfig {
-        log_path: "/var/lib/xtdb/recovery/org_b_log".to_string(),
-        storage_path: "/var/lib/xtdb/recovery/org_b_storage".to_string(),
+        log_path: "/var/lib/xtdb/recovery/organization_b_log".to_string(),
+        storage_path: "/var/lib/xtdb/recovery/organization_b_storage".to_string(),
     })
 }
 
@@ -3012,13 +3010,13 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     let item_b = Uuid::now_v7();
     client_a
         .batch_execute(&format!(
-            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{item_a}', organization_id: UUID '{organization_a_id}', label: 'org-a-before' }}, {{ _id: UUID '{}', organization_id: UUID '{organization_a_id}', label: 'org-a-before-2' }};",
+            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{item_a}', organization_id: UUID '{organization_a_id}', label: 'organization-a-before' }}, {{ _id: UUID '{}', organization_id: UUID '{organization_a_id}', label: 'organization-a-before-2' }};",
             Uuid::now_v7()
         ))
         .await?;
     client_b
         .batch_execute(&format!(
-            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{item_b}', organization_id: UUID '{organization_b_id}', label: 'org-b-before' }}, {{ _id: UUID '{}', organization_id: UUID '{organization_b_id}', label: 'org-b-before-2' }};",
+            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{item_b}', organization_id: UUID '{organization_b_id}', label: 'organization-b-before' }}, {{ _id: UUID '{}', organization_id: UUID '{organization_b_id}', label: 'organization-b-before-2' }};",
             Uuid::now_v7()
         ))
         .await?;
@@ -3037,9 +3035,9 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
 
     remove_recovery_container();
     recovery_volume_operation(
-        "rm -rf /data/recovery/org_b_log.backup && cp -a /data/recovery/org_b_log /data/recovery/org_b_log.backup && rm -rf /data/recovery/org_b_log",
+        "rm -rf /data/recovery/organization_b_log.backup && cp -a /data/recovery/organization_b_log /data/recovery/organization_b_log.backup && rm -rf /data/recovery/organization_b_log",
     )?;
-    eprintln!("XF-4 recovery phase: org_b log backed up and removed");
+    eprintln!("XF-4 recovery phase: organization_b log backed up and removed");
 
     start_recovery_node(None)?;
     let failure_logs = wait_recovery_failure(Duration::from_secs(45)).await?;
@@ -3047,7 +3045,7 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
         failure_logs.contains(&organization_b_database)
             || failure_logs.contains("log state")
             || failure_logs.contains("out-of-sync"),
-        "startup failure logs did not identify the org_b log problem:\n{failure_logs}"
+        "startup failure logs did not identify the organization_b log problem:\n{failure_logs}"
     );
     eprintln!("XF-4 recovery phase: startup without skip failed as expected");
     remove_recovery_container();
@@ -3066,7 +3064,7 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     assert_eq!(rows_a.len(), 2);
     client_a
         .batch_execute(&format!(
-            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_a_id}', label: 'org-a-during-skip' }};",
+            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_a_id}', label: 'organization-a-during-skip' }};",
             Uuid::now_v7()
         ))
         .await?;
@@ -3090,9 +3088,9 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     remove_recovery_container();
 
     recovery_volume_operation(
-        "rm -rf /data/recovery/org_b_log && mv /data/recovery/org_b_log.backup /data/recovery/org_b_log",
+        "rm -rf /data/recovery/organization_b_log && mv /data/recovery/organization_b_log.backup /data/recovery/organization_b_log",
     )?;
-    eprintln!("XF-4 recovery phase: org_b log restored");
+    eprintln!("XF-4 recovery phase: organization_b log restored");
     start_recovery_node(None)?;
     wait_recovery_ready(Duration::from_secs(45)).await?;
     eprintln!("XF-4 recovery phase: node ready after removing XTDB_SKIP_DBS");
@@ -3114,7 +3112,7 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     assert_eq!(rows_b_after.len(), 2);
     client_b
         .batch_execute(&format!(
-            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_b_id}', label: 'org-b-recovered' }};",
+            "INSERT INTO recovery_items RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_b_id}', label: 'organization-b-recovered' }};",
             Uuid::now_v7()
         ))
         .await?;
@@ -3133,7 +3131,7 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     let _ = filer_delete_prefix(&organization_a_prefix).await;
 
     eprintln!(
-        "XF-4 XTDB_SKIP_DBS: startup_without_skip=failed_as_expected skip_ready=ok org_a_writable=ok org_b_dormant=ok restore_log_and_restart=ok org_a_rows=3 org_b_rows=3 topics_cleanup=task_trap"
+        "XF-4 XTDB_SKIP_DBS: startup_without_skip=failed_as_expected skip_ready=ok organization_a_writable=ok organization_b_dormant=ok restore_log_and_restart=ok organization_a_rows=3 organization_b_rows=3 topics_cleanup=task_trap"
     );
     Ok(())
 }

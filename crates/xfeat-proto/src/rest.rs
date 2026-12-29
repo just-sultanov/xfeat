@@ -61,7 +61,7 @@ pub struct CreateTaskRequest {
     pub parent_task_id: Option<TaskId>,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description_md: Option<String>,
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,7 +79,7 @@ pub struct TaskDto {
     pub project_id: ProjectId,
     pub parent_task_id: Option<TaskId>,
     pub title: String,
-    pub description_md: String,
+    pub description: String,
     pub status: TaskStatus,
     pub priority: i32,
     pub assigned_agent_id: Option<AgentId>,

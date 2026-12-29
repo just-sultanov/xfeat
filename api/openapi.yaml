@@ -36,10 +36,10 @@ paths:
       operationId: updateOrganization
       summary: Update organization settings
       description: |
-        `organization_admin+` may update `display_name`, `policy_json`,
-        `internal_egress_allowlist` (stored in `policy_json`) and
-        `retention_days`. Changing `policy_json.allow_self_approval` is
-        owner-only and is rejected with `403 ALLOW_SELF_APPROVAL_OWNER_ONLY`
+        `organization_admin+` may update `display_name`, `policy`,
+        `internal_egress_allowlist` (stored in `policy`) and
+        `retention_days`. Changing `policy.allow_self_approval` requires
+        `organization_owner` and is rejected with `403 ALLOW_SELF_APPROVAL_OWNER_ONLY`
         (PostgreSQL SQLSTATE `42501` is also raised by
         `update_organization_settings()`). Auditors are read-only.
       parameters:
@@ -72,7 +72,7 @@ paths:
       operationId: listOrganizationMemberships
       summary: List organization memberships
       description: |
-        `organization_admin+` or `auditor` (read-only) can list memberships.
+        `organization_admin+` or `organization_auditor` (read-only) can list memberships.
         Member-level callers receive `403`.
       responses:
         "200":
@@ -96,10 +96,11 @@ paths:
       operationId: createOrganizationMembership
       summary: Add an organization membership
       description: |
-        `organization_admin+` may add non-owner members; assigning
-        `organization_owner` is owner-only (`403 ORGANIZATION_OWNER_REQUIRED`).
+        `organization_admin+` may add members other than `organization_owner`;
+        assigning `organization_owner` requires `organization_owner`
+        (`403 ORGANIZATION_OWNER_REQUIRED`).
         For a target without a profile, `email` and `display_name` are
-        required. Auditors cannot hold project or team roles.
+        required. `organization_auditor` cannot hold project or team roles.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -138,8 +139,9 @@ paths:
       operationId: updateOrganizationMembership
       summary: Change an organization membership role
       description: |
-        Assignment or removal of `organization_owner` is owner-only. Demoting
-        the last `organization_owner` returns `409 LAST_ORGANIZATION_OWNER`.
+        Assignment or removal of `organization_owner` requires
+        `organization_owner`. Demoting the last `organization_owner` returns
+        `409 LAST_ORGANIZATION_OWNER`.
         Auditors cannot mutate (`403 AUDITOR_READ_ONLY`).
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
@@ -217,8 +219,8 @@ paths:
       operationId: createInvitation
       summary: Create an organization invitation
       description: |
-        `organization_admin+` may invite non-owner roles. Only
-        `organization_owner` may invite with `organization_owner`
+        `organization_admin+` may invite roles other than `organization_owner`.
+        Only `organization_owner` may invite with `organization_owner`
         (`403 ORGANIZATION_OWNER_REQUIRED`). The raw token is returned once;
         only its SHA-256 is stored.
       parameters:
@@ -282,7 +284,7 @@ paths:
     get:
       operationId: listProjectMemberships
       summary: List project memberships
-      description: Any role with read access to the project (`viewer+` or `auditor`).
+      description: Any role with read access to the project (`project_viewer+` or `organization_auditor`).
       responses:
         "200":
           description: Project membership list.
@@ -309,7 +311,7 @@ paths:
       description: |
         Requires `project_admin+` on the project or `organization_admin+`.
         The target user must be an organization member; project roles are not
-        assignable to an `auditor`. Auditors receive `403 AUDITOR_READ_ONLY`.
+        assignable to an `organization_auditor`. `organization_auditor` callers receive `403 AUDITOR_READ_ONLY`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -451,7 +453,7 @@ paths:
       operationId: listAgentGrants
       summary: List active agent grants
       description: |
-        Organization `owner`/`admin` and `auditor` see all active grants of the
+        Organization `organization_owner`/`organization_admin` and `organization_auditor` see all active grants of the
         organization; a `project_admin` sees grants intersecting projects they
         administer. `organization_id` is optional for multi-organization users.
       parameters:
@@ -481,7 +483,7 @@ paths:
         Requires `project_admin+` on every `project_ids` entry (or
         `organization_admin+`). `allowed_secret_ids` must reference secrets of
         those same projects; otherwise `403 SECRET_OUT_OF_GRANT_SCOPE`.
-        Auditors receive `403 AUDITOR_READ_ONLY`.
+        `organization_auditor` callers receive `403 AUDITOR_READ_ONLY`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -534,7 +536,7 @@ paths:
       operationId: replayRun
       summary: Create a replay run
       description: |
-        `auditor` and project `viewer` receive `403 RUN_REPLAY_FORBIDDEN`
+        `organization_auditor` and `project_viewer` receive `403 RUN_REPLAY_FORBIDDEN`
         because replay creates a run and sandbox. Creates a new queued run with
         `replay_of_run_id`, `replay_mode` (`frozen_context` default or
         `fresh_context`) and the source effective selector. An erased source
@@ -593,7 +595,7 @@ paths:
       operationId: bootstrapOrganization
       summary: Bootstrap a root organization
       description: |
-        Allowed only when `XFEAT_ALLOW_SELF_SERVE_ORG_CREATION=true` or the
+        Allowed only when `XFEAT_ALLOW_SELF_SERVE_ORGANIZATION_CREATION=true` or the
         authenticated email is in `XFEAT_BOOTSTRAP_ADMIN_EMAILS`, otherwise
         `403 ORGANIZATION_BOOTSTRAP_FORBIDDEN`. Runs the provisioning saga
         `provisioning -> active | provisioning_failed` selecting an active
@@ -656,9 +658,9 @@ paths:
       operationId: createChildOrganization
       summary: Create a child organization
       description: |
-        Parent `organization_owner` only; appoints the child primary owner
-        (`owner_user_id`, default caller) and optionally sets an initial
-        `policy_floor_json`. The child is isolated by its own tenant rows and
+        Parent `organization_owner` only; appoints the child primary
+        `organization_owner` (`owner_user_id`, default caller) and optionally sets an initial
+        `parent_policy_floor`. The child is isolated by its own tenant rows and
         XTDB database; no membership is granted to other parent members.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
@@ -691,7 +693,7 @@ paths:
       summary: Update the parent policy floor of a child organization
       description: |
         `{organization_id}` is the child organization. The parent
-        `organization_owner` updates `parent_policy_floor_json` via
+        `organization_owner` updates `parent_policy_floor` via
         `update_child_policy_floor()`. Weakening an existing floor returns
         `422 SANDBOX_POLICY_WEAKENING`.
       parameters:
@@ -886,7 +888,7 @@ paths:
       description: |
         Merges `parent_organization floor -> organization sandbox_policy ->
         project sandbox_policy` strictly as strengthening. Any role with read
-        access to the project (`viewer+` or `auditor`) may read it.
+        access to the project (`project_viewer+` or `organization_auditor`) may read it.
       responses:
         "200":
           description: Effective SandboxPolicy.
@@ -1008,7 +1010,7 @@ paths:
     get:
       operationId: listTeamMembers
       summary: List team memberships
-      description: Requires `organization_admin+` or a `lead` of the given team.
+      description: Requires `organization_admin+` or a `team_lead` of the given team.
       responses:
         "200":
           description: Team membership list.
@@ -1026,8 +1028,8 @@ paths:
       operationId: addTeamMember
       summary: Add or update a team membership
       description: |
-        Requires `organization_admin+` or team `lead`. Stores `team_role IN
-        ('lead','member')` in `team_memberships` under `FORCE RLS`; auditors
+        Requires `organization_admin+` or `team_lead`. Stores `team_role IN
+        ('team_lead','team_member')` in `team_memberships` under `FORCE RLS`; `organization_auditor`
         cannot hold team roles.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
@@ -1065,7 +1067,7 @@ paths:
       summary: Remove a team membership
       description: |
         Removes `team_memberships` row (`user_id` query or JSON body).
-        Requires `organization_admin+` or team `lead`.
+        Requires `organization_admin+` or `team_lead`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
         - name: user_id
@@ -1113,7 +1115,7 @@ paths:
       summary: Create an agent profile
       description: |
         Project profile requires `project_admin+`; team-wide profile requires
-        `organization_admin+` or a `lead` of `owner_team_id`. The agent policy
+        `organization_admin+` or a `team_lead` of `owner_team_id`. The agent policy
         must not weaken the organization floor; `delegation_policy=auto_accept`
         requires a non-empty `allowed_caller_project_ids` allowlist.
       parameters:
@@ -1230,7 +1232,7 @@ paths:
       operationId: createTask
       summary: Create a task
       description: |
-        Requires `member+` on the project (`project_admin`, `member`) or
+        Requires `project_member+` on the project (`project_admin`, `project_member`) or
         `organization_admin+`. `retry_on_agent_error` defaults to `false`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
@@ -1283,7 +1285,7 @@ paths:
       operationId: updateTask
       summary: Update a task
       description: |
-        Supports `description_md`, `retry_on_agent_error`, status transitions
+        Supports `description`, `retry_on_agent_error`, status transitions
         per the task FSM and related references; increments `version`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
@@ -1425,8 +1427,8 @@ paths:
       operationId: createTaskRun
       summary: Create a queued run for a task
       description: |
-        Requires `member+` on the project. Computes and stores
-        `effective_node_selector_json` from `parent_organization ->
+        Requires `project_member+` on the project. Computes and stores
+        `effective_node_selector` from `parent_organization ->
         organization -> project -> agent -> task`; an empty runtime
         intersection or conflicting selector returns `422`. Records
         `run.queued` domain event and audit event and returns `X-Tx-Id`.
@@ -1505,7 +1507,7 @@ paths:
       operationId: cancelRun
       summary: Cancel a non-terminal run
       description: |
-        Requires `member+` on the run project. Transitions any non-terminal
+        Requires `project_member+` on the run project. Transitions any non-terminal
         run to `cancelled`, bumps `fencing_token`, writes a `run_transitions`
         journal entry, domain event and audit event. Terminal transitions
         return `409 INVALID_STATE_TRANSITION`.
@@ -1563,7 +1565,7 @@ paths:
       operationId: listAuditEvents
       summary: List append-only audit events
       description: |
-        Requires `auditor` or `organization_admin+`. Reads directly from
+        Requires `organization_auditor` or `organization_admin+`. Reads directly from
         XTDB `audit_events` (best-effort, append-only without synchronous
         chaining; WormAuditExporter chains segments later).
       parameters:
@@ -1640,7 +1642,7 @@ paths:
       summary: List registered worker nodes
       description: |
         Lists `worker_nodes` filtered by the caller's role: `organization_owner`
-        and `organization_admin` see all nodes of the organization; members see
+        and `organization_admin` see all nodes of the organization; `organization_member` callers see
         their own `personal_local` nodes and `project_dedicated` nodes of
         projects they administer.
       parameters:
@@ -1710,8 +1712,8 @@ paths:
       operationId: listApprovals
       summary: List trusted server-side approvals
       description: |
-        Lists approvals visible to the caller: team `lead` membership for the
-        owning (or escalated) team plus explicit `member+` RBAC on
+        Lists approvals visible to the caller: `team_lead` membership for the
+        owning (or escalated) team plus explicit `project_member+` RBAC on
         `target_project_id`, or the final escalation level for
         `organization_admin+`. Self-approval visibility is still filtered by
         the decision rule on `POST /v1/approvals/{approval_id}/decide`.
@@ -1755,11 +1757,11 @@ paths:
       operationId: decideApproval
       summary: Approve or reject a pending approval
       description: |
-        Requires `team_role = 'lead'` in `team_memberships` for the owning (or
+        Requires `team_role = 'team_lead'` in `team_memberships` for the owning (or
         escalated) team, or the final escalation level with
         `organization_admin+`, **and** explicit RBAC on `target_project_id`.
         Self-approval is forbidden (`403 SELF_APPROVAL_FORBIDDEN`) unless
-        `organizations.policy_json.allow_self_approval = true`; a missing team
+        `organizations.policy.allow_self_approval = true`; a missing team
         lead role returns `403 APPROVAL_LEAD_REQUIRED` and missing RBAC on the
         target project returns `403 APPROVAL_PROJECT_ACCESS_DENIED`.
         Approving the last pending approval atomically transitions the run
@@ -2019,7 +2021,7 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
     Forbidden:
-      description: RBAC/ABAC denial, auditor read-only or owner-only rule.
+      description: RBAC/ABAC denial, `organization_auditor` read-only or `organization_owner`-only rule.
       content:
         application/json:
           schema:
@@ -2076,10 +2078,18 @@ components:
               type: object
     OrganizationRole:
       type: string
-      enum: [organization_owner, organization_admin, member, auditor]
+      description: Canonical organization roles.
+      enum:
+        [
+          organization_owner,
+          organization_admin,
+          organization_member,
+          organization_auditor,
+        ]
     ProjectRole:
       type: string
-      enum: [project_admin, member, viewer]
+      description: Canonical project roles; `project_viewer` exists only at the project level.
+      enum: [project_admin, project_member, project_viewer]
     UpdateOrganizationRequest:
       type: object
       additionalProperties: false
@@ -2088,7 +2098,7 @@ components:
           type: string
           minLength: 1
           maxLength: 200
-        policy_json:
+        policy:
           type: object
         internal_egress_allowlist:
           type: array
@@ -2110,8 +2120,8 @@ components:
         - provisioning_status
         - retention_days
         - active_embedding_model
-        - parent_policy_floor_json
-        - policy_json
+        - parent_policy_floor
+        - policy
       properties:
         id:
           type: string
@@ -2137,9 +2147,9 @@ components:
           type: integer
         active_embedding_model:
           type: string
-        parent_policy_floor_json:
+        parent_policy_floor:
           type: object
-        policy_json:
+        policy:
           type: object
     Membership:
       type: object
@@ -2371,7 +2381,7 @@ components:
           format: email
         role:
           $ref: "#/components/schemas/OrganizationRole"
-        initial_project_roles_json:
+        initial_project_roles:
           type: array
           items:
             $ref: "#/components/schemas/ProjectRoleAssignment"
@@ -2385,7 +2395,7 @@ components:
         - organization_id
         - invited_email
         - role
-        - initial_project_roles_json
+        - initial_project_roles
         - token
         - expires_at
       properties:
@@ -2399,7 +2409,7 @@ components:
           type: string
         role:
           $ref: "#/components/schemas/OrganizationRole"
-        initial_project_roles_json:
+        initial_project_roles:
           type: array
         token:
           type: string
@@ -2429,7 +2439,7 @@ components:
           type: integer
           minimum: 1
           default: 90
-        policy_json:
+        policy:
           type: object
     OrganizationListResponse:
       type: object
@@ -2473,9 +2483,9 @@ components:
         retention_days:
           type: integer
           minimum: 1
-        policy_json:
+        policy:
           type: object
-        policy_floor_json:
+        parent_policy_floor:
           $ref: "#/components/schemas/SandboxPolicy"
     ChildOrganization:
       type: object
@@ -2485,7 +2495,7 @@ components:
         - slug
         - display_name
         - provisioning_status
-        - parent_policy_floor_json
+        - parent_policy_floor
       properties:
         id:
           type: string
@@ -2500,7 +2510,7 @@ components:
         provisioning_status:
           type: string
           enum: [provisioning, active, provisioning_failed, purging]
-        parent_policy_floor_json:
+        parent_policy_floor:
           $ref: "#/components/schemas/SandboxPolicy"
     ChildOrganizationListResponse:
       type: object
@@ -2513,9 +2523,9 @@ components:
     UpdatePolicyFloorRequest:
       type: object
       additionalProperties: false
-      required: [policy_floor_json]
+      required: [parent_policy_floor]
       properties:
-        policy_floor_json:
+        parent_policy_floor:
           $ref: "#/components/schemas/SandboxPolicy"
         child_organization_id:
           type: [string, "null"]
@@ -2523,12 +2533,12 @@ components:
           description: Optional child id when the path organization is the parent.
     PolicyFloorResponse:
       type: object
-      required: [child_organization_id, parent_policy_floor_json]
+      required: [child_organization_id, parent_policy_floor]
       properties:
         child_organization_id:
           type: string
           format: uuid
-        parent_policy_floor_json:
+        parent_policy_floor:
           $ref: "#/components/schemas/SandboxPolicy"
     DeleteInvitationRequest:
       type: object
@@ -2545,7 +2555,7 @@ components:
         - organization_id
         - invited_email
         - role
-        - initial_project_roles_json
+        - initial_project_roles
         - invited_by_user_id
         - expires_at
         - accepted_at
@@ -2562,7 +2572,7 @@ components:
           type: string
         role:
           $ref: "#/components/schemas/OrganizationRole"
-        initial_project_roles_json:
+        initial_project_roles:
           type: array
         invited_by_user_id:
           type: string
@@ -2666,7 +2676,7 @@ components:
         - display_name
         - status
         - require_attested_sandbox
-        - sandbox_policy_json
+        - sandbox_policy
         - created_by_organization_member_id
       properties:
         id:
@@ -2687,7 +2697,7 @@ components:
           enum: [active, archived]
         require_attested_sandbox:
           type: boolean
-        sandbox_policy_json:
+        sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
         created_by_organization_member_id:
           type: string
@@ -2721,7 +2731,7 @@ components:
           format: uuid
         require_attested_sandbox:
           type: [boolean, "null"]
-        sandbox_policy_json:
+        sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
     UpdateProjectRequest:
       type: object
@@ -2737,7 +2747,7 @@ components:
           enum: [active, archived, null]
         require_attested_sandbox:
           type: [boolean, "null"]
-        sandbox_policy_json:
+        sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
     Team:
       type: object
@@ -2747,7 +2757,7 @@ components:
         - parent_team_id
         - slug
         - display_name
-        - default_skill_bundles_json
+        - default_skill_bundles
         - approval_escalation_timeout_sec
       properties:
         id:
@@ -2763,7 +2773,7 @@ components:
           type: string
         display_name:
           type: string
-        default_skill_bundles_json:
+        default_skill_bundles:
           type: array
         approval_escalation_timeout_sec:
           type: [integer, "null"]
@@ -2794,7 +2804,7 @@ components:
         parent_team_id:
           type: [string, "null"]
           format: uuid
-        default_skill_bundles_json:
+        default_skill_bundles:
           type: array
         approval_escalation_timeout_sec:
           type: [integer, "null"]
@@ -2807,7 +2817,7 @@ components:
         parent_team_id:
           type: [string, "null"]
           format: uuid
-        default_skill_bundles_json:
+        default_skill_bundles:
           type: array
         approval_escalation_timeout_sec:
           type: [integer, "null"]
@@ -2823,7 +2833,7 @@ components:
           format: uuid
         team_role:
           type: string
-          enum: [lead, member]
+          enum: [team_lead, team_member]
         created_at:
           type: string
           format: date-time
@@ -2845,7 +2855,7 @@ components:
           format: uuid
         team_role:
           type: string
-          enum: [lead, member]
+          enum: [team_lead, team_member]
     RemoveTeamMemberRequest:
       type: object
       additionalProperties: false
@@ -2867,12 +2877,12 @@ components:
         - agent_runtime_kind
         - model_id
         - sandbox_image
-        - node_selector_json
-        - sandbox_policy_json
-        - skills_refs_json
+        - node_selector
+        - sandbox_policy
+        - skill_references
         - skills_lock_sha256
-        - default_repositories_json
-        - capabilities_json
+        - default_repositories
+        - capabilities
         - delegation_policy
         - allowed_caller_project_ids
         - system_prompt_sha256
@@ -2910,17 +2920,17 @@ components:
           type: [string, "null"]
         sandbox_image:
           type: [string, "null"]
-        node_selector_json:
+        node_selector:
           type: object
-        sandbox_policy_json:
+        sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
-        skills_refs_json:
+        skill_references:
           type: array
         skills_lock_sha256:
           type: [string, "null"]
-        default_repositories_json:
+        default_repositories:
           type: array
-        capabilities_json:
+        capabilities:
           type: object
         delegation_policy:
           type: string
@@ -2976,17 +2986,17 @@ components:
           type: [string, "null"]
         sandbox_image:
           type: [string, "null"]
-        node_selector_json:
+        node_selector:
           type: object
-        sandbox_policy_json:
+        sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
-        skills_refs_json:
+        skill_references:
           type: array
         skills_lock_sha256:
           type: [string, "null"]
-        default_repositories_json:
+        default_repositories:
           type: array
-        capabilities_json:
+        capabilities:
           type: object
         delegation_policy:
           type: [string, "null"]
@@ -3017,17 +3027,17 @@ components:
           type: [string, "null"]
         sandbox_image:
           type: [string, "null"]
-        node_selector_json:
+        node_selector:
           type: object
-        sandbox_policy_json:
+        sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
-        skills_refs_json:
+        skill_references:
           type: array
         skills_lock_sha256:
           type: [string, "null"]
-        default_repositories_json:
+        default_repositories:
           type: array
-        capabilities_json:
+        capabilities:
           type: object
         delegation_policy:
           type: [string, "null"]
@@ -3048,11 +3058,11 @@ components:
         - project_id
         - parent_task_id
         - title
-        - description_md
+        - description
         - status
         - priority
         - assigned_agent_id
-        - node_selector_json
+        - node_selector
         - retry_on_agent_error
         - created_by_organization_member_id
         - version
@@ -3071,8 +3081,9 @@ components:
           format: uuid
         title:
           type: string
-        description_md:
+        description:
           type: [string, "null"]
+          description: Markdown task description.
         status:
           type: string
           enum:
@@ -3089,7 +3100,7 @@ components:
         assigned_agent_id:
           type: [string, "null"]
           format: uuid
-        node_selector_json:
+        node_selector:
           type: object
         retry_on_agent_error:
           type: boolean
@@ -3121,8 +3132,9 @@ components:
           type: string
           minLength: 1
           maxLength: 500
-        description_md:
+        description:
           type: [string, "null"]
+          description: Markdown task description.
         status:
           type: [string, "null"]
         priority:
@@ -3130,7 +3142,7 @@ components:
         assigned_agent_id:
           type: [string, "null"]
           format: uuid
-        node_selector_json:
+        node_selector:
           type: object
         retry_on_agent_error:
           type: [boolean, "null"]
@@ -3144,8 +3156,9 @@ components:
           format: uuid
         title:
           type: [string, "null"]
-        description_md:
+        description:
           type: [string, "null"]
+          description: Markdown task description.
         status:
           type: [string, "null"]
         priority:
@@ -3153,7 +3166,7 @@ components:
         assigned_agent_id:
           type: [string, "null"]
           format: uuid
-        node_selector_json:
+        node_selector:
           type: object
         retry_on_agent_error:
           type: [boolean, "null"]
@@ -3193,7 +3206,7 @@ components:
         - triggered_by_organization_member_id
         - assigned_node_id
         - selected_sandbox_runtime
-        - effective_node_selector_json
+        - effective_node_selector
         - execution_mode
         - replay_of_run_id
         - replay_mode
@@ -3224,7 +3237,7 @@ components:
           format: uuid
         selected_sandbox_runtime:
           type: [string, "null"]
-        effective_node_selector_json:
+        effective_node_selector:
           type: object
         execution_mode:
           type: string
@@ -3398,7 +3411,7 @@ components:
           type: integer
         agent_profile_version:
           type: integer
-        skill_bundles_pinned_json:
+        skill_bundles_pinned:
           type: array
         skills_lock_sha256:
           type: [string, "null"]
@@ -3416,16 +3429,18 @@ components:
           type: [string, "null"]
         sandbox_policy_sha256:
           type: [string, "null"]
-        workspace_repositories_json:
+        workspace_repositories:
           type: array
         sandbox_image_digest:
           type: [string, "null"]
-        memory_refs_json:
+        memory_references:
           type: array
         secret_ids_bound:
           type: array
         secret_names_bound:
-          type: [string, "null"]
+          type: array
+          items:
+            type: string
         prompt_bundle_s3_key:
           type: [string, "null"]
         prompt_bundle_sha256:
@@ -3444,7 +3459,7 @@ components:
         - resource_id
         - decision
         - client_ip_hmac
-        - metadata_json
+        - metadata
       properties:
         id:
           type: string
@@ -3468,7 +3483,7 @@ components:
           type: string
         client_ip_hmac:
           type: string
-        metadata_json:
+        metadata:
           type: object
         recorded_system_from:
           type: [string, "null"]

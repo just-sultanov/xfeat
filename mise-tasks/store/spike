@@ -2,11 +2,11 @@
 #MISE description="Run the XF-9 WORM, organization purge and backup/restore spike tests"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-redact="$repo_root/mise-tasks/evidence/redact"
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
 
 main() {
-cd "$repo_root"
+cd "$repository_root"
 
 xtdb_image='ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c'
 seaweed_image='chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef'
@@ -184,7 +184,7 @@ docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$tmp_
 
 docker run -d --name "$xtdb_container" --network "$network" --network-alias xtdb \
   -p 127.0.0.1:15436:5432 -p 127.0.0.1:18081:8080 \
-  -v "$repo_root/crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml:/config/config.yaml:ro" \
+  -v "$repository_root/crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml:/config/config.yaml:ro" \
   -e KAFKA_BOOTSTRAP_SERVERS=kafka:9092 \
   -e XTDB_LOG_TOPIC=xtdb-log \
   -e XTDB_REPLICA_LOG_TOPIC=xtdb-log-replica \
@@ -219,7 +219,7 @@ export XFEAT_STORE_SPIKE_SEAWEED_IMAGE="$seaweed_image"
 export XFEAT_STORE_SPIKE_KAFKA_IMAGE="$kafka_image"
 export XFEAT_STORE_SPIKE_PG_IMAGE="$pg_image"
 export XFEAT_STORE_SPIKE_NETWORK="$network"
-export XFEAT_STORE_SPIKE_REPO_ROOT="$repo_root"
+export XFEAT_STORE_SPIKE_REPOSITORY_ROOT="$repository_root"
 
 rustc --version
 cargo --version

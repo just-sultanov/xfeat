@@ -30,7 +30,7 @@ Run this checklist on the diff and its related docs; report concrete files/lines
    - A2UI production pin `0.9.1`; `1.0` RC isolated behind adapter. Claude subscription login uses official unmodified binary without token interception.
 
 4. **Naming and data model**
-   - Check full canonical names (`organization_id`, `projection_*`, `repository_id`, `change_sets`, `owner_team_id`, `secret_id`) and absence of forbidden abbreviations (`org_id`, `proj_*`, `repo_id`, `changesets`, `repo.`, etc.).
+   - Check full canonical names (`organization_id`, `projection_*`, `repository_id`, `change_sets`, `owner_team_id`, `secret_id`) and absence of forbidden abbreviations (short forms of `organization`, `repository`, `project` and `change_set`; rules live in `_typos.toml` and `mise run lint:naming`).
    - Check `UserId` vs `OrganizationMemberId` boundaries, UUIDv7, `agent_runtime_kind`, and `runs.status ↔ run_queue.status` mapping.
 
 5. **Verification / honesty**

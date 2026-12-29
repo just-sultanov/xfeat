@@ -118,8 +118,8 @@ pub struct SigningPolicy {
     pub expected_parents: Vec<String>,
     pub allowed_authors: Vec<CommitIdentity>,
     pub allowed_committers: Vec<CommitIdentity>,
-    pub changeset_id: String,
-    pub changeset_state: ChangeSetState,
+    pub change_set_id: String,
+    pub change_set_state: ChangeSetState,
 }
 
 impl SigningPolicy {
@@ -130,8 +130,8 @@ impl SigningPolicy {
         if self.expected_branch.is_empty() || self.expected_branch.contains('\n') {
             return Err(SshSigningError::InvalidPolicy("invalid expected_branch"));
         }
-        if self.changeset_id.is_empty() {
-            return Err(SshSigningError::InvalidPolicy("empty changeset_id"));
+        if self.change_set_id.is_empty() {
+            return Err(SshSigningError::InvalidPolicy("empty change_set_id"));
         }
         if self.allowed_authors.is_empty() || self.allowed_committers.is_empty() {
             return Err(SshSigningError::InvalidPolicy(
@@ -492,7 +492,7 @@ impl SshSigningProxy {
         request: &SigningRequest,
     ) -> Result<SignedSignature, SshSigningError> {
         self.binding.allows(peer)?;
-        if self.binding.policy.changeset_state != ChangeSetState::Open {
+        if self.binding.policy.change_set_state != ChangeSetState::Open {
             return Err(SshSigningError::ChangeSetNotOpen);
         }
         if request.target_ref != self.binding.expected_branch {
@@ -768,12 +768,12 @@ mod tests {
         let trusted = identity()?;
         let policy = SigningPolicy {
             run_id: "run-xf7".to_string(),
-            expected_branch: "refs/heads/agent/task-xf7/run-xf7/1/repo".to_string(),
+            expected_branch: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
             expected_parents: Vec::new(),
             allowed_authors: vec![trusted.clone()],
             allowed_committers: vec![trusted],
-            changeset_id: "changeset-xf7".to_string(),
-            changeset_state: ChangeSetState::Open,
+            change_set_id: "change_set-xf7".to_string(),
+            change_set_state: ChangeSetState::Open,
         };
         Ok(SigningBinding {
             run_id: "run-xf7".to_string(),
@@ -845,7 +845,7 @@ mod tests {
         let forged = "Eve <eve@evil.invalid>";
         for raw in [root_commit(forged, trusted), root_commit(trusted, forged)] {
             let request = SigningRequest {
-                target_ref: "refs/heads/agent/task-xf7/run-xf7/1/repo".to_string(),
+                target_ref: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
                 raw_commit: raw,
             };
             assert!(matches!(
@@ -857,10 +857,10 @@ mod tests {
     }
 
     #[test]
-    fn wrong_parent_ref_fence_and_closed_changeset_rejected() -> Result<(), SshSigningError> {
+    fn wrong_parent_ref_fence_and_closed_change_set_rejected() -> Result<(), SshSigningError> {
         let proxy = proxy()?;
         let trusted = "XFeat Bot <bot@xfeat.invalid>";
-        let good_ref = "refs/heads/agent/task-xf7/run-xf7/1/repo";
+        let good_ref = "refs/heads/agent/task-xf7/run-xf7/1/repository";
         let mut wrong_ref = SigningRequest {
             target_ref: "refs/heads/main".to_string(),
             raw_commit: root_commit(trusted, trusted),
@@ -895,7 +895,7 @@ mod tests {
         );
 
         let mut closed_binding = binding()?;
-        closed_binding.policy.changeset_state = ChangeSetState::Closed;
+        closed_binding.policy.change_set_state = ChangeSetState::Closed;
         let closed_proxy = SshSigningProxy::new(
             closed_binding,
             BotSigningKey::from_seed("bot@xfeat", [7; 32])?,
@@ -926,7 +926,7 @@ mod tests {
         // Ensure the typed request path still works.
         let mut request_bytes = Vec::new();
         request_bytes.extend_from_slice(SIGN_REQUEST_MAGIC);
-        request_bytes.extend_from_slice(b"refs/heads/agent/task-xf7/run-xf7/1/repo\n");
+        request_bytes.extend_from_slice(b"refs/heads/agent/task-xf7/run-xf7/1/repository\n");
         request_bytes.extend_from_slice(&root_commit(
             "XFeat Bot <bot@xfeat.invalid>",
             "XFeat Bot <bot@xfeat.invalid>",

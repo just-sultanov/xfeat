@@ -50,6 +50,10 @@ run = "hk validate"
 description = "Install the git hooks"
 run = "hk install --mise"
 
+[tasks."hk:check"]
+description = "Run the hk check hook on unstaged files for immediate diagnostics"
+run = "hk check --unstaged"
+
 [tasks."mise:fmt"]
 description = "Format mise configuration"
 run = "mise fmt"
@@ -71,8 +75,8 @@ description = "Lint Markdown"
 run = "markdownlint-cli2 '**/*.md'"
 
 [tasks."typos:lint"]
-description = "Check spelling"
-run = "git ls-files -z --cached --others --exclude-standard | xargs -0 typos --force-exclude"
+description = "Check spelling and forbidden domain abbreviations"
+run = "typos --force-exclude ."
 
 [tasks."shellcheck:lint"]
 description = "Lint shell scripts"
@@ -141,7 +145,6 @@ description = "Run every lint check"
 # The checks are independent, so `depends` may run them in parallel.
 depends = [
   "hk:validate",
-  "lint:naming",
   "mise:lint",
   "apm:audit",
   "taplo:lint",

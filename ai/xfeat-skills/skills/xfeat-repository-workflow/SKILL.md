@@ -1,5 +1,5 @@
 ---
-name: xfeat-repo-workflow
+name: xfeat-repository-workflow
 description: Use when working on, editing, reviewing, or starting any task in the XFeat repository, including picking up an XF GitHub issue, docs/specification changes, and future Rust implementation. Consult this skill before changing docs, specs, configuration, or code so the repository workflow, mise command surface, evidence conventions, authoritative sources, revision-7 invariants, full-name rules, ADR/issue/traceability synchronization, and APM-managed skills are followed.
 ---
 
@@ -51,9 +51,9 @@ Follow this for every `XF-<N>` task; the canonical process is `docs/process/issu
 ## Domain and naming guardrails
 
 - Use full canonical names without abbreviations across SQL, Rust, JSON/CBOR/Protobuf, REST, MCP, S3 keys, and audit: `organization_id`, `projection_*`, `repository_id`, `repository_dependencies`, `change_sets`/`change_set_id`, `owner_team_id`, `secret_id`.
-- Forbidden synonyms (checked by `mise run lint:naming` with word boundaries, excluding `projection_*`): `org_id`, `org_owner`, `org_admin`, `org_memberships`, `proj_<letter>`, `repo_id`, `repo_dependencies`, `repo_bindings_json`, `changesets`, `repo.`. Only the glossary allowlist of technical abbreviations is allowed.
+- Forbidden synonyms (checked by `mise run lint:naming` via `_typos.toml` rules, excluding `projection_*`): short forms of `organization`, `repository`, `project` and `change_set` words in any identifier case. Only the glossary allowlist of technical abbreviations is allowed.
 - Do not mix identity domains: `UserId` (`*_user_id`, global `users.id`) is PostgreSQL IAM/operational tables only; `OrganizationMemberId` (`*_organization_member_id`, and `actor_id` for `organization_member`) is used across XTDB domain tables, `audit_events`, and `run_queue`. Mapping happens only at the `xfeat-server` boundary.
-- All entities use UUIDv7. Runtime selection always uses `agent_runtime_kind` with the glossary dictionary; `agents.agent_runtime_kind` takes priority and conflicting `tasks.node_selector_json` values return `422`.
+- All entities use UUIDv7. Runtime selection always uses `agent_runtime_kind` with the glossary dictionary; `agents.agent_runtime_kind` takes priority and conflicting `tasks.node_selector` values return `422`.
 - Translation/localization of skill instructions must not rename domain identifiers or contradict these rules; keep project docs and skills in English unless the user explicitly requests another language.
 
 ## Revision-7 invariants

@@ -2,11 +2,11 @@
 #MISE description="Run the XF-13 macOS libkrun/krunkit microVM spike"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-redact="$repo_root/mise-tasks/evidence/redact"
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
 
 main() {
-cd "$repo_root"
+cd "$repository_root"
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
   echo "sandbox:spike: XF-13 requires macOS arm64" >&2
@@ -23,7 +23,7 @@ linux_virt_sha256='4562d3208109d16b778cc01842be2c3372d4b7a9d57c34b410e130fd27ac7
 systemd_boot_url='https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/systemd-boot-262.2-r0.apk'
 systemd_boot_sha256='49e974bf273e1d9ff3c2670b93079e3771e1a230d367a5ca3d68cb06bbc199f7'
 
-workdir="$repo_root/target/xf13-spike"
+workdir="$repository_root/target/xf13-spike"
 rm -rf "$workdir"
 mkdir -p "$workdir/rootfs/lib/modules" "$workdir/esp/EFI/BOOT" "$workdir/esp/loader/entries"
 

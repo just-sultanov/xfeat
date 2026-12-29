@@ -2,11 +2,11 @@
 #MISE description="Run the XF-2/XF-3/XF-4 XTDB 2.2.1 spike tests"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-redact="$repo_root/mise-tasks/evidence/redact"
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
 
 main() {
-cd "$repo_root"
+cd "$repository_root"
 
 image='ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c'
 kafka_container='xfeat-xtdb-spike-kafka'
@@ -15,7 +15,7 @@ authz_container='xfeat-xtdb-spike-authz'
 poison_container='xfeat-xtdb-spike-poison'
 recovery_container='xfeat-xtdb-spike-recovery'
 recovery_volume='xfeat-xtdb-spike-recovery-data'
-fixtures="$repo_root/crates/xfeat-xtdb/tests/fixtures"
+fixtures="$repository_root/crates/xfeat-xtdb/tests/fixtures"
 
 dc() {
   fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"

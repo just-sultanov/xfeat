@@ -18,18 +18,19 @@ pub use http::{ApiServerHandle, api_router, iam_router, spawn_api_server};
 /// Instance-level policy for `POST /v1/organizations` bootstrap.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BootstrapPolicy {
-    pub allow_self_serve_org_creation: bool,
+    pub allow_self_serve_organization_creation: bool,
     pub bootstrap_admin_emails: Vec<String>,
 }
 
 impl BootstrapPolicy {
     pub fn from_env() -> Self {
-        let allow_self_serve_org_creation = std::env::var("XFEAT_ALLOW_SELF_SERVE_ORG_CREATION")
-            .ok()
-            .is_some_and(|value| {
-                let value = value.trim();
-                value.eq_ignore_ascii_case("true") || value == "1"
-            });
+        let allow_self_serve_organization_creation =
+            std::env::var("XFEAT_ALLOW_SELF_SERVE_ORGANIZATION_CREATION")
+                .ok()
+                .is_some_and(|value| {
+                    let value = value.trim();
+                    value.eq_ignore_ascii_case("true") || value == "1"
+                });
         let bootstrap_admin_emails = std::env::var("XFEAT_BOOTSTRAP_ADMIN_EMAILS")
             .ok()
             .map(|list| {
@@ -41,13 +42,13 @@ impl BootstrapPolicy {
             })
             .unwrap_or_default();
         Self {
-            allow_self_serve_org_creation,
+            allow_self_serve_organization_creation,
             bootstrap_admin_emails,
         }
     }
 
     pub fn allows(&self, email: Option<&str>) -> bool {
-        if self.allow_self_serve_org_creation {
+        if self.allow_self_serve_organization_creation {
             return true;
         }
         match email {

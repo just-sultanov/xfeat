@@ -589,7 +589,7 @@ impl AuthService {
         };
         let invitation_row =
             sqlx::query_as::<_, (String, String, Value, Option<DateTime<Utc>>, DateTime<Utc>)>(
-                "SELECT invited_email, role, initial_project_roles_json, accepted_at, expires_at \
+                "SELECT invited_email, role, initial_project_roles, accepted_at, expires_at \
              FROM organization_invitations \
              WHERE id = $1::UUID AND token_sha256 = $2 AND organization_id = $3::UUID \
              FOR UPDATE",
@@ -684,7 +684,7 @@ impl AuthService {
         .bind(&role)
         .execute(tx.connection())
         .await?;
-        if role != "auditor" {
+        if role != "organization_auditor" {
             let projects = initial_projects.as_array().cloned().unwrap_or_default();
             for entry in projects {
                 let Some(project_id) = entry
@@ -694,17 +694,23 @@ impl AuthService {
                 else {
                     let _ = tx.rollback().await;
                     return Err(AuthError::validation(
-                        "initial_project_roles_json contains an invalid project_id",
+                        "initial_project_roles contains an invalid project_id",
                     ));
                 };
-                let Some(project_role) = entry
-                    .get("project_role")
-                    .and_then(Value::as_str)
-                    .filter(|value| matches!(*value, "project_admin" | "member" | "viewer"))
+                let Some(project_role) =
+                    entry
+                        .get("project_role")
+                        .and_then(Value::as_str)
+                        .filter(|value| {
+                            matches!(
+                                *value,
+                                "project_admin" | "project_member" | "project_viewer"
+                            )
+                        })
                 else {
                     let _ = tx.rollback().await;
                     return Err(AuthError::validation(
-                        "initial_project_roles_json contains an invalid project_role",
+                        "initial_project_roles contains an invalid project_role",
                     ));
                 };
                 sqlx::query(
@@ -972,7 +978,7 @@ impl AuthService {
         local.list_device_tokens(identity.user_id).await
     }
 
-    /// DELETE /v1/auth/device-tokens/{id}.
+    /// DELETE /v1/auth/device-tokens/{token_id}.
     pub async fn revoke_device_token(
         &self,
         headers: &HeaderMap,

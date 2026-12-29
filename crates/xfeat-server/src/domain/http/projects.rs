@@ -18,13 +18,13 @@ use xfeat_xtdb::{AuditEventInput, DomainEventInput};
 
 use super::{
     audit_ip_hmac, begin_tenant_pg_mutation, execute_domain_mutation_http,
-    find_record_organization, finish_tenant_pg_mutation, load_context_snapshot, load_org_snapshot,
-    map_policy_error, map_sql_error, map_xtdb_error, optional_uuid_literal,
-    organization_sandbox_policy, parse_bool_text, parse_json_body, parse_json_text,
-    parse_optional_i64_text, parse_optional_uuid_text, parse_uuid_text, policy_floor,
-    resolve_single_organization, response_for_tenant_mutation, row_opt_text, row_text,
-    sandbox_policy_from_json, sql_literal, uuid_literal, validate_display_name, validate_slug,
-    xtdb_client_for,
+    find_record_organization, finish_tenant_pg_mutation, load_context_snapshot,
+    load_organization_snapshot, map_policy_error, map_sql_error, map_xtdb_error,
+    optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
+    parse_json_text, parse_optional_i64_text, parse_optional_uuid_text, parse_uuid_text,
+    policy_floor, resolve_single_organization, response_for_tenant_mutation, row_opt_text,
+    row_text, sandbox_policy_from_json, sql_literal, uuid_literal, validate_display_name,
+    validate_slug, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::{AuthContext, list_user_organizations};
@@ -41,7 +41,7 @@ pub(super) struct ProjectView {
     pub(super) display_name: String,
     pub(super) status: String,
     pub(super) require_attested_sandbox: bool,
-    pub(super) sandbox_policy_json: Value,
+    pub(super) sandbox_policy: Value,
     pub(super) created_by_organization_member_id: Uuid,
 }
 
@@ -55,7 +55,7 @@ const PROJECT_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(owner_team_id AS VARCHAR) AS owner_team_id, CAST(slug AS VARCHAR) AS slug, \
     CAST(display_name AS VARCHAR) AS display_name, CAST(status AS VARCHAR) AS status, \
     CAST(require_attested_sandbox AS VARCHAR) AS require_attested_sandbox, \
-    CAST(sandbox_policy_json AS VARCHAR) AS sandbox_policy_json, \
+    CAST(sandbox_policy AS VARCHAR) AS sandbox_policy, \
     CAST(created_by_organization_member_id AS VARCHAR) AS created_by_organization_member_id";
 
 fn project_from_row(row: &tokio_postgres::Row) -> Result<ProjectView, AuthError> {
@@ -70,10 +70,7 @@ fn project_from_row(row: &tokio_postgres::Row) -> Result<ProjectView, AuthError>
             &row_text(row, "require_attested_sandbox")?,
             "require_attested_sandbox",
         )?,
-        sandbox_policy_json: parse_json_text(
-            &row_text(row, "sandbox_policy_json")?,
-            "sandbox_policy_json",
-        )?,
+        sandbox_policy: parse_json_text(&row_text(row, "sandbox_policy")?, "sandbox_policy")?,
         created_by_organization_member_id: parse_uuid_text(
             &row_text(row, "created_by_organization_member_id")?,
             "created_by_organization_member_id",
@@ -131,7 +128,7 @@ pub(super) struct CreateProjectRequest {
     #[serde(default)]
     require_attested_sandbox: Option<bool>,
     #[serde(default)]
-    sandbox_policy_json: Option<Value>,
+    sandbox_policy: Option<Value>,
 }
 
 pub(super) async fn resolve_effective_floor(
@@ -157,14 +154,15 @@ pub(super) async fn create_project(
     let display_name = validate_display_name(&request.display_name)?;
     let organization_id =
         resolve_single_organization(&service, identity.user_id, request.organization_id).await?;
-    let (ctx, summary) = load_org_snapshot(&service, identity.user_id, organization_id).await?;
+    let (ctx, summary) =
+        load_organization_snapshot(&service, identity.user_id, organization_id).await?;
     ctx.require_organization_admin()?;
     let client = xtdb_client_for(&service, organization_id.as_uuid()).await?;
 
-    let floor = policy_floor(&summary.parent_policy_floor_json)?;
-    let organization_policy = organization_sandbox_policy(&summary.policy_json)?;
-    let mut project_policy = match request.sandbox_policy_json {
-        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy_json")?,
+    let floor = policy_floor(&summary.parent_policy_floor)?;
+    let organization_policy = organization_sandbox_policy(&summary.policy)?;
+    let mut project_policy = match request.sandbox_policy {
+        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy")?,
         None => SandboxPolicy::default(),
     };
     let require_attested_sandbox = request.require_attested_sandbox.unwrap_or(true);
@@ -174,8 +172,8 @@ pub(super) async fn create_project(
         );
     }
     let _effective = resolve_effective_floor(&floor, &organization_policy, &project_policy).await?;
-    let policy_json = serde_json::to_value(&project_policy)?;
-    let policy_text = serde_json::to_string(&policy_json)?;
+    let policy = serde_json::to_value(&project_policy)?;
+    let policy_text = serde_json::to_string(&policy)?;
     if let Some(owner_team_id) = request.owner_team_id
         && owner_team_id != Uuid::nil()
         && !team_exists(&client, organization_id.as_uuid(), owner_team_id).await?
@@ -192,7 +190,7 @@ pub(super) async fn create_project(
         display_name: display_name.clone(),
         status: "active".to_string(),
         require_attested_sandbox: project_policy.require_attested_sandbox.unwrap_or(true),
-        sandbox_policy_json: policy_json,
+        sandbox_policy: policy,
         created_by_organization_member_id: ctx.organization_member_id.as_uuid(),
     };
     let response_body = serde_json::to_value(&view)?;
@@ -200,7 +198,7 @@ pub(super) async fn create_project(
         "ASSERT NOT EXISTS (SELECT 1 FROM projects WHERE slug = {}), 'slug conflict'; \
          INSERT INTO projects RECORDS {{ _id: {}, organization_id: {}, owner_team_id: {}, \
          slug: {}, display_name: {}, status: 'active', require_attested_sandbox: {}, \
-         sandbox_policy_json: {}, created_by_organization_member_id: {} }}; \
+         sandbox_policy: {}, created_by_organization_member_id: {} }}; \
          INSERT INTO dag_versions RECORDS {{ _id: {}, organization_id: {}, version: 0 }};",
         sql_literal(&slug),
         uuid_literal(project_id),
@@ -214,13 +212,13 @@ pub(super) async fn create_project(
         sql_literal(&format!("project:{project_id}")),
         uuid_literal(organization_id.as_uuid()),
     );
-    let payload_json = response_body.to_string();
+    let payload = response_body.to_string();
     let events = vec![DomainEventInput::for_organization_member(
         "project",
         project_id,
         "project.created",
         ctx.organization_member_id.as_uuid(),
-        payload_json.clone(),
+        payload.clone(),
     )];
     let audits = vec![AuditEventInput::allow(
         ctx.organization_member_id.as_uuid(),
@@ -265,7 +263,7 @@ pub(super) async fn list_projects(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let organizations: Vec<OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_org_uuid(uuid)?]
+        vec![super::parse_organization_uuid(uuid)?]
     } else {
         list_user_organizations(&service.pools, &service.signer, identity.user_id)
             .await?
@@ -328,7 +326,7 @@ pub(super) struct UpdateProjectRequest {
     #[serde(default)]
     require_attested_sandbox: Option<bool>,
     #[serde(default)]
-    sandbox_policy_json: Option<Value>,
+    sandbox_policy: Option<Value>,
 }
 
 pub(super) async fn update_project(
@@ -345,7 +343,8 @@ pub(super) async fn update_project(
     else {
         return Err(AuthError::not_found("project not found"));
     };
-    let (ctx, summary) = load_org_snapshot(&service, identity.user_id, organization_id).await?;
+    let (ctx, summary) =
+        load_organization_snapshot(&service, identity.user_id, organization_id).await?;
     ctx.require_can_manage_project(project_id)?;
     let Some(current) = fetch_project(&client, project_id).await? else {
         return Err(AuthError::not_found("project not found"));
@@ -366,23 +365,21 @@ pub(super) async fn update_project(
             "project status must be 'active' or 'archived'",
         ));
     }
-    let mut project_policy = sandbox_policy_from_json(
-        &current.sandbox_policy_json,
-        "stored project sandbox_policy_json",
-    )?;
-    if let Some(value) = request.sandbox_policy_json {
-        project_policy = sandbox_policy_from_json(&value, "sandbox_policy_json")?;
+    let mut project_policy =
+        sandbox_policy_from_json(&current.sandbox_policy, "stored project sandbox_policy")?;
+    if let Some(value) = request.sandbox_policy {
+        project_policy = sandbox_policy_from_json(&value, "sandbox_policy")?;
     }
     let require_attested = request
         .require_attested_sandbox
         .unwrap_or(current.require_attested_sandbox);
     project_policy.require_attested_sandbox =
         Some(project_policy.require_attested_sandbox.unwrap_or(false) || require_attested);
-    let floor = policy_floor(&summary.parent_policy_floor_json)?;
-    let organization_policy = organization_sandbox_policy(&summary.policy_json)?;
+    let floor = policy_floor(&summary.parent_policy_floor)?;
+    let organization_policy = organization_sandbox_policy(&summary.policy)?;
     let _effective = resolve_effective_floor(&floor, &organization_policy, &project_policy).await?;
-    let policy_json = serde_json::to_value(&project_policy)?;
-    let policy_text = serde_json::to_string(&policy_json)?;
+    let policy = serde_json::to_value(&project_policy)?;
+    let policy_text = serde_json::to_string(&policy)?;
     let view = ProjectView {
         id: project_id,
         organization_id: organization_id.as_uuid(),
@@ -391,14 +388,14 @@ pub(super) async fn update_project(
         display_name: display_name.clone(),
         status: status.clone(),
         require_attested_sandbox: require_attested,
-        sandbox_policy_json: policy_json,
+        sandbox_policy: policy,
         created_by_organization_member_id: current.created_by_organization_member_id,
     };
     let response_body = serde_json::to_value(&view)?;
     let domain_sql = format!(
         "ASSERT EXISTS (SELECT 1 FROM projects WHERE _id = {}), 'project not found'; \
          UPDATE projects SET display_name = {}, owner_team_id = {}, status = {}, \
-         require_attested_sandbox = {}, sandbox_policy_json = {} WHERE _id = {};",
+         require_attested_sandbox = {}, sandbox_policy = {} WHERE _id = {};",
         uuid_literal(project_id),
         sql_literal(&display_name),
         uuid_literal(owner_team_id),
@@ -515,15 +512,16 @@ pub(super) async fn get_project_effective_policy(
     else {
         return Err(AuthError::not_found("project not found"));
     };
-    let (ctx, summary) = load_org_snapshot(&service, identity.user_id, organization_id).await?;
+    let (ctx, summary) =
+        load_organization_snapshot(&service, identity.user_id, organization_id).await?;
     ctx.require_can_read_project(project_id)?;
     let Some(project) = fetch_project(&client, project_id).await? else {
         return Err(AuthError::not_found("project not found"));
     };
-    let floor = policy_floor(&summary.parent_policy_floor_json)?;
-    let organization_policy = organization_sandbox_policy(&summary.policy_json)?;
+    let floor = policy_floor(&summary.parent_policy_floor)?;
+    let organization_policy = organization_sandbox_policy(&summary.policy)?;
     let project_policy =
-        sandbox_policy_from_json(&project.sandbox_policy_json, "project sandbox_policy_json")?;
+        sandbox_policy_from_json(&project.sandbox_policy, "project sandbox_policy")?;
     let effective =
         SandboxPolicy::merge_floor_layers(&[floor, organization_policy, project_policy])
             .map_err(map_policy_error)?;
@@ -537,7 +535,7 @@ pub(super) struct TeamView {
     pub(super) parent_team_id: Option<Uuid>,
     pub(super) slug: String,
     pub(super) display_name: String,
-    pub(super) default_skill_bundles_json: Value,
+    pub(super) default_skill_bundles: Value,
     pub(super) approval_escalation_timeout_sec: Option<i64>,
 }
 
@@ -550,7 +548,7 @@ const TEAM_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(organization_id AS VARCHAR) AS organization_id, \
     CAST(parent_team_id AS VARCHAR) AS parent_team_id, CAST(slug AS VARCHAR) AS slug, \
     CAST(display_name AS VARCHAR) AS display_name, \
-    CAST(default_skill_bundles_json AS VARCHAR) AS default_skill_bundles_json, \
+    CAST(default_skill_bundles AS VARCHAR) AS default_skill_bundles, \
     CAST(approval_escalation_timeout_sec AS VARCHAR) AS approval_escalation_timeout_sec";
 
 fn team_from_row(row: &tokio_postgres::Row) -> Result<TeamView, AuthError> {
@@ -567,9 +565,9 @@ fn team_from_row(row: &tokio_postgres::Row) -> Result<TeamView, AuthError> {
         )?,
         slug: row_text(row, "slug")?,
         display_name: row_text(row, "display_name")?,
-        default_skill_bundles_json: parse_json_text(
-            &row_text(row, "default_skill_bundles_json")?,
-            "default_skill_bundles_json",
+        default_skill_bundles: parse_json_text(
+            &row_text(row, "default_skill_bundles")?,
+            "default_skill_bundles",
         )?,
         approval_escalation_timeout_sec: timeout,
     })
@@ -683,7 +681,7 @@ pub(super) struct CreateTeamRequest {
     #[serde(default)]
     parent_team_id: Option<Uuid>,
     #[serde(default)]
-    default_skill_bundles_json: Option<Value>,
+    default_skill_bundles: Option<Value>,
     #[serde(default)]
     approval_escalation_timeout_sec: Option<i64>,
 }
@@ -700,19 +698,18 @@ pub(super) async fn create_team(
     let display_name = validate_display_name(&request.display_name)?;
     let organization_id =
         resolve_single_organization(&service, identity.user_id, request.organization_id).await?;
-    let (ctx, _summary) = load_org_snapshot(&service, identity.user_id, organization_id).await?;
+    let (ctx, _summary) =
+        load_organization_snapshot(&service, identity.user_id, organization_id).await?;
     ctx.require_organization_admin()?;
     let client = xtdb_client_for(&service, organization_id.as_uuid()).await?;
     let mut teams = team_hierarchy_map(&client, organization_id.as_uuid()).await?;
     let team_id = Uuid::now_v7();
     teams.insert(team_id, request.parent_team_id);
     validate_team_hierarchy(&teams, None)?;
-    let default_skill_bundles = request
-        .default_skill_bundles_json
-        .unwrap_or_else(|| json!([]));
+    let default_skill_bundles = request.default_skill_bundles.unwrap_or_else(|| json!([]));
     if !default_skill_bundles.is_array() {
         return Err(AuthError::validation(
-            "default_skill_bundles_json must be an array",
+            "default_skill_bundles must be an array",
         ));
     }
     if request
@@ -729,7 +726,7 @@ pub(super) async fn create_team(
         parent_team_id: request.parent_team_id,
         slug: slug.clone(),
         display_name: display_name.clone(),
-        default_skill_bundles_json: default_skill_bundles.clone(),
+        default_skill_bundles: default_skill_bundles.clone(),
         approval_escalation_timeout_sec: request.approval_escalation_timeout_sec,
     };
     let response_body = serde_json::to_value(&view)?;
@@ -742,7 +739,7 @@ pub(super) async fn create_team(
         "ASSERT NOT EXISTS (SELECT 1 FROM teams WHERE slug = {}), 'slug conflict'; \
          ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {}), 'teams dag scope missing'; \
          INSERT INTO teams RECORDS {{ _id: {}, organization_id: {}, parent_team_id: {}, \
-         slug: {}, display_name: {}, default_skill_bundles_json: {}, \
+         slug: {}, display_name: {}, default_skill_bundles: {}, \
          approval_escalation_timeout_sec: {} }}; \
          UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
         sql_literal(&slug),
@@ -800,7 +797,7 @@ pub(super) async fn list_teams(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let organizations: Vec<OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_org_uuid(uuid)?]
+        vec![super::parse_organization_uuid(uuid)?]
     } else {
         list_user_organizations(&service.pools, &service.signer, identity.user_id)
             .await?
@@ -849,7 +846,7 @@ pub(super) struct UpdateTeamRequest {
     #[serde(default)]
     parent_team_id: Option<Option<Uuid>>,
     #[serde(default)]
-    default_skill_bundles_json: Option<Value>,
+    default_skill_bundles: Option<Value>,
     #[serde(default)]
     approval_escalation_timeout_sec: Option<i64>,
 }
@@ -892,11 +889,11 @@ pub(super) async fn update_team(
     let map = team_hierarchy_map(&client, organization_id.as_uuid()).await?;
     validate_team_hierarchy(&map, Some((team_id, parent_team_id)))?;
     let default_skill_bundles = request
-        .default_skill_bundles_json
-        .unwrap_or_else(|| current.default_skill_bundles_json.clone());
+        .default_skill_bundles
+        .unwrap_or_else(|| current.default_skill_bundles.clone());
     if !default_skill_bundles.is_array() {
         return Err(AuthError::validation(
-            "default_skill_bundles_json must be an array",
+            "default_skill_bundles must be an array",
         ));
     }
     if request
@@ -916,7 +913,7 @@ pub(super) async fn update_team(
         parent_team_id,
         slug: current.slug.clone(),
         display_name: display_name.clone(),
-        default_skill_bundles_json: default_skill_bundles.clone(),
+        default_skill_bundles: default_skill_bundles.clone(),
         approval_escalation_timeout_sec: timeout,
     };
     let response_body = serde_json::to_value(&view)?;
@@ -928,7 +925,7 @@ pub(super) async fn update_team(
     let domain_sql = format!(
         "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}::BIGINT), 'teams dag version conflict'; \
          ASSERT EXISTS (SELECT 1 FROM teams WHERE _id = {}), 'team not found'; \
-         UPDATE teams SET parent_team_id = {}, display_name = {}, default_skill_bundles_json = {}, \
+         UPDATE teams SET parent_team_id = {}, display_name = {}, default_skill_bundles = {}, \
          approval_escalation_timeout_sec = {} WHERE _id = {}; \
          UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
         sql_literal(&scope_id),
@@ -1010,12 +1007,12 @@ pub(super) async fn require_team_manager(
     .bind(ctx.user_id.as_uuid())
     .fetch_optional(tx.connection())
     .await?;
-    if role.as_deref() == Some("lead") {
+    if role.as_deref() == Some("team_lead") {
         Ok(())
     } else {
         Err(AuthError::forbidden(
             "TEAM_LEAD_REQUIRED",
-            "organization_admin+ or a lead of this team is required",
+            "organization_admin+ or a team_lead of this team is required",
         ))
     }
 }
@@ -1078,9 +1075,9 @@ pub(super) async fn add_team_member(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: AddTeamMemberRequest = parse_json_body(&body)?;
-    if !matches!(request.team_role.as_str(), "lead" | "member") {
+    if !matches!(request.team_role.as_str(), "team_lead" | "team_member") {
         return Err(AuthError::validation(
-            "team_role must be 'lead' or 'member'",
+            "team_role must be 'team_lead' or 'team_member'",
         ));
     }
     let Some((organization_id, client)) =
@@ -1120,9 +1117,9 @@ pub(super) async fn add_team_member(
             "target user is not a member of this organization",
         ));
     };
-    if member_role == "auditor" {
+    if member_role == "organization_auditor" {
         return Err(AuthError::validation(
-            "auditor role cannot hold a team membership",
+            "organization_auditor role cannot hold a team membership",
         ));
     }
     let existing: Option<String> = sqlx::query_scalar(

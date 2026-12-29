@@ -2,13 +2,13 @@
 #MISE description="Run the XF-10 GPUI 0.3.0 Desktop and Web WASM spike"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-redact="$repo_root/mise-tasks/evidence/redact"
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
 
 main() {
-cd "$repo_root"
+cd "$repository_root"
 
-evidence_dir="$repo_root/target/xf10-web/evidence"
+evidence_dir="$repository_root/target/xf10-web/evidence"
 log="$evidence_dir/ui-spike.log"
 mkdir -p "$evidence_dir"
 : > "$log"
@@ -64,7 +64,7 @@ export CARGO_PROFILE_RELEASE_PANIC=abort
 run_logged rustup run nightly-2026-12-20 cargo build -p xfeat-web \
   --target wasm32-unknown-unknown --release -Z build-std=std,panic_abort
 
-dist="$repo_root/target/xf10-web/dist"
+dist="$repository_root/target/xf10-web/dist"
 rm -rf "$dist"
 mkdir -p "$dist"
 cp crates/xfeat-web/web/index.html "$dist/index.html"
@@ -98,7 +98,7 @@ cleanup() {
 trap cleanup EXIT
 
 XFEAT_WEB_ROOT="$dist" caddy run --config crates/xfeat-web/Caddyfile \
-  > "$repo_root/target/xf10-web/caddy.log" 2>&1 &
+  > "$repository_root/target/xf10-web/caddy.log" 2>&1 &
 caddy_pid=$!
 ready=0
 for _ in $(seq 1 50); do
@@ -110,7 +110,7 @@ for _ in $(seq 1 50); do
 done
 if [ "$ready" -ne 1 ]; then
   echo "ui:spike: Caddy did not start on 127.0.0.1:8787" >&2
-  cat "$repo_root/target/xf10-web/caddy.log" >&2 || true
+  cat "$repository_root/target/xf10-web/caddy.log" >&2 || true
   exit 1
 fi
 

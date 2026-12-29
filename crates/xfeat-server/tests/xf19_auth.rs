@@ -744,7 +744,7 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
         "INSERT INTO organizations \
          (id, slug, display_name, xtdb_isolation_mode, xtdb_cluster_id, xtdb_database_name, \
           provisioning_status) \
-         VALUES ($1, 'xf19-org', 'XF-19 Org', 'shared_cluster', 'xf19-shared', $2, 'active')",
+         VALUES ($1, 'xf19-organization', 'XF-19 Organization', 'shared_cluster', 'xf19-shared', $2, 'active')",
     )
     .bind(organization_uuid)
     .bind(&organization_database)
@@ -758,13 +758,13 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     let inviter_id = parse_uuid(&session_a.user_id.to_string())?;
     sqlx::query(
         "INSERT INTO organization_invitations \
-         (id, organization_id, invited_email, role, initial_project_roles_json, token_sha256, \
+         (id, organization_id, invited_email, role, initial_project_roles, token_sha256, \
           invited_by_user_id, expires_at) \
-         VALUES ($1, $2, 'Invitee@Example.COM', 'member', $3, $4, $5, now() + interval '1 hour')",
+         VALUES ($1, $2, 'Invitee@Example.COM', 'organization_member', $3, $4, $5, now() + interval '1 hour')",
     )
     .bind(invitation_id)
     .bind(organization_uuid)
-    .bind(json!([{ "project_id": project_id.to_string(), "project_role": "member" }]))
+    .bind(json!([{ "project_id": project_id.to_string(), "project_role": "project_member" }]))
     .bind(&invitation_hash)
     .bind(inviter_id)
     .execute(&superuser)
@@ -813,7 +813,7 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     .bind(invitee_id.as_uuid())
     .fetch_optional(&superuser)
     .await?;
-    assert_eq!(membership_role.as_deref(), Some("member"));
+    assert_eq!(membership_role.as_deref(), Some("organization_member"));
     let project_roles: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT project_id, project_role FROM organization_membership_projects \
          WHERE organization_id = $1 AND user_id = $2",
@@ -822,7 +822,10 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     .bind(invitee_id.as_uuid())
     .fetch_all(&superuser)
     .await?;
-    assert_eq!(project_roles, vec![(project_id, "member".to_string())]);
+    assert_eq!(
+        project_roles,
+        vec![(project_id, "project_member".to_string())]
+    );
     let invitation_state: (Option<DateTime<Utc>>, Option<Uuid>) = sqlx::query_as(
         "SELECT accepted_at, accepted_by_user_id FROM organization_invitations WHERE id = $1",
     )
@@ -850,9 +853,9 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     let hash2 = sha256_hex(token2.as_bytes());
     sqlx::query(
         "INSERT INTO organization_invitations \
-         (id, organization_id, invited_email, role, initial_project_roles_json, token_sha256, \
+         (id, organization_id, invited_email, role, initial_project_roles, token_sha256, \
           invited_by_user_id, expires_at) \
-         VALUES ($1, $2, 'race@example.com', 'member', '[]'::jsonb, $3, $4, now() + interval '1 hour')",
+         VALUES ($1, $2, 'race@example.com', 'organization_member', '[]'::jsonb, $3, $4, now() + interval '1 hour')",
     )
     .bind(invitation2)
     .bind(organization_uuid)

@@ -49,7 +49,7 @@ impl SnapshotLimits {
 /// Snapshot contents separated into the writable workspace and session state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionSnapshot {
-    /// Files relative to `/workspace/rw` (for example `repo/src/lib.rs`).
+    /// Files relative to `/workspace/rw` (for example `repository/src/lib.rs`).
     pub workspace_files: BTreeMap<String, Vec<u8>>,
     /// Files relative to `/workspace/session` (transcript and ACP state).
     pub session_files: BTreeMap<String, Vec<u8>>,
@@ -334,12 +334,13 @@ mod tests {
 
     fn sample_snapshot() -> SessionSnapshot {
         let mut snapshot = SessionSnapshot::default();
+        snapshot.workspace_files.insert(
+            "repository/src/main.rs".to_string(),
+            b"fn main() {}\n".to_vec(),
+        );
         snapshot
             .workspace_files
-            .insert("repo/src/main.rs".to_string(), b"fn main() {}\n".to_vec());
-        snapshot
-            .workspace_files
-            .insert("repo/data.bin".to_string(), vec![0, 1, 2, 255]);
+            .insert("repository/data.bin".to_string(), vec![0, 1, 2, 255]);
         snapshot.session_files.insert(
             "transcript.jsonl".to_string(),
             b"{\"turn\":1,\"node\":\"node-a\"}\n".to_vec(),

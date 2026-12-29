@@ -134,7 +134,7 @@ async fn has_team_lead_role(
         .await?;
     let is_lead: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM team_memberships \
-         WHERE organization_id = $1 AND team_id = $2 AND user_id = $3 AND team_role = 'lead')",
+         WHERE organization_id = $1 AND team_id = $2 AND user_id = $3 AND team_role = 'team_lead')",
     )
     .bind(organization_id.as_uuid())
     .bind(team_id)
@@ -161,7 +161,7 @@ fn can_approve_target_project(ctx: &crate::auth_context::AuthContext, project_id
     }
     matches!(
         ctx.project_role(project_id),
-        Some(ProjectRole::Member | ProjectRole::ProjectAdmin)
+        Some(ProjectRole::ProjectMember | ProjectRole::ProjectAdmin)
     )
 }
 
@@ -185,7 +185,7 @@ pub async fn list_approvals(
     let identity = service.auth.authenticate_any(&headers).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
     let organizations: Vec<OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_org_uuid(uuid)?]
+        vec![super::parse_organization_uuid(uuid)?]
     } else {
         crate::auth_context::list_user_organizations(
             &service.pools,
@@ -203,7 +203,7 @@ pub async fn list_approvals(
         else {
             continue;
         };
-        if ctx.organization_role == OrganizationRole::Auditor {
+        if ctx.organization_role == OrganizationRole::OrganizationAuditor {
             continue;
         }
         let Ok(client) = xtdb_client_for(&service, organization_id.as_uuid()).await else {
@@ -432,7 +432,7 @@ pub async fn decide_approval(
     if !(is_lead || (final_level && approver_final_escalation(&ctx))) {
         return Err(AuthError::forbidden(
             "APPROVAL_LEAD_REQUIRED",
-            "team lead role for the owning team (or the final escalation level) is required",
+            "team_lead role for the owning team (or the final escalation level) is required",
         ));
     }
     if !can_approve_target_project(&ctx, approval.target_project_id) {
@@ -529,7 +529,7 @@ pub async fn decide_approval(
                                 .checked_add(1)
                                 .ok_or_else(|| AuthError::internal("fencing_token overflow"))?;
                             let transition_id = Uuid::now_v7();
-                            let response_json = json!({
+                            let response = json!({
                                 "status": "queued",
                                 "fencing_token": new_token,
                                 "approval_id": approval_id,
@@ -540,7 +540,7 @@ pub async fn decide_approval(
                                 "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'waiting_human' AND fencing_token = {}::BIGINT), 'run fencing mismatch'; \
                                  ASSERT NOT EXISTS (SELECT 1 FROM approvals WHERE run_id = {} AND status = 'pending'), 'other pending approvals remain'; \
                                  UPDATE runs SET status = 'queued', fencing_token = {}::BIGINT WHERE _id = {}; \
-                                 INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'queued', resulting_fencing_token: {}::BIGINT, response_json: {} }};",
+                                 INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'queued', resulting_fencing_token: {}::BIGINT, response: {} }};",
                                 uuid_literal(approval.run_id),
                                 current_token,
                                 uuid_literal(approval.run_id),
@@ -551,7 +551,7 @@ pub async fn decide_approval(
                                 uuid_literal(approval.run_id),
                                 uuid_literal(transition_id),
                                 new_token,
-                                sql_literal(&response_json),
+                                sql_literal(&response),
                             );
                             let resume_payload = json!({
                                 "transition_id": transition_id,
@@ -631,7 +631,7 @@ pub async fn decide_approval(
                     .checked_add(1)
                     .ok_or_else(|| AuthError::internal("fencing_token overflow"))?;
                 let transition_id = Uuid::now_v7();
-                let response_json = json!({
+                let response = json!({
                     "status": "failed",
                     "fencing_token": new_token,
                     "approval_id": approval_id,
@@ -645,7 +645,7 @@ pub async fn decide_approval(
                      UPDATE approvals SET status = 'expired' WHERE run_id = {} AND status = 'pending' AND _id <> {}; \
                      UPDATE runs SET status = 'failed', fencing_token = {}::BIGINT, error_summary = 'mandatory approval rejected' WHERE _id = {}; \
                      UPDATE tasks SET status = 'failed' WHERE _id = {}; \
-                     INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'failed', resulting_fencing_token: {}::BIGINT, response_json: {} }};",
+                     INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'failed', resulting_fencing_token: {}::BIGINT, response: {} }};",
                     uuid_literal(approval_id),
                     uuid_literal(approval.run_id),
                     uuid_literal(approval.run_id),
@@ -662,7 +662,7 @@ pub async fn decide_approval(
                     uuid_literal(approval.run_id),
                     uuid_literal(transition_id),
                     new_token,
-                    sql_literal(&response_json),
+                    sql_literal(&response),
                 );
                 let failed_payload = json!({
                     "transition_id": transition_id,

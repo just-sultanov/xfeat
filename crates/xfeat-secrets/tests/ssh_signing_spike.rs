@@ -26,12 +26,12 @@ fn build_proxy() -> Result<SshSigningProxy, TestError> {
     let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
     let policy = SigningPolicy {
         run_id: "run-xf7".to_string(),
-        expected_branch: "refs/heads/agent/task-xf7/run-xf7/1/repo".to_string(),
+        expected_branch: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
         expected_parents: Vec::new(),
         allowed_authors: vec![trusted.clone()],
         allowed_committers: vec![trusted],
-        changeset_id: "changeset-xf7".to_string(),
-        changeset_state: ChangeSetState::Open,
+        change_set_id: "change_set-xf7".to_string(),
+        change_set_state: ChangeSetState::Open,
     };
     let binding = SigningBinding {
         run_id: "run-xf7".to_string(),
@@ -159,11 +159,11 @@ fn git_commit_env<'a>(
 #[test]
 fn git_commit_uses_gpg_ssh_program_stub_over_host_unix_gateway() -> TestResult {
     let temp = tempfile::tempdir()?;
-    let repository = temp.path().join("repo");
+    let repository = temp.path().join("repository");
     fs::create_dir_all(&repository)?;
     run_git(
         &repository,
-        &["init", "-q", "-b", "agent/task-xf7/run-xf7/1/repo"],
+        &["init", "-q", "-b", "agent/task-xf7/run-xf7/1/repository"],
         &[],
     )?;
     run_git(&repository, &["config", "user.name", "XFeat Bot"], &[])?;
@@ -190,7 +190,7 @@ fn git_commit_uses_gpg_ssh_program_stub_over_host_unix_gateway() -> TestResult {
     let socket_path = temp.path().join("ssh.sock");
     let server = start_unix_server(&socket_path)?;
     let socket_text = socket_path.to_string_lossy().into_owned();
-    let target_ref = "refs/heads/agent/task-xf7/run-xf7/1/repo";
+    let target_ref = "refs/heads/agent/task-xf7/run-xf7/1/repository";
     let envs = git_commit_env(&socket_text, stub, target_ref);
     let output = Command::new("git")
         .arg("-C")
@@ -227,11 +227,11 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     let stub = env!("CARGO_BIN_EXE_xf7-gpg-ssh-stub");
 
     // Forged author/committer: commit must fail and produce no HEAD.
-    let repository = temp.path().join("repo-forged");
+    let repository = temp.path().join("repository-forged");
     fs::create_dir_all(&repository)?;
     run_git(
         &repository,
-        &["init", "-q", "-b", "agent/task-xf7/run-xf7/1/repo"],
+        &["init", "-q", "-b", "agent/task-xf7/run-xf7/1/repository"],
         &[],
     )?;
     run_git(&repository, &["config", "user.name", "XFeat Bot"], &[])?;
@@ -257,7 +257,7 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     let socket_path = temp.path().join("ssh-forged.sock");
     let server = start_unix_server(&socket_path)?;
     let socket_text = socket_path.to_string_lossy().into_owned();
-    let target_ref = "refs/heads/agent/task-xf7/run-xf7/1/repo";
+    let target_ref = "refs/heads/agent/task-xf7/run-xf7/1/repository";
     let envs = git_commit_env(&socket_text, stub, target_ref);
     let output = Command::new("git")
         .arg("-C")
@@ -291,37 +291,45 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     }
 
     // Tag signing: same stub namespace, but object is not a commit.
-    let tag_repo = temp.path().join("repo-tag");
-    fs::create_dir_all(&tag_repo)?;
+    let tag_repository = temp.path().join("repository-tag");
+    fs::create_dir_all(&tag_repository)?;
     run_git(
-        &tag_repo,
-        &["init", "-q", "-b", "agent/task-xf7/run-xf7/1/repo"],
+        &tag_repository,
+        &["init", "-q", "-b", "agent/task-xf7/run-xf7/1/repository"],
         &[],
     )?;
-    run_git(&tag_repo, &["config", "user.name", "XFeat Bot"], &[])?;
+    run_git(&tag_repository, &["config", "user.name", "XFeat Bot"], &[])?;
     run_git(
-        &tag_repo,
+        &tag_repository,
         &["config", "user.email", "bot@xfeat.invalid"],
         &[],
     )?;
-    run_git(&tag_repo, &["config", "gpg.format", "ssh"], &[])?;
-    run_git(&tag_repo, &["config", "maintenance.auto", "false"], &[])?;
-    run_git(&tag_repo, &["config", "gpg.ssh.program", stub], &[])?;
+    run_git(&tag_repository, &["config", "gpg.format", "ssh"], &[])?;
     run_git(
-        &tag_repo,
+        &tag_repository,
+        &["config", "maintenance.auto", "false"],
+        &[],
+    )?;
+    run_git(&tag_repository, &["config", "gpg.ssh.program", stub], &[])?;
+    run_git(
+        &tag_repository,
         &["config", "user.signingkey", fake_key.to_str().unwrap_or("")],
         &[],
     )?;
-    fs::write(tag_repo.join("file.txt"), "hello\n")?;
-    run_git(&tag_repo, &["add", "file.txt"], &[])?;
-    run_git(&tag_repo, &["commit", "-q", "-m", "unsigned base"], &[])?;
+    fs::write(tag_repository.join("file.txt"), "hello\n")?;
+    run_git(&tag_repository, &["add", "file.txt"], &[])?;
+    run_git(
+        &tag_repository,
+        &["commit", "-q", "-m", "unsigned base"],
+        &[],
+    )?;
     let socket_path = temp.path().join("ssh-tag.sock");
     let server = start_unix_server(&socket_path)?;
     let socket_text = socket_path.to_string_lossy().into_owned();
     let envs = git_commit_env(&socket_text, stub, target_ref);
     let output = Command::new("git")
         .arg("-C")
-        .arg(&tag_repo)
+        .arg(&tag_repository)
         .args(["tag", "-s", "v1", "-m", "tag"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -344,7 +352,7 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     // the security property is that no signed tag object was produced.
     let tag_object = Command::new("git")
         .arg("-C")
-        .arg(&tag_repo)
+        .arg(&tag_repository)
         .args(["cat-file", "-p", "refs/tags/v1"])
         .output()?;
     if tag_object.status.success()
@@ -365,7 +373,7 @@ author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
 committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\n\
 message\n";
     let request = encode_signing_request(&xfeat_secrets::SigningRequest {
-        target_ref: "refs/heads/agent/task-xf7/run-xf7/1/repo".to_string(),
+        target_ref: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
         raw_commit: raw_commit.to_vec(),
     });
     let peer = TransportPeer {

@@ -2,8 +2,8 @@
 #MISE description="Start the pinned dev stack and wait for all six healthchecks"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
 
 dc() {
   fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"

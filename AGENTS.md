@@ -14,7 +14,7 @@ Merging a pull request is **not** the end of a task. The closing pull request mu
 
 Project-specific workflows are delivered as APM-managed skills in `ai/xfeat-skills/`:
 
-- **`xfeat-repo-workflow`** — read before changing any docs/spec or future implementation. Covers authoritative sources, docs/ADR/issue/traceability synchronization, full-name naming rules, revision-7 invariants, crate boundaries, and the APM workflow.
+- **`xfeat-repository-workflow`** — read before changing any docs/spec or future implementation. Covers authoritative sources, docs/ADR/issue/traceability synchronization, full-name naming rules, revision-7 invariants, crate boundaries, and the APM workflow.
 - **`xfeat-review`** — use when reviewing spec, architecture, ADR, schema, task, or implementation changes against `docs/reference/review-r7.md` and `R7-*` controls.
 - **`apm-usage`** — use for APM commands, package authoring, and troubleshooting.
 

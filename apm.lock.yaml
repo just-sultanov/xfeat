@@ -9,16 +9,16 @@ dependencies:
   version: 0.1.0
   package_type: skill_bundle
   deployed_files:
-  - .agents/skills/xfeat-repo-workflow
-  - .agents/skills/xfeat-repo-workflow/SKILL.md
+  - .agents/skills/xfeat-repository-workflow
+  - .agents/skills/xfeat-repository-workflow/SKILL.md
   - .agents/skills/xfeat-review
   - .agents/skills/xfeat-review/SKILL.md
   deployed_file_hashes:
-    .agents/skills/xfeat-repo-workflow/SKILL.md: sha256:667f2415f9c655f15e8911a2ca77a34b9207473bae10f9c9b26941f611b2c621
-    .agents/skills/xfeat-review/SKILL.md: sha256:43a127d3f2d79658cbd8eaa6dc12219767e278bd3160cd885ee421ea1d2f30d1
+    .agents/skills/xfeat-repository-workflow/SKILL.md: sha256:c8ebb3a254017a3eb9d006465000b7b4526ceb6e6cac815bccc8929877c4ec16
+    .agents/skills/xfeat-review/SKILL.md: sha256:798469b2d0e0a0651b12b39fd922b48972f837297a432b27d54dfff300bd37b8
   source: local
   local_path: ./ai/xfeat-skills
-  content_hash: sha256:ebd6040c1ed69f9682adba5b05ac3d18aeff657bc37117f2263595001112aa47
+  content_hash: sha256:cb9b641a1461804999a2bbdbbd61c82c788d0be7cd6261d9f31e099571437d49
   package_targets:
   - agent-skills
   - opencode
@@ -6362,7 +6362,7 @@ deployments:
   content_hash: sha256:3af8ae62c40c73ab712207436a0d9a981e845f25c5a7040229eb189cc8e45bb1
 - kind: project-relative
   target: agent-skills
-  value: .agents/skills/xfeat-repo-workflow
+  value: .agents/skills/xfeat-repository-workflow
   runtime: null
   scope: project
   owners:
@@ -6371,13 +6371,13 @@ deployments:
   content_hash: null
 - kind: project-relative
   target: agent-skills
-  value: .agents/skills/xfeat-repo-workflow/SKILL.md
+  value: .agents/skills/xfeat-repository-workflow/SKILL.md
   runtime: null
   scope: project
   owners:
   - ./ai/xfeat-skills
   active_owner: ./ai/xfeat-skills
-  content_hash: sha256:667f2415f9c655f15e8911a2ca77a34b9207473bae10f9c9b26941f611b2c621
+  content_hash: sha256:c8ebb3a254017a3eb9d006465000b7b4526ceb6e6cac815bccc8929877c4ec16
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/xfeat-review
@@ -6395,7 +6395,7 @@ deployments:
   owners:
   - ./ai/xfeat-skills
   active_owner: ./ai/xfeat-skills
-  content_hash: sha256:43a127d3f2d79658cbd8eaa6dc12219767e278bd3160cd885ee421ea1d2f30d1
+  content_hash: sha256:798469b2d0e0a0651b12b39fd922b48972f837297a432b27d54dfff300bd37b8
 - kind: project-relative
   target: opencode
   value: .opencode/agents/apm-expert.md

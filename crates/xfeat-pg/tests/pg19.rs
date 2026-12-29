@@ -26,12 +26,12 @@ const KEY: [u8; 32] = [0x42; 32];
 const OLD_KEY_ID: &str = "xf16-old";
 const OLD_KEY: [u8; 32] = [0x24; 32];
 
-const ORG_A: &str = "01900000-0000-7000-8000-000000000001";
-const ORG_B: &str = "01900000-0000-7000-8000-000000000002";
-const ORG_PARENT: &str = "01900000-0000-7000-8000-000000000003";
-const ORG_CHILD: &str = "01900000-0000-7000-8000-000000000004";
-const ORG_PURGE: &str = "01900000-0000-7000-8000-000000000005";
-const ORG_PARTITION: &str = "01900000-0000-7000-8000-000000000007";
+const ORGANIZATION_A: &str = "01900000-0000-7000-8000-000000000001";
+const ORGANIZATION_B: &str = "01900000-0000-7000-8000-000000000002";
+const ORGANIZATION_PARENT: &str = "01900000-0000-7000-8000-000000000003";
+const ORGANIZATION_CHILD: &str = "01900000-0000-7000-8000-000000000004";
+const ORGANIZATION_PURGE: &str = "01900000-0000-7000-8000-000000000005";
+const ORGANIZATION_PARTITION: &str = "01900000-0000-7000-8000-000000000007";
 
 const USER_OWNER_A: &str = "01900000-0000-7000-8000-000000000101";
 const USER_ADMIN_A: &str = "01900000-0000-7000-8000-000000000102";
@@ -71,7 +71,7 @@ const TENANT_TABLES: [&str; 32] = [
     "webhooks",
     "webhook_deliveries",
     "trusted_surfaces",
-    "a2ui_action_dedup",
+    "a2ui_action_deduplication",
     "erasure_requests",
     "erasure_tombstones",
     "s3_blob_references",
@@ -143,7 +143,7 @@ async fn count_rows(connection: &mut PgConnection, table: &str) -> Result<i64, s
         .await
 }
 
-async fn count_rows_for_org(
+async fn count_rows_for_organization(
     connection: &mut PgConnection,
     table: &str,
     organization_id: Uuid,
@@ -502,10 +502,10 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         sqlx::query(
             "INSERT INTO organizations (id, slug, display_name, xtdb_isolation_mode, \
              xtdb_cluster_id, xtdb_database_name, provisioning_status) \
-             VALUES ($1::UUID, 'org-partition', 'Org Partition', 'shared_cluster', 'shared-test', \
+             VALUES ($1::UUID, 'organization-partition', 'Organization Partition', 'shared_cluster', 'shared-test', \
                      'organization_' || replace($1::UUID::TEXT, '-', '_'), 'active')",
         )
-        .bind(parse_uuid(ORG_PARTITION)?)
+        .bind(parse_uuid(ORGANIZATION_PARTITION)?)
         .execute(&mut *connection)
         .await?;
     }
@@ -513,21 +513,27 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         let mut admin = pools.admin().acquire().await?;
         let partition_a: String =
             sqlx::query_scalar("SELECT provision_organization_memory_partition($1::UUID)")
-                .bind(parse_uuid(ORG_A)?)
+                .bind(parse_uuid(ORGANIZATION_A)?)
                 .fetch_one(&mut *admin)
                 .await?;
         let partition_b: String =
             sqlx::query_scalar("SELECT provision_organization_memory_partition($1::UUID)")
-                .bind(parse_uuid(ORG_B)?)
+                .bind(parse_uuid(ORGANIZATION_B)?)
                 .fetch_one(&mut *admin)
                 .await?;
         assert_eq!(
             partition_a,
-            format!("projection_memory_entries_{}", ORG_A.replace('-', ""))
+            format!(
+                "projection_memory_entries_{}",
+                ORGANIZATION_A.replace('-', "")
+            )
         );
         assert_eq!(
             partition_b,
-            format!("projection_memory_entries_{}", ORG_B.replace('-', ""))
+            format!(
+                "projection_memory_entries_{}",
+                ORGANIZATION_B.replace('-', "")
+            )
         );
     }
     {
@@ -541,11 +547,11 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
 
     // 4. Rust/PG HMAC golden vectors and byte identity.
     let signing = signer();
-    let org_a_id = parse_organization_id(ORG_A)?;
+    let organization_a_id = parse_organization_id(ORGANIZATION_A)?;
     let owner_a_id = user_id(USER_OWNER_A)?;
     let golden_user = "01900000-0000-7000-8000-000000000002";
     let envelope = TenantEnvelope {
-        organization_id: org_a_id,
+        organization_id: organization_a_id,
         user_id: Some(user_id(golden_user)?),
         principal: "interactive_user".to_string(),
         key_id: KEY_ID.to_string(),
@@ -561,7 +567,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
                     convert_to(jsonb_build_array('v1', $1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, 4242, $5::TEXT, $6::TEXT)::TEXT, 'UTF8'), \
                     $7::BYTEA, 'sha256'), 'hex')",
     )
-    .bind(ORG_A)
+    .bind(ORGANIZATION_A)
     .bind(golden_user)
     .bind("interactive_user")
     .bind(KEY_ID)
@@ -578,7 +584,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     );
 
     let service_payload_envelope = TenantEnvelope {
-        organization_id: org_a_id,
+        organization_id: organization_a_id,
         user_id: None,
         principal: "projector".to_string(),
         key_id: "xf16\"k1".to_string(),
@@ -592,7 +598,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
                     convert_to(jsonb_build_array('v1', $1::TEXT, '', 'projector', $2::TEXT, 7, '42', $3::TEXT)::TEXT, 'UTF8'), \
                     $4::BYTEA, 'sha256'), 'hex')",
     )
-    .bind(ORG_A)
+    .bind(ORGANIZATION_A)
     .bind("xf16\"k1")
     .bind("line\n\u{0001}")
     .bind(KEY.as_slice())
@@ -611,9 +617,9 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     //    closed when a principal is signed for the wrong LOGIN role.
     let interactive = TenantPrincipal::InteractiveUser(owner_a_id);
     let mut tx = pools
-        .begin_tenant_tx(org_a_id, interactive, &signing)
+        .begin_tenant_tx(organization_a_id, interactive, &signing)
         .await?;
-    let (valid, context_org, context_user): (bool, Option<String>, Option<String>) =
+    let (valid, context_organization, context_user): (bool, Option<String>, Option<String>) =
         sqlx::query_as(
             "SELECT app.tenant_context_is_valid(), \
                 app.tenant_organization_id()::TEXT, \
@@ -622,26 +628,41 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         .fetch_one(&mut *tx)
         .await?;
     assert!(valid);
-    assert_eq!(context_org.as_deref(), Some(ORG_A));
+    assert_eq!(context_organization.as_deref(), Some(ORGANIZATION_A));
     assert_eq!(context_user.as_deref(), Some(USER_OWNER_A));
     let memberships_visible: i64 = count_rows(&mut tx, "organization_memberships").await?;
     assert!(memberships_visible > 0);
     tx.commit().await?;
 
     for principal in [TenantPrincipal::RunWorker, TenantPrincipal::WebhookIngress] {
-        let tx = pools.begin_tenant_tx(org_a_id, principal, &signing).await?;
+        let tx = pools
+            .begin_tenant_tx(organization_a_id, principal, &signing)
+            .await?;
         tx.rollback().await?;
     }
     for principal in [TenantPrincipal::Projector, TenantPrincipal::GdprProjector] {
-        let tx = pools.begin_tenant_tx(org_a_id, principal, &signing).await?;
+        let tx = pools
+            .begin_tenant_tx(organization_a_id, principal, &signing)
+            .await?;
         tx.rollback().await?;
     }
     let tx = pools
-        .begin_tenant_tx(org_a_id, TenantPrincipal::OrganizationPurge, &signing)
+        .begin_tenant_tx(
+            organization_a_id,
+            TenantPrincipal::OrganizationPurge,
+            &signing,
+        )
         .await?;
     tx.rollback().await?;
 
-    match TenantTx::begin(pools.app(), org_a_id, TenantPrincipal::Projector, &signing).await {
+    match TenantTx::begin(
+        pools.app(),
+        organization_a_id,
+        TenantPrincipal::Projector,
+        &signing,
+    )
+    .await
+    {
         Err(PgError::InvalidTenantContext) => {}
         other => {
             return Err(test_error(format!(
@@ -650,7 +671,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
             )));
         }
     }
-    match TenantTx::begin(pools.projector(), org_a_id, interactive, &signing).await {
+    match TenantTx::begin(pools.projector(), organization_a_id, interactive, &signing).await {
         Err(PgError::InvalidTenantContext) => {}
         other => {
             return Err(test_error(format!(
@@ -661,7 +682,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     }
     match TenantTx::begin(
         pools.admin(),
-        org_a_id,
+        organization_a_id,
         TenantPrincipal::Projector,
         &signing,
     )
@@ -678,12 +699,12 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
 
     // Rollback/commit reset leaves no GUC context on the reused connection.
     let tx = pools
-        .begin_tenant_tx(org_a_id, interactive, &signing)
+        .begin_tenant_tx(organization_a_id, interactive, &signing)
         .await?;
     tx.rollback().await?;
     {
         let mut connection = pools.app().acquire().await?;
-        let (org_guc, user_guc, principal_guc, key_guc, nonce_guc, signature_guc, valid): (
+        let (organization_guc, user_guc, principal_guc, key_guc, nonce_guc, signature_guc, valid): (
             String,
             String,
             String,
@@ -702,7 +723,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         )
         .fetch_one(&mut *connection)
         .await?;
-        assert!(org_guc.is_empty());
+        assert!(organization_guc.is_empty());
         assert!(user_guc.is_empty());
         assert!(principal_guc.is_empty());
         assert!(key_guc.is_empty());
@@ -711,18 +732,18 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         assert!(!valid);
     }
     let tx = pools
-        .begin_tenant_tx(org_a_id, interactive, &signing)
+        .begin_tenant_tx(organization_a_id, interactive, &signing)
         .await?;
     tx.commit().await?;
     {
         let mut connection = pools.app().acquire().await?;
-        let (org_guc, valid): (String, bool) = sqlx::query_as(
+        let (organization_guc, valid): (String, bool) = sqlx::query_as(
             "SELECT COALESCE(current_setting('app.organization_id', true), ''), \
                     app.tenant_context_is_valid()",
         )
         .fetch_one(&mut *connection)
         .await?;
-        assert!(org_guc.is_empty());
+        assert!(organization_guc.is_empty());
         assert!(!valid);
     }
 
@@ -736,7 +757,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     sqlx::query("BEGIN").execute(&mut *connection_one).await?;
     let (pid_one, tx_one) = tx_identity(&mut connection_one).await?;
     let first_envelope = TenantEnvelope {
-        organization_id: org_a_id,
+        organization_id: organization_a_id,
         user_id: Some(owner_a_id),
         principal: "interactive_user".to_string(),
         key_id: KEY_ID.to_string(),
@@ -749,14 +770,15 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     assert!(context_is_valid(&mut connection_one).await?);
 
     sqlx::query("SELECT set_config('app.organization_id', $1, true)")
-        .bind(ORG_B)
+        .bind(ORGANIZATION_B)
         .execute(&mut *connection_one)
         .await?;
     assert!(!context_is_valid(&mut connection_one).await?);
-    let tampered_org: Option<Uuid> = sqlx::query_scalar("SELECT app.tenant_organization_id()")
-        .fetch_one(&mut *connection_one)
-        .await?;
-    assert_eq!(tampered_org, None);
+    let tampered_organization: Option<Uuid> =
+        sqlx::query_scalar("SELECT app.tenant_organization_id()")
+            .fetch_one(&mut *connection_one)
+            .await?;
+    assert_eq!(tampered_organization, None);
     let tampered_rows: i64 = count_rows(&mut connection_one, "organization_memberships").await?;
     assert_eq!(tampered_rows, 0);
     sqlx::query("ROLLBACK")
@@ -797,7 +819,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     assert!(!context_is_valid(&mut connection_two).await?);
 
     let second_envelope = TenantEnvelope {
-        organization_id: org_a_id,
+        organization_id: organization_a_id,
         user_id: Some(owner_a_id),
         principal: "interactive_user".to_string(),
         key_id: KEY_ID.to_string(),
@@ -840,7 +862,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     sqlx::query("BEGIN").execute(&mut *connection_one).await?;
     let (pid_old, tx_old) = tx_identity(&mut connection_one).await?;
     let old_envelope = TenantEnvelope {
-        organization_id: org_a_id,
+        organization_id: organization_a_id,
         user_id: Some(owner_a_id),
         principal: "interactive_user".to_string(),
         key_id: OLD_KEY_ID.to_string(),
@@ -917,10 +939,10 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     }
 
     // App signed context sees only organization A on all 32 tables.
-    let org_b_uuid = Uuid::parse_str(ORG_B)?;
+    let organization_b_uuid = Uuid::parse_str(ORGANIZATION_B)?;
     {
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         for table in TENANT_TABLES {
             let visible = count_rows(&mut tx, table).await?;
@@ -929,7 +951,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
                 "xfeat_app signed context A must see rows in {table}"
             );
             assert_eq!(
-                count_rows_for_org(&mut tx, table, org_b_uuid).await?,
+                count_rows_for_organization(&mut tx, table, organization_b_uuid).await?,
                 0,
                 "cross-tenant read of {table} must return 0 rows"
             );
@@ -940,7 +962,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     // Projector signed context sees only organization A on 31 granted tables.
     {
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, TenantPrincipal::Projector, &signing)
+            .begin_tenant_tx(organization_a_id, TenantPrincipal::Projector, &signing)
             .await?;
         for table in projector_tables() {
             let visible = count_rows(&mut tx, table).await?;
@@ -949,7 +971,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
                 "xfeat_projector signed context A must see rows in {table}"
             );
             assert_eq!(
-                count_rows_for_org(&mut tx, table, org_b_uuid).await?,
+                count_rows_for_organization(&mut tx, table, organization_b_uuid).await?,
                 0,
                 "projector cross-tenant read of {table} must return 0 rows"
             );
@@ -960,11 +982,15 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     // Admin sees sync_watermarks only with the signed organization_purge principal.
     {
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                organization_a_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         assert_eq!(count_rows(&mut tx, "sync_watermarks").await?, 1);
         assert_eq!(
-            count_rows_for_org(&mut tx, "sync_watermarks", org_b_uuid).await?,
+            count_rows_for_organization(&mut tx, "sync_watermarks", organization_b_uuid).await?,
             0
         );
         tx.commit().await?;
@@ -991,7 +1017,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         late_failing(
             sqlx::query("INSERT INTO erasure_requests (id, organization_id, requested_by_user_id, subject_kind, target_ids, status) \
                          VALUES (gen_random_uuid(), $1::UUID, $2::UUID, 'memory_entry', ARRAY[gen_random_uuid()], 'pending')")
-                .bind(parse_uuid(ORG_A)?)
+                .bind(parse_uuid(ORGANIZATION_A)?)
                 .bind(parse_uuid(USER_OWNER_A)?)
                 .execute(&mut *connection)
                 .await
@@ -1005,7 +1031,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         let mut connection = pools.app().acquire().await?;
         sqlx::query("BEGIN").execute(&mut *connection).await?;
         sqlx::query("SELECT set_config('app.organization_id', $1, true)")
-            .bind(ORG_B)
+            .bind(ORGANIZATION_B)
             .execute(&mut *connection)
             .await?;
         assert!(!context_is_valid(&mut connection).await?);
@@ -1021,17 +1047,17 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         let mut admin = pools.admin().acquire().await?;
         let partition: String =
             sqlx::query_scalar("SELECT provision_organization_memory_partition($1::UUID)")
-                .bind(parse_uuid(ORG_PARTITION)?)
+                .bind(parse_uuid(ORGANIZATION_PARTITION)?)
                 .fetch_one(&mut *admin)
                 .await?;
-        let expected_hex = ORG_PARTITION.replace('-', "");
+        let expected_hex = ORGANIZATION_PARTITION.replace('-', "");
         assert_eq!(
             partition,
             format!("projection_memory_entries_{expected_hex}")
         );
         let again: String =
             sqlx::query_scalar("SELECT provision_organization_memory_partition($1::UUID)")
-                .bind(parse_uuid(ORG_PARTITION)?)
+                .bind(parse_uuid(ORGANIZATION_PARTITION)?)
                 .fetch_one(&mut *admin)
                 .await?;
         assert_eq!(again, partition);
@@ -1080,7 +1106,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     }
     {
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         let candidates: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM ( \
@@ -1095,7 +1121,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     }
     {
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, TenantPrincipal::Projector, &signing)
+            .begin_tenant_tx(organization_a_id, TenantPrincipal::Projector, &signing)
             .await?;
         let candidates: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM ( \
@@ -1114,7 +1140,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         let admin_a = user_id(USER_ADMIN_A)?;
         let mut tx = pools
             .begin_tenant_tx(
-                org_a_id,
+                organization_a_id,
                 TenantPrincipal::InteractiveUser(admin_a),
                 &signing,
             )
@@ -1133,13 +1159,13 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
 
         let mut tx = pools
             .begin_tenant_tx(
-                org_a_id,
+                organization_a_id,
                 TenantPrincipal::InteractiveUser(admin_a),
                 &signing,
             )
             .await?;
         sqlx::query(
-            "SELECT update_organization_settings('Org A Admin Rename', \
+            "SELECT update_organization_settings('Organization A Admin Rename', \
              '{\"allow_self_approval\": false}'::JSONB, NULL)",
         )
         .execute(&mut *tx)
@@ -1147,7 +1173,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         tx.commit().await?;
 
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         sqlx::query(
             "SELECT update_organization_settings(NULL, \
@@ -1157,9 +1183,9 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         .await?;
         tx.commit().await?;
         let allow_self_approval: Option<bool> = sqlx::query_scalar(
-            "SELECT (policy_json->>'allow_self_approval')::BOOLEAN FROM organizations WHERE id = $1",
+            "SELECT (policy->>'allow_self_approval')::BOOLEAN FROM organizations WHERE id = $1",
         )
-        .bind(parse_uuid(ORG_A)?)
+        .bind(parse_uuid(ORGANIZATION_A)?)
         .fetch_one(&owner_pool)
         .await?;
         assert_eq!(allow_self_approval, Some(true));
@@ -1169,15 +1195,15 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     {
         let auditor_a = user_id(USER_AUDITOR_A)?;
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         late_failing(
             sqlx::query(
                 "INSERT INTO organization_membership_projects \
                  (organization_id, user_id, project_id, project_role) \
-                 VALUES ($1::UUID, $2::UUID, '01900000-0000-7000-8000-000000000321', 'member')",
+                 VALUES ($1::UUID, $2::UUID, '01900000-0000-7000-8000-000000000321', 'project_member')",
             )
-            .bind(parse_uuid(ORG_A)?)
+            .bind(parse_uuid(ORGANIZATION_A)?)
             .bind(auditor_a.as_uuid())
             .execute(&mut *tx)
             .await
@@ -1187,15 +1213,15 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         tx.rollback().await?;
 
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         late_failing(
             sqlx::query(
                 "INSERT INTO team_memberships \
                  (organization_id, team_id, user_id, team_role) \
-                 VALUES ($1::UUID, '01900000-0000-7000-8000-000000000421', $2::UUID, 'member')",
+                 VALUES ($1::UUID, '01900000-0000-7000-8000-000000000421', $2::UUID, 'team_member')",
             )
-            .bind(parse_uuid(ORG_A)?)
+            .bind(parse_uuid(ORGANIZATION_A)?)
             .bind(auditor_a.as_uuid())
             .execute(&mut *tx)
             .await
@@ -1207,13 +1233,13 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         // Changing a membership to auditor clears project and team roles.
         let member_a = user_id(USER_MEMBER_A)?;
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         sqlx::query(
-            "UPDATE organization_memberships SET role = 'auditor' \
+            "UPDATE organization_memberships SET role = 'organization_auditor' \
              WHERE organization_id = $1::UUID AND user_id = $2::UUID",
         )
-        .bind(parse_uuid(ORG_A)?)
+        .bind(parse_uuid(ORGANIZATION_A)?)
         .bind(parse_uuid(USER_MEMBER_A)?)
         .execute(&mut *tx)
         .await?;
@@ -1225,7 +1251,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
                     (SELECT count(*) FROM team_memberships \
                      WHERE organization_id = $1::UUID AND user_id = $2::UUID)",
         )
-        .bind(parse_uuid(ORG_A)?)
+        .bind(parse_uuid(ORGANIZATION_A)?)
         .bind(member_a.as_uuid())
         .fetch_one(&mut *su)
         .await?;
@@ -1265,7 +1291,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         let auditor_a = user_id(USER_AUDITOR_A)?;
         let mut tx = pools
             .begin_tenant_tx(
-                org_a_id,
+                organization_a_id,
                 TenantPrincipal::InteractiveUser(auditor_a),
                 &signing,
             )
@@ -1281,7 +1307,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         tx.rollback().await?;
 
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         late_failing(
             sqlx::query("SELECT finalize_erased_user_if_orphaned($1::UUID)")
@@ -1294,7 +1320,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         tx.rollback().await?;
 
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         let finalized: bool =
             sqlx::query_scalar("SELECT finalize_erased_user_if_orphaned($1::UUID)")
@@ -1305,7 +1331,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         assert!(finalized);
 
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, TenantPrincipal::GdprProjector, &signing)
+            .begin_tenant_tx(organization_a_id, TenantPrincipal::GdprProjector, &signing)
             .await?;
         let finalized_gdpr: bool =
             sqlx::query_scalar("SELECT finalize_erased_user_if_orphaned($1::UUID)")
@@ -1343,13 +1369,13 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     {
         let local_node_a = user_id(USER_LOCAL_A)?;
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         sqlx::query(
             "DELETE FROM organization_memberships \
              WHERE organization_id = $1::UUID AND user_id = $2::UUID",
         )
-        .bind(parse_uuid(ORG_A)?)
+        .bind(parse_uuid(ORGANIZATION_A)?)
         .bind(local_node_a.as_uuid())
         .execute(&mut *tx)
         .await?;
@@ -1371,7 +1397,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
             "SELECT count(*) FROM user_organization_lookup \
              WHERE organization_id = $1::UUID AND user_id = $2::UUID",
         )
-        .bind(parse_uuid(ORG_A)?)
+        .bind(parse_uuid(ORGANIZATION_A)?)
         .bind(local_node_a.as_uuid())
         .fetch_one(&owner_pool)
         .await?;
@@ -1384,20 +1410,20 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
             "SELECT (SELECT count(*) FROM user_organization_lookup WHERE organization_id = $1::UUID AND user_id = $2::UUID), \
                     (SELECT count(*) FROM user_organization_lookup WHERE organization_id = $1::UUID AND user_id = $3::UUID)",
         )
-        .bind(parse_uuid(ORG_A)?)
+        .bind(parse_uuid(ORGANIZATION_A)?)
         .bind(parse_uuid(USER_RENAME_A)?)
         .bind(parse_uuid(USER_RENAME_TARGET_A)?)
         .fetch_one(&owner_pool)
         .await?;
         assert_eq!((before_old, before_new), (1, 0));
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
         sqlx::query(
             "UPDATE organization_memberships SET user_id = $3::UUID \
              WHERE organization_id = $1::UUID AND user_id = $2::UUID",
         )
-        .bind(parse_uuid(ORG_A)?)
+        .bind(parse_uuid(ORGANIZATION_A)?)
         .bind(parse_uuid(USER_RENAME_A)?)
         .bind(parse_uuid(USER_RENAME_TARGET_A)?)
         .execute(&mut *tx)
@@ -1407,7 +1433,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
             "SELECT (SELECT count(*) FROM user_organization_lookup WHERE organization_id = $1::UUID AND user_id = $2::UUID), \
                     (SELECT count(*) FROM user_organization_lookup WHERE organization_id = $1::UUID AND user_id = $3::UUID)",
         )
-        .bind(parse_uuid(ORG_A)?)
+        .bind(parse_uuid(ORGANIZATION_A)?)
         .bind(parse_uuid(USER_RENAME_A)?)
         .bind(parse_uuid(USER_RENAME_TARGET_A)?)
         .fetch_one(&owner_pool)
@@ -1515,12 +1541,13 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     }
     {
         let mut tx = pools
-            .begin_tenant_tx(org_a_id, interactive, &signing)
+            .begin_tenant_tx(organization_a_id, interactive, &signing)
             .await?;
-        let org_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM list_user_organizations()")
-            .fetch_one(&mut *tx)
-            .await?;
-        assert!(org_rows >= 1);
+        let organization_rows: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM list_user_organizations()")
+                .fetch_one(&mut *tx)
+                .await?;
+        assert!(organization_rows >= 1);
         let summary_rows: i64 =
             sqlx::query_scalar("SELECT count(*) FROM get_organization_summary()")
                 .fetch_one(&mut *tx)
@@ -1533,7 +1560,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     // Child organization guard.
     {
         let owner_parent = user_id(USER_OWNER_PARENT)?;
-        let parent_id = parse_organization_id(ORG_PARENT)?;
+        let parent_id = parse_organization_id(ORGANIZATION_PARENT)?;
         let mut tx = pools
             .begin_tenant_tx(
                 parent_id,
@@ -1550,13 +1577,13 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         tx.rollback().await?;
         let status: String =
             sqlx::query_scalar("SELECT provisioning_status FROM organizations WHERE id = $1::UUID")
-                .bind(parse_uuid(ORG_PARENT)?)
+                .bind(parse_uuid(ORGANIZATION_PARENT)?)
                 .fetch_one(&owner_pool)
                 .await?;
         assert_eq!(status, "active");
         let child_exists: i64 =
             sqlx::query_scalar("SELECT count(*) FROM organizations WHERE id = $1::UUID")
-                .bind(parse_uuid(ORG_CHILD)?)
+                .bind(parse_uuid(ORGANIZATION_CHILD)?)
                 .fetch_one(&owner_pool)
                 .await?;
         assert_eq!(child_exists, 1);
@@ -1565,7 +1592,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         let auditor_a = user_id(USER_AUDITOR_A)?;
         let mut tx = pools
             .begin_tenant_tx(
-                org_a_id,
+                organization_a_id,
                 TenantPrincipal::InteractiveUser(auditor_a),
                 &signing,
             )
@@ -1581,7 +1608,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
 
     // Successful purge through the signed organization_purge principal.
     let owner_purge = user_id(USER_OWNER_PURGE)?;
-    let purge_org_id = parse_organization_id(ORG_PURGE)?;
+    let purge_organization_id = parse_organization_id(ORGANIZATION_PURGE)?;
     {
         let mut su = superuser_pool.acquire().await?;
         sqlx::query(
@@ -1609,7 +1636,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     let request_id: Uuid = {
         let mut tx = pools
             .begin_tenant_tx(
-                purge_org_id,
+                purge_organization_id,
                 TenantPrincipal::InteractiveUser(owner_purge),
                 &signing,
             )
@@ -1631,7 +1658,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
          FROM organizations o JOIN erasure_requests r ON r.organization_id = o.id \
          WHERE o.id = $1::UUID AND r.id = $2::UUID",
     )
-    .bind(parse_uuid(ORG_PURGE)?)
+    .bind(parse_uuid(ORGANIZATION_PURGE)?)
     .bind(request_id)
     .fetch_one(&mut *su)
     .await?;
@@ -1644,11 +1671,15 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     // purge_organization refuses until completed; stage ordering is enforced.
     {
         let mut tx = pools
-            .begin_tenant_tx(purge_org_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                purge_organization_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         late_failing(
             sqlx::query("SELECT purge_organization($1::UUID)")
-                .bind(parse_uuid(ORG_PURGE)?)
+                .bind(parse_uuid(ORGANIZATION_PURGE)?)
                 .execute(&mut *tx)
                 .await
                 .map(|_| ()),
@@ -1658,11 +1689,15 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     }
     {
         let mut tx = pools
-            .begin_tenant_tx(purge_org_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                purge_organization_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         late_failing(
             sqlx::query(
-                "SELECT record_organization_xtdb_storage_key_ref($1::UUID, 'kms://xtdb/org-purge')",
+                "SELECT record_organization_xtdb_storage_kms_key_reference($1::UUID, 'kms://xtdb/organization-purge')",
             )
             .bind(request_id)
             .execute(&mut *tx)
@@ -1675,7 +1710,11 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     {
         let receipt = [2_u8; 32];
         let mut tx = pools
-            .begin_tenant_tx(purge_org_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                purge_organization_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         let receipt_bytes: &[u8] = &receipt;
         late_failing(
@@ -1695,7 +1734,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "requested",
         [1_u8; 32],
@@ -1706,7 +1745,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "requested",
         [1_u8; 32],
@@ -1715,7 +1754,11 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     .await?;
     {
         let mut tx = pools
-            .begin_tenant_tx(purge_org_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                purge_organization_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         let receipt = [99_u8; 32];
         let receipt_bytes: &[u8] = &receipt;
@@ -1735,13 +1778,20 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
 
     for (function, reference) in [
         (
-            "record_organization_xtdb_storage_key_ref",
-            "kms://xtdb/org-purge",
+            "record_organization_xtdb_storage_kms_key_reference",
+            "kms://xtdb/organization-purge",
         ),
-        ("record_organization_cache_key_ref", "kms://cache/org-purge"),
+        (
+            "record_organization_worker_cache_kms_key_reference",
+            "kms://cache/organization-purge",
+        ),
     ] {
         let mut tx = pools
-            .begin_tenant_tx(purge_org_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                purge_organization_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         let sql = format!("SELECT {function}($1::UUID, $2::TEXT)");
         sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
@@ -1760,7 +1810,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "xtdb_erased",
         [2_u8; 32],
@@ -1769,11 +1819,15 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     .await?;
     {
         let mut tx = pools
-            .begin_tenant_tx(purge_org_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                purge_organization_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         late_failing(
             sqlx::query("SELECT purge_organization($1::UUID)")
-                .bind(parse_uuid(ORG_PURGE)?)
+                .bind(parse_uuid(ORGANIZATION_PURGE)?)
                 .execute(&mut *tx)
                 .await
                 .map(|_| ()),
@@ -1784,7 +1838,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "s3_cleaned",
         [3_u8; 32],
@@ -1793,11 +1847,15 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     .await?;
     {
         let mut tx = pools
-            .begin_tenant_tx(purge_org_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                purge_organization_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         late_failing(
             sqlx::query("SELECT purge_organization($1::UUID)")
-                .bind(parse_uuid(ORG_PURGE)?)
+                .bind(parse_uuid(ORGANIZATION_PURGE)?)
                 .execute(&mut *tx)
                 .await
                 .map(|_| ()),
@@ -1808,7 +1866,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "xtdb_compacted",
         [4_u8; 32],
@@ -1818,7 +1876,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "worker_cache_keys_destroyed",
         [5_u8; 32],
@@ -1828,7 +1886,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "storage_detached",
         [6_u8; 32],
@@ -1838,7 +1896,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "xtdb_storage_key_destroyed",
         [7_u8; 32],
@@ -1848,7 +1906,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "telemetry_purged",
         [8_u8; 32],
@@ -1858,7 +1916,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "completed",
         [9_u8; 32],
@@ -1868,7 +1926,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     advance_erasure(
         &pools,
         &signing,
-        purge_org_id,
+        purge_organization_id,
         request_id,
         "completed",
         [9_u8; 32],
@@ -1883,7 +1941,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         Option<chrono::DateTime<chrono::Utc>>,
         sqlx::types::Json<serde_json::Value>,
     ) = sqlx::query_as(
-        "SELECT status, erasure_tx_id, ledger_completed_at, stage_receipts_json \
+        "SELECT status, erasure_tx_id, ledger_completed_at, stage_receipts \
          FROM erasure_requests WHERE id = $1::UUID",
     )
     .bind(request_id)
@@ -1898,27 +1956,36 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
 
     {
         let mut tx = pools
-            .begin_tenant_tx(purge_org_id, TenantPrincipal::OrganizationPurge, &signing)
+            .begin_tenant_tx(
+                purge_organization_id,
+                TenantPrincipal::OrganizationPurge,
+                &signing,
+            )
             .await?;
         sqlx::query("SELECT purge_organization($1::UUID)")
-            .bind(parse_uuid(ORG_PURGE)?)
+            .bind(parse_uuid(ORGANIZATION_PURGE)?)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
     }
     let mut su = superuser_pool.acquire().await?;
-    let (org_count, erasure_count, profile_count, membership_count): (i64, i64, i64, i64) =
+    let (organization_count, erasure_count, profile_count, membership_count): (i64, i64, i64, i64) =
         sqlx::query_as(
             "SELECT (SELECT count(*) FROM organizations WHERE id = $1::UUID), \
                     (SELECT count(*) FROM erasure_requests WHERE organization_id = $1::UUID), \
                     (SELECT count(*) FROM organization_user_profiles WHERE organization_id = $1::UUID), \
                     (SELECT count(*) FROM organization_memberships WHERE organization_id = $1::UUID)",
         )
-        .bind(parse_uuid(ORG_PURGE)?)
+        .bind(parse_uuid(ORGANIZATION_PURGE)?)
         .fetch_one(&mut *su)
         .await?;
     assert_eq!(
-        (org_count, erasure_count, profile_count, membership_count),
+        (
+            organization_count,
+            erasure_count,
+            profile_count,
+            membership_count
+        ),
         (0, 0, 0, 0)
     );
     let (issuer, subject, disabled, sessions, credentials, devices): (
@@ -1942,12 +2009,12 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     assert_eq!(subject, None);
     assert!(disabled);
     assert_eq!((sessions, credentials, devices), (0, 0, 0));
-    let org_b_preserved: i64 =
+    let organization_b_preserved: i64 =
         sqlx::query_scalar("SELECT count(*) FROM organizations WHERE id = $1::UUID")
-            .bind(parse_uuid(ORG_B)?)
+            .bind(parse_uuid(ORGANIZATION_B)?)
             .fetch_one(&owner_pool)
             .await?;
-    assert_eq!(org_b_preserved, 1);
+    assert_eq!(organization_b_preserved, 1);
 
     // Keep the owner connection alive until the end and close pools cleanly.
     drop(superuser_pool);

@@ -72,7 +72,7 @@ fn signer() -> Arc<TenantSigner> {
     Arc::new(TenantSigner::new(KEY_ID, KEY))
 }
 
-fn parse_org(uuid: Uuid) -> TestResult<OrganizationId> {
+fn parse_organization(uuid: Uuid) -> TestResult<OrganizationId> {
     OrganizationId::from_uuid(uuid).map_err(|error| test_error(error.to_string()))
 }
 
@@ -101,27 +101,27 @@ fn router_config(kafka_port: u16) -> TestResult<XtdbTenantRouter> {
 fn schema_initialization_sql() -> Vec<String> {
     vec![
         "CREATE TABLE projects (_id, organization_id, owner_team_id, slug, display_name, \
-         status, require_attested_sandbox, sandbox_policy_json);"
+         status, require_attested_sandbox, sandbox_policy);"
             .to_string(),
         "CREATE TABLE tasks (_id, organization_id, project_id, parent_task_id, title, \
-         description_md, status, priority, assigned_agent_id, node_selector_json, \
+         description, status, priority, assigned_agent_id, node_selector, \
          retry_on_agent_error, created_by_organization_member_id, version);"
             .to_string(),
         "CREATE TABLE runs (_id, organization_id, project_id, task_id, agent_id, \
          triggered_by_organization_member_id, assigned_node_id, selected_sandbox_runtime, \
-         effective_node_selector_json, execution_mode, source_erased, status, fencing_token, \
+         effective_node_selector, execution_mode, source_erased, status, fencing_token, \
          snapshot_system_time, snapshot_valid_time, context_manifest_id, \
          pty_recording_s3_key, workspace_snapshot_s3_key, exit_code, error_summary);"
             .to_string(),
         "CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
-         event_type, actor_type, actor_id, payload_json, event_batch_id);"
+         event_type, actor_type, actor_id, payload, event_batch_id);"
             .to_string(),
         "CREATE TABLE context_manifests (_id, organization_id, run_id, \
          agent_config_snapshot_s3_key, effective_sandbox_policy_s3_key, \
-         prompt_bundle_s3_key, skill_bundles_pinned_json);"
+         prompt_bundle_s3_key, skill_bundles_pinned);"
             .to_string(),
         "CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
-         resource_type, resource_id, decision, client_ip_hmac, metadata_json);"
+         resource_type, resource_id, decision, client_ip_hmac, metadata);"
             .to_string(),
     ]
 }
@@ -196,7 +196,10 @@ async fn seed_organization(owner: &PgPool, organization_id: Uuid, label: &str) -
     Ok(())
 }
 
-async fn provision_org_database(router: &XtdbTenantRouter, organization_id: Uuid) -> TestResult {
+async fn provision_organization_database(
+    router: &XtdbTenantRouter,
+    organization_id: Uuid,
+) -> TestResult {
     router
         .provision_organization_database(
             organization_id,
@@ -260,18 +263,18 @@ fn event_values(
     entity_id: Uuid,
     event_type: &str,
     actor_id: Uuid,
-    payload_json: &str,
+    payload: &str,
     batch_id: &str,
 ) -> String {
     format!(
         "{{ _id: UUID '{}', organization_id: UUID '{organization_id}', \
          entity_type: {}, entity_id: UUID '{entity_id}', event_type: {}, \
          actor_type: 'organization_member', actor_id: UUID '{actor_id}', \
-         payload_json: {}, event_batch_id: '{}' }}",
+         payload: {}, event_batch_id: '{}' }}",
         Uuid::now_v7(),
         sql_literal(entity_type),
         sql_literal(event_type),
-        sql_literal(payload_json),
+        sql_literal(payload),
         batch_id,
     )
 }
@@ -281,13 +284,16 @@ fn project_record(organization_id: Uuid, project_id: Uuid, team_id: Uuid, slug: 
         "{{ _id: UUID '{project_id}', organization_id: UUID '{organization_id}', \
          owner_team_id: UUID '{team_id}', slug: {}, display_name: {}, status: 'active', \
          require_attested_sandbox: true, \
-         sandbox_policy_json: '{{\"resources\":{{\"cpu_cores\":1}}}}' }}",
+         sandbox_policy: '{{\"resources\":{{\"cpu_cores\":1}}}}' }}",
         sql_literal(slug),
         sql_literal(&format!("Project {slug}")),
     )
 }
 
-async fn org_projection_status(owner: &PgPool, organization_id: Uuid) -> TestResult<String> {
+async fn organization_projection_status(
+    owner: &PgPool,
+    organization_id: Uuid,
+) -> TestResult<String> {
     let status: String =
         sqlx::query_scalar("SELECT projection_status FROM organizations WHERE id = $1")
             .bind(organization_id)
@@ -301,7 +307,7 @@ async fn watermark_row(
     signer: &TenantSigner,
     organization_id: Uuid,
 ) -> TestResult<(i64, i64, Option<i64>)> {
-    let parsed_organization_id = parse_org(organization_id)?;
+    let parsed_organization_id = parse_organization(organization_id)?;
     let mut tx = TenantTx::begin(
         pools.projector(),
         parsed_organization_id,
@@ -327,7 +333,7 @@ async fn count_projection(
     table: &str,
     id: Uuid,
 ) -> TestResult<i64> {
-    let parsed_organization_id = parse_org(organization_id)?;
+    let parsed_organization_id = parse_organization(organization_id)?;
     let mut tx = TenantTx::begin(
         pools.projector(),
         parsed_organization_id,
@@ -350,7 +356,7 @@ async fn count_dead_letter(
     signer: &TenantSigner,
     organization_id: Uuid,
 ) -> TestResult<i64> {
-    let parsed_organization_id = parse_org(organization_id)?;
+    let parsed_organization_id = parse_organization(organization_id)?;
     let mut tx = TenantTx::begin(
         pools.projector(),
         parsed_organization_id,
@@ -372,7 +378,7 @@ async fn dead_letter_row(
     signer: &TenantSigner,
     organization_id: Uuid,
 ) -> TestResult<(i64, Uuid, String, String)> {
-    let parsed_organization_id = parse_org(organization_id)?;
+    let parsed_organization_id = parse_organization(organization_id)?;
     let mut tx = TenantTx::begin(
         pools.projector(),
         parsed_organization_id,
@@ -399,7 +405,7 @@ async fn s3_blob_state(
     organization_id: Uuid,
     s3_key: &str,
 ) -> TestResult<Option<(String, Option<DateTime<Utc>>)>> {
-    let parsed_organization_id = parse_org(organization_id)?;
+    let parsed_organization_id = parse_organization(organization_id)?;
     let mut tx = TenantTx::begin(
         pools.projector(),
         parsed_organization_id,
@@ -507,7 +513,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
         .execute(&owner)
         .await?;
     seed_organization(&owner, organization_id, "governance").await?;
-    provision_org_database(&router, organization_id).await?;
+    provision_organization_database(&router, organization_id).await?;
     let xtdb = router
         .client_for(organization_id)
         .await
@@ -527,7 +533,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     assert_eq!(lease.epoch, 1);
     assert!(leader.is_leader());
     {
-        let parsed_organization_id = parse_org(organization_id)?;
+        let parsed_organization_id = parse_organization(organization_id)?;
         let user_id = parse_user(Uuid::now_v7())?;
         let mut tx = TenantTx::begin(
             pools.app(),
@@ -559,7 +565,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     let key_four = format!("organizations/{organization_id}/skills/rust.tar.zst");
 
     {
-        let parsed_organization_id = parse_org(organization_id)?;
+        let parsed_organization_id = parse_organization(organization_id)?;
         let mut tx = TenantTx::begin(
             pools.projector(),
             parsed_organization_id,
@@ -645,8 +651,8 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
          INSERT INTO tasks RECORDS {{ \
            _id: UUID '{task_id}', organization_id: UUID '{organization_id}', \
            project_id: UUID '{project_id}', parent_task_id: NULL, title: 'XF-18 task', \
-           description_md: '', status: 'ready', priority: 12, assigned_agent_id: NULL, \
-           node_selector_json: '{{}}', retry_on_agent_error: false, \
+           description: '', status: 'ready', priority: 12, assigned_agent_id: NULL, \
+           node_selector: '{{}}', retry_on_agent_error: false, \
            created_by_organization_member_id: UUID '{actor_id}', version: 1 \
          }}; \
          INSERT INTO runs RECORDS {{ \
@@ -654,7 +660,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
            project_id: UUID '{project_id}', task_id: UUID '{task_id}', \
            agent_id: UUID '{}', triggered_by_organization_member_id: UUID '{actor_id}', \
            assigned_node_id: NULL, selected_sandbox_runtime: NULL, \
-           effective_node_selector_json: '{{\"required_scope\":\"shared_organization\",\"required_isolation_tier\":\"microvm\",\"require_attested_sandbox\":true,\"allowed_sandbox_runtimes\":[\"kata\"],\"agent_runtime_kind\":\"mock_deterministic\",\"required_labels\":{{}},\"priority\":20,\"target_node_id\":null}}', \
+           effective_node_selector: '{{\"required_scope\":\"shared_organization\",\"required_isolation_tier\":\"microvm\",\"require_attested_sandbox\":true,\"allowed_sandbox_runtimes\":[\"kata\"],\"agent_runtime_kind\":\"mock_deterministic\",\"required_labels\":{{}},\"priority\":20,\"target_node_id\":null}}', \
            execution_mode: 'remote_team', source_erased: false, status: 'queued', \
            fencing_token: 0::BIGINT, snapshot_system_time: NULL, snapshot_valid_time: NULL, \
            context_manifest_id: NULL, pty_recording_s3_key: NULL, \
@@ -666,7 +672,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
            agent_config_snapshot_s3_key: {}, \
            effective_sandbox_policy_s3_key: {}, \
            prompt_bundle_s3_key: {}, \
-           skill_bundles_pinned_json: '[{{\"bundle_s3_key\":\"{key_four}\"}}]' \
+           skill_bundles_pinned: '[{{\"bundle_s3_key\":\"{key_four}\"}}]' \
          }}; \
          INSERT INTO domain_events RECORDS {};",
         project_record(organization_id, project_id, team_id, "xf18-big-batch"),
@@ -684,22 +690,22 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
         "errors: {:?}",
         first_report.errors
     );
-    let org_report = first_report
+    let organization_report = first_report
         .organizations
         .iter()
         .find(|report| report.organization_id == organization_id)
         .ok_or_else(|| test_error("first cycle report missing organization"))?;
     assert_eq!(
-        org_report.applied_events, 6,
+        organization_report.applied_events, 6,
         "big transaction applied in full"
     );
-    assert!(org_report.applied_txs >= 1);
-    assert_eq!(org_report.blocked_at_tx_id, None);
+    assert!(organization_report.applied_txs >= 1);
+    assert_eq!(organization_report.blocked_at_tx_id, None);
     assert_eq!(
-        org_report.last_applied_tx_id,
-        org_report.last_observed_tx_id
+        organization_report.last_applied_tx_id,
+        organization_report.last_observed_tx_id
     );
-    assert!(org_report.last_applied_tx_id >= tx1_id);
+    assert!(organization_report.last_applied_tx_id >= tx1_id);
 
     assert_eq!(
         count_projection(
@@ -735,7 +741,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
         assert!(state.1.is_some(), "pinned_until must be set for {key}");
     }
     let queue_row: (String, i32, String, i64) = {
-        let parsed_organization_id = parse_org(organization_id)?;
+        let parsed_organization_id = parse_organization(organization_id)?;
         let mut tx = TenantTx::begin(
             pools.projector(),
             parsed_organization_id,
@@ -764,7 +770,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
         )
     );
     assert_eq!(
-        org_projection_status(&owner, organization_id).await?,
+        organization_projection_status(&owner, organization_id).await?,
         "healthy"
     );
 
@@ -795,13 +801,13 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     let erased_before = metrics.erased_skip_total();
     let erase_report = projector.process_cycle(&fence).await?;
     assert!(erase_report.errors.is_empty());
-    let erase_org = erase_report
+    let erase_organization = erase_report
         .organizations
         .iter()
         .find(|report| report.organization_id == organization_id)
         .ok_or_else(|| test_error("erase cycle report missing organization"))?;
-    assert!(erase_org.erased_skipped >= 1);
-    assert!(erase_org.last_applied_tx_id >= erase_tx_id);
+    assert!(erase_organization.erased_skipped >= 1);
+    assert!(erase_organization.last_applied_tx_id >= erase_tx_id);
     assert!(metrics.erased_skip_total() > erased_before);
     assert_eq!(
         count_projection(
@@ -815,7 +821,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
         0
     );
 
-    // 3. Poison event -> DLQ, blocked watermark, degraded org, stale read.
+    // 3. Poison event -> DLQ, blocked watermark, degraded organization, stale read.
     poison_enabled.store(true, Ordering::Relaxed);
     let poison_event_id = Uuid::now_v7();
     let poison_batch = Uuid::now_v7().to_string();
@@ -824,7 +830,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
         "{{ _id: UUID '{poison_event_id}', organization_id: UUID '{organization_id}', \
          entity_type: 'poison_probe', entity_id: UUID '{}', event_type: 'poison.test', \
          actor_type: 'organization_member', actor_id: UUID '{actor_id}', \
-         payload_json: '{{\"simulate_poison\":true}}', event_batch_id: '{poison_batch}' }}",
+         payload: '{{\"simulate_poison\":true}}', event_batch_id: '{poison_batch}' }}",
         Uuid::now_v7()
     );
     let poison_tx_id = commit_metadata_tx(
@@ -861,22 +867,22 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
 
     let poison_report = projector.process_cycle(&fence).await?;
     assert!(poison_report.errors.is_empty());
-    let poison_org = poison_report
+    let poison_organization = poison_report
         .organizations
         .iter()
         .find(|report| report.organization_id == organization_id)
         .ok_or_else(|| test_error("poison cycle report missing organization"))?;
-    assert_eq!(poison_org.blocked_at_tx_id, Some(poison_tx_id));
-    assert!(poison_org.last_applied_tx_id < poison_tx_id);
-    assert!(poison_org.last_observed_tx_id >= after_tx_id);
-    assert!(poison_org.dead_lettered >= 1);
+    assert_eq!(poison_organization.blocked_at_tx_id, Some(poison_tx_id));
+    assert!(poison_organization.last_applied_tx_id < poison_tx_id);
+    assert!(poison_organization.last_observed_tx_id >= after_tx_id);
+    assert!(poison_organization.dead_lettered >= 1);
 
     let (observed, applied, blocked) = watermark_row(&pools, &signing, organization_id).await?;
     assert!(observed >= after_tx_id);
     assert!(applied < poison_tx_id);
     assert_eq!(blocked, Some(poison_tx_id));
     assert_eq!(
-        org_projection_status(&owner, organization_id).await?,
+        organization_projection_status(&owner, organization_id).await?,
         "degraded"
     );
     let dlq = dead_letter_row(&pools, &signing, organization_id).await?;
@@ -900,7 +906,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     let gate = WatermarkGate::new(pools.app().clone(), Arc::clone(&signing));
     let user_id = parse_user(Uuid::now_v7())?;
     let principal = TenantPrincipal::InteractiveUser(user_id);
-    let parsed_organization_id = parse_org(organization_id)?;
+    let parsed_organization_id = parse_organization(organization_id)?;
     let stale = gate
         .check_read(
             parsed_organization_id,
@@ -967,7 +973,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     assert_eq!(applied, observed);
     assert!(applied >= after_tx_id);
     assert_eq!(
-        org_projection_status(&owner, organization_id).await?,
+        organization_projection_status(&owner, organization_id).await?,
         "healthy"
     );
     assert_eq!(
@@ -1006,7 +1012,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
          ASSERT 1 = 0, 'xf18 abort probe'; \
          INSERT INTO projects RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', \
            owner_team_id: UUID '{team_id}', slug: 'xf18-aborted', display_name: 'Aborted', \
-           status: 'active', require_attested_sandbox: true, sandbox_policy_json: '{{}}' }}; \
+           status: 'active', require_attested_sandbox: true, sandbox_policy: '{{}}' }}; \
          COMMIT;",
         sql_literal(&abort_request),
         sql_literal(&abort_batch),
@@ -1024,14 +1030,14 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     let abort_tx_id = lookup_tx_by_metadata(&xtdb, &abort_request).await?;
     let abort_report = projector.process_cycle(&fence).await?;
     assert!(abort_report.errors.is_empty());
-    let abort_org = abort_report
+    let abort_organization = abort_report
         .organizations
         .iter()
         .find(|report| report.organization_id == organization_id)
         .ok_or_else(|| test_error("abort cycle report missing organization"))?;
-    assert_eq!(abort_org.dead_lettered, 0);
-    assert_eq!(abort_org.blocked_at_tx_id, None);
-    assert!(abort_org.last_applied_tx_id >= abort_tx_id);
+    assert_eq!(abort_organization.dead_lettered, 0);
+    assert_eq!(abort_organization.blocked_at_tx_id, None);
+    assert!(abort_organization.last_applied_tx_id >= abort_tx_id);
     assert_eq!(
         count_dead_letter(&pools, &signing, organization_id).await?,
         0
@@ -1086,14 +1092,14 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     let retry_tx_id = commit_metadata_tx(&xtdb, &retry_request, &retry_batch, &retry_body).await?;
     let retry_report = projector.process_cycle(&fence).await?;
     assert!(retry_report.errors.is_empty(), "{:?}", retry_report.errors);
-    let retry_org = retry_report
+    let retry_organization = retry_report
         .organizations
         .iter()
         .find(|report| report.organization_id == organization_id)
         .ok_or_else(|| test_error("retry cycle report missing organization"))?;
-    assert!(retry_org.serialization_retries >= 2);
-    assert_eq!(retry_org.blocked_at_tx_id, None);
-    assert!(retry_org.last_applied_tx_id >= retry_tx_id);
+    assert!(retry_organization.serialization_retries >= 2);
+    assert_eq!(retry_organization.blocked_at_tx_id, None);
+    assert!(retry_organization.last_applied_tx_id >= retry_tx_id);
     assert!(metrics.serialization_retries_total() >= retries_before + 2);
     assert_eq!(
         count_projection(
@@ -1132,7 +1138,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     let drift_pass = projector.process_cycle(&fence).await?;
     assert!(drift_pass.errors.is_empty());
     {
-        let parsed_organization_id = parse_org(organization_id)?;
+        let parsed_organization_id = parse_organization(organization_id)?;
         let mut tx = TenantTx::begin(
             pools.projector(),
             parsed_organization_id,
@@ -1178,27 +1184,33 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
         daily_section_txs: 2,
     });
     let daily_report = daily_reconciler.run_daily_pass().await?;
-    let daily_org = daily_report
+    let daily_organization = daily_report
         .organizations
         .iter()
         .find(|report| report.organization_id == organization_id)
         .ok_or_else(|| test_error("daily reconcile report missing organization"))?;
-    assert!(daily_org.sections >= 2, "section cursor must advance");
     assert!(
-        daily_org
+        daily_organization.sections >= 2,
+        "section cursor must advance"
+    );
+    assert!(
+        daily_organization
             .mismatches
             .iter()
             .any(|mismatch| mismatch.entity_id == drift_project),
         "daily reconciliation must detect old drift: {:?}",
-        daily_org.mismatches
+        daily_organization.mismatches
     );
     let daily_second = daily_reconciler.run_daily_pass().await?;
-    let daily_org_second = daily_second
+    let daily_organization_second = daily_second
         .organizations
         .iter()
         .find(|report| report.organization_id == organization_id)
         .ok_or_else(|| test_error("second daily report missing organization"))?;
-    assert_eq!(daily_org_second.sections, 0, "daily cursor is incremental");
+    assert_eq!(
+        daily_organization_second.sections, 0,
+        "daily cursor is incremental"
+    );
 
     eprintln!(
         "xf18 governance: organizations=1 big_tx_events=6 erased_skip={} \
@@ -1208,7 +1220,7 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
         metrics.erased_skip_total(),
         metrics.serialization_retries_total(),
         window_check.mismatches.len(),
-        daily_org.sections,
+        daily_organization.sections,
     );
     Ok(())
 }
@@ -1351,7 +1363,7 @@ async fn count_project_slug(
     organization_id: Uuid,
     slug: &str,
 ) -> TestResult<i64> {
-    let parsed_organization_id = parse_org(organization_id)?;
+    let parsed_organization_id = parse_organization(organization_id)?;
     let mut tx = TenantTx::begin(
         pools.projector(),
         parsed_organization_id,
@@ -1474,7 +1486,7 @@ async fn leader_failover_sigkill_measures_latency_and_recovers_projection() -> T
         .execute(&owner)
         .await?;
     seed_organization(&owner, organization_id, "failover").await?;
-    provision_org_database(&router, organization_id).await?;
+    provision_organization_database(&router, organization_id).await?;
     let xtdb = router
         .client_for(organization_id)
         .await
@@ -1542,7 +1554,7 @@ async fn leader_failover_sigkill_measures_latency_and_recovers_projection() -> T
            _id: UUID '{pre_audit}', organization_id: UUID '{organization_id}', \
            actor_type: 'organization_member', actor_id: UUID '{actor_id}', \
            action: 'project.create', resource_type: 'project', resource_id: UUID '{pre_project}', \
-           decision: 'allow', client_ip_hmac: 'hmac-sha256:xf18-failover', metadata_json: '{{}}' \
+           decision: 'allow', client_ip_hmac: 'hmac-sha256:xf18-failover', metadata: '{{}}' \
          }};",
         project_record(organization_id, pre_project, team_id, "xf18-pre-kill"),
         event_values(
@@ -1618,7 +1630,7 @@ async fn leader_failover_sigkill_measures_latency_and_recovers_projection() -> T
            _id: UUID '{post_audit}', organization_id: UUID '{organization_id}', \
            actor_type: 'organization_member', actor_id: UUID '{actor_id}', \
            action: 'project.create', resource_type: 'project', resource_id: UUID '{post_project}', \
-           decision: 'allow', client_ip_hmac: 'hmac-sha256:xf18-failover', metadata_json: '{{}}' \
+           decision: 'allow', client_ip_hmac: 'hmac-sha256:xf18-failover', metadata: '{{}}' \
          }};",
         project_record(
             organization_id,
@@ -1659,7 +1671,7 @@ async fn leader_failover_sigkill_measures_latency_and_recovers_projection() -> T
     assert_eq!(observed, applied);
     assert!(applied >= pre_tx_id.max(post_tx_id));
     assert_eq!(
-        org_projection_status(&owner, organization_id).await?,
+        organization_projection_status(&owner, organization_id).await?,
         "healthy"
     );
 

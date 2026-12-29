@@ -732,7 +732,7 @@ struct AuthorizedRun {
     assigned_node_id: Option<Uuid>,
     selected_sandbox_runtime: Option<String>,
     context_manifest_id: Option<Uuid>,
-    effective_node_selector_json: String,
+    effective_node_selector: String,
     attempt: i32,
     resume_count: i32,
     max_attempts: i32,
@@ -754,7 +754,7 @@ async fn authorize_active_run(
              CAST(assigned_node_id AS VARCHAR) AS assigned_node_id, \
              CAST(selected_sandbox_runtime AS VARCHAR) AS selected_sandbox_runtime, \
              CAST(context_manifest_id AS VARCHAR) AS context_manifest_id, \
-             CAST(effective_node_selector_json AS VARCHAR) AS effective_node_selector_json \
+             CAST(effective_node_selector AS VARCHAR) AS effective_node_selector \
              FROM runs WHERE _id = $1::UUID",
             &[&run_id.to_string()],
         )
@@ -836,7 +836,7 @@ async fn authorize_active_run(
             .map(|value| Uuid::parse_str(&value))
             .transpose()
             .map_err(|_| Status::internal("invalid context_manifest_id"))?,
-        effective_node_selector_json: optional_text("effective_node_selector_json")?
+        effective_node_selector: optional_text("effective_node_selector")?
             .unwrap_or_else(|| "{}".to_string()),
         attempt,
         resume_count,
@@ -850,27 +850,26 @@ fn protocol_error(message: impl Into<String>) -> Status {
 
 #[derive(Default)]
 struct RunTimeoutContext {
-    parent_policy_floor_json: Value,
-    policy_json: Value,
+    parent_policy_floor: Value,
+    policy: Value,
 }
 
 async fn load_organization_policy(
     service: &WorkerGrpcService,
     organization_id: Uuid,
 ) -> Result<RunTimeoutContext, Status> {
-    let row: Option<(Value, Value)> = sqlx::query_as(
-        "SELECT parent_policy_floor_json, policy_json FROM organizations WHERE id = $1",
-    )
-    .bind(organization_id)
-    .fetch_optional(service.iam.pools.admin())
-    .await
-    .map_err(|error| Status::unavailable(error.to_string()))?;
-    let Some((parent_policy_floor_json, policy_json)) = row else {
+    let row: Option<(Value, Value)> =
+        sqlx::query_as("SELECT parent_policy_floor, policy FROM organizations WHERE id = $1")
+            .bind(organization_id)
+            .fetch_optional(service.iam.pools.admin())
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+    let Some((parent_policy_floor, policy)) = row else {
         return Err(Status::not_found("organization not found"));
     };
     Ok(RunTimeoutContext {
-        parent_policy_floor_json,
-        policy_json,
+        parent_policy_floor,
+        policy,
     })
 }
 
@@ -888,14 +887,14 @@ async fn load_policy_layers(
     project_id: Uuid,
     agent_id: Uuid,
 ) -> Result<(Vec<SandboxPolicy>, Value, Value, Value), Status> {
-    let org = load_organization_policy(service, organization_id).await?;
+    let organization = load_organization_policy(service, organization_id).await?;
     let parent_floor: SandboxPolicy =
-        serde_json::from_value(org.parent_policy_floor_json.clone()).unwrap_or_default();
-    let org_policy = organization_policy_from_value(&org.policy_json);
+        serde_json::from_value(organization.parent_policy_floor.clone()).unwrap_or_default();
+    let organization_policy = organization_policy_from_value(&organization.policy);
 
     let project_rows = client
         .query(
-            "SELECT CAST(sandbox_policy_json AS VARCHAR) AS sandbox_policy_json, \
+            "SELECT CAST(sandbox_policy AS VARCHAR) AS sandbox_policy, \
              CAST(require_attested_sandbox AS VARCHAR) AS require_attested_sandbox \
              FROM projects WHERE _id = $1::UUID",
             &[&project_id.to_string()],
@@ -906,7 +905,7 @@ async fn load_policy_layers(
         .first()
         .ok_or_else(|| Status::not_found("project not found"))?;
     let project_policy_json_text: String = project_row
-        .try_get("sandbox_policy_json")
+        .try_get("sandbox_policy")
         .map_err(|error| Status::internal(error.to_string()))?;
     let project_policy_json: Value = serde_json::from_str(&project_policy_json_text)
         .map_err(|error| Status::internal(format!("invalid project policy JSON: {error}")))?;
@@ -921,15 +920,15 @@ async fn load_policy_layers(
 
     let agent_rows = client
         .query(
-            "SELECT CAST(sandbox_policy_json AS VARCHAR) AS sandbox_policy_json, \
+            "SELECT CAST(sandbox_policy AS VARCHAR) AS sandbox_policy, \
              CAST(profile_version AS BIGINT) AS profile_version, \
              CAST(agent_runtime_kind AS VARCHAR) AS agent_runtime_kind, \
              CAST(model_id AS VARCHAR) AS model_id, \
              CAST(sandbox_image AS VARCHAR) AS sandbox_image, \
-             CAST(skills_refs_json AS VARCHAR) AS skills_refs_json, \
+             CAST(skill_references AS VARCHAR) AS skill_references, \
              CAST(skills_lock_sha256 AS VARCHAR) AS skills_lock_sha256, \
-             CAST(default_repositories_json AS VARCHAR) AS default_repositories_json, \
-             CAST(capabilities_json AS VARCHAR) AS capabilities_json, \
+             CAST(default_repositories AS VARCHAR) AS default_repositories, \
+             CAST(capabilities AS VARCHAR) AS capabilities, \
              CAST(system_prompt_sha256 AS VARCHAR) AS system_prompt_sha256 \
              FROM agents WHERE _id = $1::UUID",
             &[&agent_id.to_string()],
@@ -940,7 +939,7 @@ async fn load_policy_layers(
         .first()
         .ok_or_else(|| Status::not_found("agent not found"))?;
     let agent_policy_json_text: String = agent_row
-        .try_get("sandbox_policy_json")
+        .try_get("sandbox_policy")
         .map_err(|error| Status::internal(error.to_string()))?;
     let agent_policy_json: Value = serde_json::from_str(&agent_policy_json_text)
         .map_err(|error| Status::internal(format!("invalid agent policy JSON: {error}")))?;
@@ -953,15 +952,20 @@ async fn load_policy_layers(
         "agent_runtime_kind": agent_row.try_get::<_, Option<String>>("agent_runtime_kind").ok().flatten(),
         "model_id": agent_row.try_get::<_, Option<String>>("model_id").ok().flatten(),
         "sandbox_image": agent_row.try_get::<_, Option<String>>("sandbox_image").ok().flatten(),
-        "skills_refs_json": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("skills_refs_json").unwrap_or_else(|_| "[]".to_string())).unwrap_or_else(|_| json!([])),
+        "skill_references": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("skill_references").unwrap_or_else(|_| "[]".to_string())).unwrap_or_else(|_| json!([])),
         "skills_lock_sha256": agent_row.try_get::<_, Option<String>>("skills_lock_sha256").ok().flatten(),
-        "default_repositories_json": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("default_repositories_json").unwrap_or_else(|_| "[]".to_string())).unwrap_or_else(|_| json!([])),
-        "capabilities_json": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("capabilities_json").unwrap_or_else(|_| "{}".to_string())).unwrap_or_else(|_| json!({})),
+        "default_repositories": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("default_repositories").unwrap_or_else(|_| "[]".to_string())).unwrap_or_else(|_| json!([])),
+        "capabilities": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("capabilities").unwrap_or_else(|_| "{}".to_string())).unwrap_or_else(|_| json!({})),
         "system_prompt_sha256": agent_row.try_get::<_, Option<String>>("system_prompt_sha256").ok().flatten(),
-        "sandbox_policy_json": agent_policy_json,
+        "sandbox_policy": agent_policy_json,
     });
     Ok((
-        vec![parent_floor, org_policy, project_policy, agent_policy],
+        vec![
+            parent_floor,
+            organization_policy,
+            project_policy,
+            agent_policy,
+        ],
         agent_snapshot,
         project_policy_json,
         agent_policy_json,
@@ -1023,17 +1027,17 @@ async fn compute_run_jwt_inputs(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|error| Status::unavailable(error.to_string()))?;
-    let Some((org_role, project_role, _user_id)) = row else {
+    let Some((organization_role, project_role, _user_id)) = row else {
         let _ = tx.rollback().await;
         return Err(Status::failed_precondition(
             "run triggerer has no active organization profile",
         ));
     };
-    let user_scopes: Vec<String> = match (org_role.as_str(), project_role.as_deref()) {
+    let user_scopes: Vec<String> = match (organization_role.as_str(), project_role.as_deref()) {
         ("organization_owner" | "organization_admin", _) => {
             FULL_RUN_SCOPES.iter().map(|s| (*s).to_string()).collect()
         }
-        ("member", Some("project_admin" | "member")) => {
+        ("organization_member", Some("project_admin" | "project_member")) => {
             FULL_RUN_SCOPES.iter().map(|s| (*s).to_string()).collect()
         }
         _ => READ_ONLY_RUN_SCOPES
@@ -1271,7 +1275,7 @@ impl WorkerGrpcService {
                    JOIN organization_memberships m \
                      ON m.organization_id = p.organization_id AND m.user_id = p.user_id \
                    WHERE p.organization_id = $1 AND p.user_id = $2 \
-                     AND NOT p.is_erased AND m.role <> 'auditor')",
+                     AND NOT p.is_erased AND m.role <> 'organization_auditor')",
             )
             .bind(organization_uuid)
             .bind(owner_user_id)
@@ -1574,8 +1578,8 @@ impl WorkerGrpcService {
                              AND p.organization_member_id = q.triggered_by_organization_member_id \
                              AND NOT p.is_erased \
                              AND (m.role IN ('organization_owner', 'organization_admin') \
-                                  OR (m.role = 'member' \
-                                      AND mp.project_role IN ('project_admin', 'member'))) \
+                                  OR (m.role = 'organization_member' \
+                                      AND mp.project_role IN ('project_admin', 'project_member'))) \
                        ) \
                    ) \
                    AND (NOT q.require_attested_sandbox \
@@ -1720,7 +1724,7 @@ impl WorkerGrpcService {
             event_type: "run.leased".to_string(),
             actor_type: WORKER_NODE_ACTOR.to_string(),
             actor_id: Some(node.node_id),
-            payload_json: payload.clone(),
+            payload: payload.clone(),
         }];
         let audit_events = vec![AuditEventInput {
             actor_type: WORKER_NODE_ACTOR.to_string(),
@@ -1730,7 +1734,7 @@ impl WorkerGrpcService {
             resource_id: Some(candidate.run_id),
             decision: "allow".to_string(),
             client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
-            metadata_json: payload,
+            metadata: payload,
         }];
         let xtdb_tx_id = match execute_domain_operation(
             &client,
@@ -1908,7 +1912,7 @@ struct ManifestRecord {
     snapshot_valid_time: DateTime<Utc>,
     task_version: i64,
     agent_profile_version: i64,
-    skill_bundles_pinned_json: Value,
+    skill_bundles_pinned: Value,
     skills_lock_sha256: String,
     agent_config_snapshot_s3_key: String,
     agent_config_sha256: String,
@@ -1917,9 +1921,9 @@ struct ManifestRecord {
     sandbox_attestation_status: String,
     effective_sandbox_policy_s3_key: String,
     sandbox_policy_sha256: String,
-    workspace_repositories_json: Value,
+    workspace_repositories: Value,
     sandbox_image_digest: String,
-    memory_refs_json: Value,
+    memory_references: Value,
     secret_ids_bound: Value,
     secret_names_bound: Value,
     prompt_bundle_s3_key: String,
@@ -1963,7 +1967,7 @@ async fn read_manifest(
              CAST(snapshot_valid_time AS VARCHAR) AS snapshot_valid_time, \
              CAST(task_version AS BIGINT) AS task_version, \
              CAST(agent_profile_version AS BIGINT) AS agent_profile_version, \
-             CAST(skill_bundles_pinned_json AS VARCHAR) AS skill_bundles_pinned_json, \
+             CAST(skill_bundles_pinned AS VARCHAR) AS skill_bundles_pinned, \
              CAST(skills_lock_sha256 AS VARCHAR) AS skills_lock_sha256, \
              CAST(agent_config_snapshot_s3_key AS VARCHAR) AS agent_config_snapshot_s3_key, \
              CAST(agent_config_sha256 AS VARCHAR) AS agent_config_sha256, \
@@ -1972,9 +1976,9 @@ async fn read_manifest(
              CAST(sandbox_attestation_status AS VARCHAR) AS sandbox_attestation_status, \
              CAST(effective_sandbox_policy_s3_key AS VARCHAR) AS effective_sandbox_policy_s3_key, \
              CAST(sandbox_policy_sha256 AS VARCHAR) AS sandbox_policy_sha256, \
-             CAST(workspace_repositories_json AS VARCHAR) AS workspace_repositories_json, \
+             CAST(workspace_repositories AS VARCHAR) AS workspace_repositories, \
              CAST(sandbox_image_digest AS VARCHAR) AS sandbox_image_digest, \
-             CAST(memory_refs_json AS VARCHAR) AS memory_refs_json, \
+             CAST(memory_references AS VARCHAR) AS memory_references, \
              CAST(secret_ids_bound AS VARCHAR) AS secret_ids_bound, \
              CAST(secret_names_bound AS VARCHAR) AS secret_names_bound, \
              CAST(prompt_bundle_s3_key AS VARCHAR) AS prompt_bundle_s3_key, \
@@ -2010,8 +2014,8 @@ async fn read_manifest(
         agent_profile_version: row
             .try_get("agent_profile_version")
             .map_err(|error| Status::internal(error.to_string()))?,
-        skill_bundles_pinned_json: parse_json_value(
-            manifest_optional_column(row, "skill_bundles_pinned_json")?,
+        skill_bundles_pinned: parse_json_value(
+            manifest_optional_column(row, "skill_bundles_pinned")?,
             json!([]),
         ),
         skills_lock_sha256: manifest_column(row, "skills_lock_sha256")?,
@@ -2022,13 +2026,13 @@ async fn read_manifest(
         sandbox_attestation_status: manifest_column(row, "sandbox_attestation_status")?,
         effective_sandbox_policy_s3_key: manifest_column(row, "effective_sandbox_policy_s3_key")?,
         sandbox_policy_sha256: manifest_column(row, "sandbox_policy_sha256")?,
-        workspace_repositories_json: parse_json_value(
-            manifest_optional_column(row, "workspace_repositories_json")?,
+        workspace_repositories: parse_json_value(
+            manifest_optional_column(row, "workspace_repositories")?,
             json!([]),
         ),
         sandbox_image_digest: manifest_column(row, "sandbox_image_digest")?,
-        memory_refs_json: parse_json_value(
-            manifest_optional_column(row, "memory_refs_json")?,
+        memory_references: parse_json_value(
+            manifest_optional_column(row, "memory_references")?,
             json!([]),
         ),
         secret_ids_bound: parse_json_value(
@@ -2146,7 +2150,7 @@ fn manifest_branches(
     task_id: Uuid,
     attempt: i32,
 ) -> Vec<worker_v1::WorkspaceBranch> {
-    let Some(items) = manifest.workspace_repositories_json.as_array() else {
+    let Some(items) = manifest.workspace_repositories.as_array() else {
         return Vec::new();
     };
     let mut branches = Vec::new();
@@ -2205,7 +2209,7 @@ fn manifest_to_proto(
             .map_err(|_| Status::internal("manifest task_version overflow"))?,
         agent_profile_version: u32::try_from(manifest.agent_profile_version)
             .map_err(|_| Status::internal("manifest agent_profile_version overflow"))?,
-        skill_bundles_pinned: manifest_skill_bundles(&manifest.skill_bundles_pinned_json),
+        skill_bundles_pinned: manifest_skill_bundles(&manifest.skill_bundles_pinned),
         skills_lock_sha256: manifest.skills_lock_sha256.clone(),
         agent_config_snapshot_s3_key: manifest.agent_config_snapshot_s3_key.clone(),
         agent_config_sha256: manifest.agent_config_sha256.clone(),
@@ -2216,11 +2220,9 @@ fn manifest_to_proto(
             as i32,
         effective_sandbox_policy_s3_key: manifest.effective_sandbox_policy_s3_key.clone(),
         sandbox_policy_sha256: manifest.sandbox_policy_sha256.clone(),
-        workspace_repositories: manifest_workspace_repositories(
-            &manifest.workspace_repositories_json,
-        ),
+        workspace_repositories: manifest_workspace_repositories(&manifest.workspace_repositories),
         sandbox_image_digest: manifest.sandbox_image_digest.clone(),
-        memory_refs_json: serde_json::to_string(&manifest.memory_refs_json)
+        memory_references: serde_json::to_string(&manifest.memory_references)
             .map_err(|error| Status::internal(error.to_string()))?,
         secret_ids_bound: manifest_strings(&manifest.secret_ids_bound),
         secret_names_bound: manifest_strings(&manifest.secret_names_bound),
@@ -2252,7 +2254,7 @@ impl WorkerGrpcService {
         .to_string();
         let domain_sql = format!(
             "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'leased' AND fencing_token = {}::BIGINT), 'run_node_reassigned fencing mismatch'; \
-             INSERT INTO context_manifest_events RECORDS {{ _id: {}, organization_id: {}, run_id: {}, context_manifest_id: {}, event_kind: 'run_node_reassigned', payload_json: {} }};",
+             INSERT INTO context_manifest_events RECORDS {{ _id: {}, organization_id: {}, run_id: {}, context_manifest_id: {}, event_kind: 'run_node_reassigned', payload: {} }};",
             uuid_sql_literal(run.run_id),
             run.fencing_token,
             uuid_sql_literal(event_id),
@@ -2267,7 +2269,7 @@ impl WorkerGrpcService {
             event_type: "context_manifest.run_node_reassigned".to_string(),
             actor_type: WORKER_NODE_ACTOR.to_string(),
             actor_id: Some(node.node_id),
-            payload_json: payload.clone(),
+            payload: payload.clone(),
         }];
         let audit_events = vec![AuditEventInput {
             actor_type: WORKER_NODE_ACTOR.to_string(),
@@ -2277,7 +2279,7 @@ impl WorkerGrpcService {
             resource_id: Some(run.run_id),
             decision: "allow".to_string(),
             client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
-            metadata_json: payload,
+            metadata: payload,
         }];
         execute_domain_operation(
             &client,
@@ -2451,7 +2453,7 @@ impl WorkerGrpcService {
         let task_rows = client
             .query(
                 "SELECT CAST(title AS VARCHAR) AS title, \
-                 CAST(description_md AS VARCHAR) AS description_md, \
+                 CAST(description AS VARCHAR) AS description, \
                  CAST(version AS BIGINT) AS version \
                  FROM tasks WHERE _id = $1::UUID",
                 &[&active.task_id.to_string()],
@@ -2465,7 +2467,7 @@ impl WorkerGrpcService {
             .try_get("title")
             .map_err(|error| Status::internal(error.to_string()))?;
         let task_description: Option<String> = task_row
-            .try_get("description_md")
+            .try_get("description")
             .map_err(|error| Status::internal(error.to_string()))?;
         let task_version: i64 = task_row
             .try_get("version")
@@ -2485,11 +2487,11 @@ impl WorkerGrpcService {
             .unwrap_or_default()
             .to_string();
         let skills_refs = agent_snapshot
-            .get("skills_refs_json")
+            .get("skill_references")
             .cloned()
             .unwrap_or_else(|| json!([]));
         let workspace_repositories = agent_snapshot
-            .get("default_repositories_json")
+            .get("default_repositories")
             .cloned()
             .unwrap_or_else(|| json!([]));
         let sandbox_image_digest = agent_snapshot
@@ -2498,7 +2500,7 @@ impl WorkerGrpcService {
             .map(str::to_string)
             .unwrap_or_else(|| "sha256:unresolved".to_string());
         let selector: xfeat_core::NodeSelector =
-            serde_json::from_str(&active.effective_node_selector_json).unwrap_or_default();
+            serde_json::from_str(&active.effective_node_selector).unwrap_or_default();
         let required_isolation_tier = selector
             .required_isolation_tier
             .or_else(|| {
@@ -2518,12 +2520,12 @@ impl WorkerGrpcService {
             "task": {
                 "task_id": active.task_id,
                 "title": task_title,
-                "description_md": task_description,
+                "description": task_description,
                 "version": task_version,
             },
             "system_prompt_sha256": system_prompt_sha,
             "skills_lock_sha256": skills_lock,
-            "skills_refs_json": skills_refs,
+            "skill_references": skills_refs,
         });
         let prompt_bytes = serde_json::to_vec(&prompt_bundle)
             .map_err(|error| Status::internal(error.to_string()))?;
@@ -2586,13 +2588,13 @@ impl WorkerGrpcService {
                _id: {}, organization_id: {}, run_id: {}, assigned_node_id: {}, \
                snapshot_system_time: TIMESTAMP {}, snapshot_tx_id: {}::BIGINT, \
                snapshot_valid_time: TIMESTAMP {}, task_version: {}::BIGINT, \
-               agent_profile_version: {}::BIGINT, skill_bundles_pinned_json: {}, \
+               agent_profile_version: {}::BIGINT, skill_bundles_pinned: {}, \
                skills_lock_sha256: {}, agent_config_snapshot_s3_key: {}, \
                agent_config_sha256: {}, required_isolation_tier: {}, \
                selected_sandbox_runtime: {}, sandbox_attestation_status: {}, \
                effective_sandbox_policy_s3_key: {}, sandbox_policy_sha256: {}, \
-               workspace_repositories_json: {}, sandbox_image_digest: {}, \
-               memory_refs_json: '[]', secret_ids_bound: '[]', secret_names_bound: '[]', \
+               workspace_repositories: {}, sandbox_image_digest: {}, \
+               memory_references: '[]', secret_ids_bound: '[]', secret_names_bound: '[]', \
                prompt_bundle_s3_key: {}, prompt_bundle_sha256: {}, \
                prompt_bundle_size_bytes: {}::BIGINT }}; \
              UPDATE runs SET context_manifest_id = {}, snapshot_system_time = TIMESTAMP {}, \
@@ -2644,7 +2646,7 @@ impl WorkerGrpcService {
             event_type: "context_manifest.created".to_string(),
             actor_type: WORKER_NODE_ACTOR.to_string(),
             actor_id: Some(node.node_id),
-            payload_json: payload.clone(),
+            payload: payload.clone(),
         }];
         let audit_events = vec![AuditEventInput {
             actor_type: WORKER_NODE_ACTOR.to_string(),
@@ -2654,7 +2656,7 @@ impl WorkerGrpcService {
             resource_id: Some(run_id),
             decision: "allow".to_string(),
             client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
-            metadata_json: payload,
+            metadata: payload,
         }];
         match execute_domain_operation(
             &client,
@@ -2721,7 +2723,7 @@ impl WorkerGrpcService {
             snapshot_valid_time: snapshot_now,
             task_version,
             agent_profile_version,
-            skill_bundles_pinned_json: skills_refs.clone(),
+            skill_bundles_pinned: skills_refs.clone(),
             skills_lock_sha256: skills_lock,
             agent_config_snapshot_s3_key: agent_blob.s3_key,
             agent_config_sha256: agent_blob.sha256_hex,
@@ -2730,9 +2732,9 @@ impl WorkerGrpcService {
             sandbox_attestation_status: sandbox_attestation.as_str().to_string(),
             effective_sandbox_policy_s3_key: policy_blob.s3_key,
             sandbox_policy_sha256: policy_blob.sha256_hex,
-            workspace_repositories_json: workspace_repositories,
+            workspace_repositories,
             sandbox_image_digest,
-            memory_refs_json: json!([]),
+            memory_references: json!([]),
             secret_ids_bound: json!([]),
             secret_names_bound: json!([]),
             prompt_bundle_s3_key: prompt_blob.s3_key,
@@ -2960,7 +2962,7 @@ impl WorkerGrpcService {
             .fencing_token
             .checked_add(1)
             .ok_or_else(|| Status::internal("fencing_token overflow"))?;
-        let response_json = json!({
+        let response = json!({
             "status": outcome,
             "outcome": outcome,
             "fencing_token": new_fencing_token,
@@ -3045,14 +3047,14 @@ impl WorkerGrpcService {
         domain_sql.push_str(&format!(
             "INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, \
              transition_id: {}, from_status: 'running', to_status: {}, \
-             resulting_fencing_token: {}::BIGINT, response_json: {} }};",
+             resulting_fencing_token: {}::BIGINT, response: {} }};",
             sql_literal(&journal_id),
             uuid_sql_literal(node.organization_id),
             uuid_sql_literal(run_id),
             uuid_sql_literal(transition_id),
             sql_literal(outcome),
             new_fencing_token,
-            sql_literal(&response_json),
+            sql_literal(&response),
         ));
         let event_type = match outcome {
             "waiting_human" => "run.paused",
@@ -3070,7 +3072,7 @@ impl WorkerGrpcService {
             event_type: event_type.to_string(),
             actor_type: WORKER_NODE_ACTOR.to_string(),
             actor_id: Some(node.node_id),
-            payload_json: event_payload.clone(),
+            payload: event_payload.clone(),
         }];
         if outcome == "failed" {
             domain_events.push(DomainEventInput {
@@ -3079,7 +3081,7 @@ impl WorkerGrpcService {
                 event_type: "task.failed".to_string(),
                 actor_type: WORKER_NODE_ACTOR.to_string(),
                 actor_id: Some(node.node_id),
-                payload_json: event_payload.clone(),
+                payload: event_payload.clone(),
             });
             for pending_id in &pending_ids {
                 domain_events.push(DomainEventInput {
@@ -3088,7 +3090,7 @@ impl WorkerGrpcService {
                     event_type: "approval.expired".to_string(),
                     actor_type: WORKER_NODE_ACTOR.to_string(),
                     actor_id: Some(node.node_id),
-                    payload_json: event_payload.clone(),
+                    payload: event_payload.clone(),
                 });
             }
         }
@@ -3100,7 +3102,7 @@ impl WorkerGrpcService {
             resource_id: Some(run_id),
             decision: "allow".to_string(),
             client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
-            metadata_json: event_payload,
+            metadata: event_payload,
         }];
         let xtdb_tx_id = execute_domain_operation(
             &client,
@@ -3261,7 +3263,7 @@ impl WorkerGrpcService {
         } else {
             active.fencing_token
         };
-        let response_json = json!({
+        let response = json!({
             "run_id": run_id,
             "transition_id": transition_id,
             "status": effective_to.as_str(),
@@ -3311,7 +3313,7 @@ impl WorkerGrpcService {
             domain_sql.push_str(&format!(
                 "INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, \
                  transition_id: {}, from_status: {}, to_status: {}, resulting_fencing_token: {}::BIGINT, \
-                 response_json: {} }};",
+                 response: {} }};",
                 sql_literal(&journal_id),
                 uuid_sql_literal(node.organization_id),
                 uuid_sql_literal(run_id),
@@ -3319,7 +3321,7 @@ impl WorkerGrpcService {
                 sql_literal(expected_from.as_str()),
                 sql_literal(effective_to.as_str()),
                 resulting_fencing_token,
-                sql_literal(&response_json),
+                sql_literal(&response),
             ));
             let event_type = if retry_scheduled {
                 "run.requeued".to_string()
@@ -3332,7 +3334,7 @@ impl WorkerGrpcService {
                 event_type,
                 actor_type: WORKER_NODE_ACTOR.to_string(),
                 actor_id: Some(node.node_id),
-                payload_json: payload.clone(),
+                payload: payload.clone(),
             }];
             if task_failed {
                 domain_events.push(DomainEventInput {
@@ -3341,7 +3343,7 @@ impl WorkerGrpcService {
                     event_type: "task.failed".to_string(),
                     actor_type: WORKER_NODE_ACTOR.to_string(),
                     actor_id: Some(node.node_id),
-                    payload_json: payload.clone(),
+                    payload: payload.clone(),
                 });
             }
             let audit_events = vec![AuditEventInput {
@@ -3352,7 +3354,7 @@ impl WorkerGrpcService {
                 resource_id: Some(run_id),
                 decision: "allow".to_string(),
                 client_ip_hmac: GRPC_CLIENT_IP_HMAC.to_string(),
-                metadata_json: payload,
+                metadata: payload,
             }];
             match execute_domain_operation(
                 &client,
@@ -3412,9 +3414,9 @@ impl WorkerGrpcService {
                 to_status: effective_to.as_str().to_string(),
                 worker_fencing_token: active.fencing_token,
                 resulting_fencing_token,
-                response_json,
+                response,
                 domain_event_type: format!("run.{}", effective_to.as_str()),
-                payload_json: payload,
+                payload,
                 audit_action: format!("run.transition.{}", effective_to.as_str()),
             };
             let outcome = record_run_transition(&client, &transition_request)

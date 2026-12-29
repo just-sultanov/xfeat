@@ -23,7 +23,7 @@ use xfeat_xtdb::{
 use super::projects::{ProjectView, fetch_project};
 use super::{
     audit_ip_hmac, execute_domain_mutation_http, find_record_organization, idempotency_key_header,
-    idempotency_ttl_chrono, json_response, load_context_snapshot, load_org_snapshot,
+    idempotency_ttl_chrono, json_response, load_context_snapshot, load_organization_snapshot,
     map_policy_error, map_xtdb_error, optional_uuid_literal, organization_sandbox_policy,
     parse_bool_text, parse_json_body, parse_json_text, parse_optional_uuid_text, parse_uuid_text,
     policy_floor, resolve_single_organization, row_i64, row_opt_text, row_text,
@@ -44,10 +44,10 @@ pub(super) fn require_can_write_project(
         return Ok(());
     }
     match ctx.project_roles.get(&project_id) {
-        Some(ProjectRole::ProjectAdmin | ProjectRole::Member) => Ok(()),
-        Some(ProjectRole::Viewer) => Err(AuthError::forbidden(
+        Some(ProjectRole::ProjectAdmin | ProjectRole::ProjectMember) => Ok(()),
+        Some(ProjectRole::ProjectViewer) => Err(AuthError::forbidden(
             "PROJECT_READ_ONLY",
-            "viewer role is read-only on this project",
+            "project_viewer role is read-only on this project",
         )),
         None => Err(AuthError::forbidden(
             "PROJECT_ACCESS_DENIED",
@@ -80,7 +80,7 @@ pub(super) async fn is_team_lead(
     .fetch_optional(tx.connection())
     .await?;
     tx.rollback().await?;
-    Ok(role.as_deref() == Some("lead"))
+    Ok(role.as_deref() == Some("team_lead"))
 }
 
 fn require_can_manage_agent(
@@ -99,7 +99,7 @@ fn require_can_manage_agent(
         None if team_lead => Ok(()),
         None => Err(AuthError::forbidden(
             "TEAM_LEAD_REQUIRED",
-            "project_admin+ or a lead of the owner team is required for an agent profile",
+            "project_admin+ or a team_lead of the owner team is required for an agent profile",
         )),
     }
 }
@@ -116,12 +116,12 @@ pub(super) struct AgentView {
     pub(super) agent_runtime_kind: String,
     pub(super) model_id: Option<String>,
     pub(super) sandbox_image: Option<String>,
-    pub(super) node_selector_json: Value,
-    pub(super) sandbox_policy_json: Value,
-    pub(super) skills_refs_json: Value,
+    pub(super) node_selector: Value,
+    pub(super) sandbox_policy: Value,
+    pub(super) skill_references: Value,
     pub(super) skills_lock_sha256: Option<String>,
-    pub(super) default_repositories_json: Value,
-    pub(super) capabilities_json: Value,
+    pub(super) default_repositories: Value,
+    pub(super) capabilities: Value,
     pub(super) delegation_policy: String,
     pub(super) allowed_caller_project_ids: Value,
     pub(super) system_prompt_sha256: Option<String>,
@@ -140,12 +140,12 @@ const AGENT_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(gitops_source_url AS VARCHAR) AS gitops_source_url, \
     CAST(agent_runtime_kind AS VARCHAR) AS agent_runtime_kind, \
     CAST(model_id AS VARCHAR) AS model_id, CAST(sandbox_image AS VARCHAR) AS sandbox_image, \
-    CAST(node_selector_json AS VARCHAR) AS node_selector_json, \
-    CAST(sandbox_policy_json AS VARCHAR) AS sandbox_policy_json, \
-    CAST(skills_refs_json AS VARCHAR) AS skills_refs_json, \
+    CAST(node_selector AS VARCHAR) AS node_selector, \
+    CAST(sandbox_policy AS VARCHAR) AS sandbox_policy, \
+    CAST(skill_references AS VARCHAR) AS skill_references, \
     CAST(skills_lock_sha256 AS VARCHAR) AS skills_lock_sha256, \
-    CAST(default_repositories_json AS VARCHAR) AS default_repositories_json, \
-    CAST(capabilities_json AS VARCHAR) AS capabilities_json, \
+    CAST(default_repositories AS VARCHAR) AS default_repositories, \
+    CAST(capabilities AS VARCHAR) AS capabilities, \
     CAST(delegation_policy AS VARCHAR) AS delegation_policy, \
     CAST(allowed_caller_project_ids AS VARCHAR) AS allowed_caller_project_ids, \
     CAST(system_prompt_sha256 AS VARCHAR) AS system_prompt_sha256, \
@@ -163,24 +163,15 @@ fn agent_from_row(row: &tokio_postgres::Row) -> Result<AgentView, AuthError> {
         agent_runtime_kind: row_text(row, "agent_runtime_kind")?,
         model_id: row_opt_text(row, "model_id")?,
         sandbox_image: row_opt_text(row, "sandbox_image")?,
-        node_selector_json: parse_json_text(
-            &row_text(row, "node_selector_json")?,
-            "node_selector_json",
-        )?,
-        sandbox_policy_json: parse_json_text(
-            &row_text(row, "sandbox_policy_json")?,
-            "sandbox_policy_json",
-        )?,
-        skills_refs_json: parse_json_text(&row_text(row, "skills_refs_json")?, "skills_refs_json")?,
+        node_selector: parse_json_text(&row_text(row, "node_selector")?, "node_selector")?,
+        sandbox_policy: parse_json_text(&row_text(row, "sandbox_policy")?, "sandbox_policy")?,
+        skill_references: parse_json_text(&row_text(row, "skill_references")?, "skill_references")?,
         skills_lock_sha256: row_opt_text(row, "skills_lock_sha256")?,
-        default_repositories_json: parse_json_text(
-            &row_text(row, "default_repositories_json")?,
-            "default_repositories_json",
+        default_repositories: parse_json_text(
+            &row_text(row, "default_repositories")?,
+            "default_repositories",
         )?,
-        capabilities_json: parse_json_text(
-            &row_text(row, "capabilities_json")?,
-            "capabilities_json",
-        )?,
+        capabilities: parse_json_text(&row_text(row, "capabilities")?, "capabilities")?,
         delegation_policy: row_text(row, "delegation_policy")?,
         allowed_caller_project_ids: parse_json_text(
             &row_text(row, "allowed_caller_project_ids")?,
@@ -264,17 +255,17 @@ pub(super) struct CreateAgentRequest {
     #[serde(default)]
     sandbox_image: Option<String>,
     #[serde(default)]
-    node_selector_json: Option<Value>,
+    node_selector: Option<Value>,
     #[serde(default)]
-    sandbox_policy_json: Option<Value>,
+    sandbox_policy: Option<Value>,
     #[serde(default)]
-    skills_refs_json: Option<Value>,
+    skill_references: Option<Value>,
     #[serde(default)]
     skills_lock_sha256: Option<String>,
     #[serde(default)]
-    default_repositories_json: Option<Value>,
+    default_repositories: Option<Value>,
     #[serde(default)]
-    capabilities_json: Option<Value>,
+    capabilities: Option<Value>,
     #[serde(default)]
     delegation_policy: Option<String>,
     #[serde(default)]
@@ -291,14 +282,14 @@ fn validate_agent_node_selector(
 ) -> Result<(Value, NodeSelector), AuthError> {
     let value = value.unwrap_or_else(|| json!({}));
     let mut selector: NodeSelector = serde_json::from_value(value.clone())
-        .map_err(|error| AuthError::validation(format!("invalid node_selector_json: {error}")))?;
+        .map_err(|error| AuthError::validation(format!("invalid node_selector: {error}")))?;
     if let Some(selected) = selector.agent_runtime_kind
         && selected != runtime_kind
     {
         return Err(AuthError::new(
             422,
             "NODE_SELECTOR_CONFLICT",
-            "agent node_selector_json.agent_runtime_kind conflicts with agents.agent_runtime_kind",
+            "agent node_selector.agent_runtime_kind conflicts with agents.agent_runtime_kind",
         ));
     }
     selector.agent_runtime_kind = Some(runtime_kind);
@@ -330,7 +321,8 @@ pub(super) async fn create_agent(
         validate_allowed_caller_projects(&allowed_caller_project_ids, &delegation_policy)?;
     let organization_id =
         resolve_single_organization(&service, identity.user_id, request.organization_id).await?;
-    let (ctx, summary) = load_org_snapshot(&service, identity.user_id, organization_id).await?;
+    let (ctx, summary) =
+        load_organization_snapshot(&service, identity.user_id, organization_id).await?;
     let client = xtdb_client_for(&service, organization_id.as_uuid()).await?;
     if !team_exists(&client, organization_id.as_uuid(), request.owner_team_id).await? {
         return Err(AuthError::not_found("owner team not found"));
@@ -348,24 +340,22 @@ pub(super) async fn create_agent(
     {
         return Err(AuthError::not_found("project not found"));
     }
-    let floor = policy_floor(&summary.parent_policy_floor_json)?;
-    let organization_policy = organization_sandbox_policy(&summary.policy_json)?;
-    let agent_policy = match request.sandbox_policy_json {
-        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy_json")?,
+    let floor = policy_floor(&summary.parent_policy_floor)?;
+    let organization_policy = organization_sandbox_policy(&summary.policy)?;
+    let agent_policy = match request.sandbox_policy {
+        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy")?,
         None => xfeat_core::SandboxPolicy::default(),
     };
     floor
         .merge_floor(&organization_policy)
         .and_then(|base| base.merge_floor(&agent_policy))
         .map_err(map_policy_error)?;
-    let (node_selector_json, _selector) =
-        validate_agent_node_selector(request.node_selector_json, runtime_kind)?;
-    let default_repositories_json = request
-        .default_repositories_json
-        .unwrap_or_else(|| json!([]));
-    let skills_refs_json = request.skills_refs_json.unwrap_or_else(|| json!([]));
-    let capabilities_json = request.capabilities_json.unwrap_or_else(|| json!({}));
-    let sandbox_policy_json = serde_json::to_value(&agent_policy)?;
+    let (node_selector, _selector) =
+        validate_agent_node_selector(request.node_selector, runtime_kind)?;
+    let default_repositories = request.default_repositories.unwrap_or_else(|| json!([]));
+    let skill_references = request.skill_references.unwrap_or_else(|| json!([]));
+    let capabilities = request.capabilities.unwrap_or_else(|| json!({}));
+    let sandbox_policy = serde_json::to_value(&agent_policy)?;
     let agent_id = Uuid::now_v7();
     let view = AgentView {
         id: agent_id,
@@ -378,12 +368,12 @@ pub(super) async fn create_agent(
         agent_runtime_kind: runtime_kind.as_str().to_string(),
         model_id: request.model_id,
         sandbox_image: request.sandbox_image,
-        node_selector_json: node_selector_json.clone(),
-        sandbox_policy_json: sandbox_policy_json.clone(),
-        skills_refs_json,
+        node_selector: node_selector.clone(),
+        sandbox_policy: sandbox_policy.clone(),
+        skill_references,
         skills_lock_sha256: request.skills_lock_sha256,
-        default_repositories_json,
-        capabilities_json,
+        default_repositories,
+        capabilities,
         delegation_policy,
         allowed_caller_project_ids,
         system_prompt_sha256: request.system_prompt_sha256,
@@ -393,9 +383,9 @@ pub(super) async fn create_agent(
     let domain_sql = format!(
         "INSERT INTO agents RECORDS {{ _id: {}, organization_id: {}, owner_team_id: {}, \
          project_id: {}, name: {}, profile_version: 1::BIGINT, gitops_source_url: {}, \
-         agent_runtime_kind: {}, model_id: {}, sandbox_image: {}, node_selector_json: {}, \
-         sandbox_policy_json: {}, skills_refs_json: {}, skills_lock_sha256: {}, \
-         default_repositories_json: {}, capabilities_json: {}, delegation_policy: {}, \
+         agent_runtime_kind: {}, model_id: {}, sandbox_image: {}, node_selector: {}, \
+         sandbox_policy: {}, skill_references: {}, skills_lock_sha256: {}, \
+         default_repositories: {}, capabilities: {}, delegation_policy: {}, \
          allowed_caller_project_ids: {}, system_prompt_sha256: {}, is_active: {} }};",
         uuid_literal(agent_id),
         uuid_literal(organization_id.as_uuid()),
@@ -406,12 +396,12 @@ pub(super) async fn create_agent(
         sql_literal(runtime_kind.as_str()),
         optional_string_literal(view.model_id.as_deref()),
         optional_string_literal(view.sandbox_image.as_deref()),
-        sql_literal(&serde_json::to_string(&node_selector_json)?),
-        sql_literal(&serde_json::to_string(&sandbox_policy_json)?),
-        sql_literal(&serde_json::to_string(&view.skills_refs_json)?),
+        sql_literal(&serde_json::to_string(&node_selector)?),
+        sql_literal(&serde_json::to_string(&sandbox_policy)?),
+        sql_literal(&serde_json::to_string(&view.skill_references)?),
         optional_string_literal(view.skills_lock_sha256.as_deref()),
-        sql_literal(&serde_json::to_string(&view.default_repositories_json)?),
-        sql_literal(&serde_json::to_string(&view.capabilities_json)?),
+        sql_literal(&serde_json::to_string(&view.default_repositories)?),
+        sql_literal(&serde_json::to_string(&view.capabilities)?),
         sql_literal(&view.delegation_policy),
         sql_literal(&serde_json::to_string(&view.allowed_caller_project_ids)?),
         optional_string_literal(view.system_prompt_sha256.as_deref()),
@@ -471,7 +461,7 @@ pub(super) async fn list_agents(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let organizations: Vec<xfeat_core::OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_org_uuid(uuid)?]
+        vec![super::parse_organization_uuid(uuid)?]
     } else {
         list_user_organizations(&service.pools, &service.signer, identity.user_id)
             .await?
@@ -527,17 +517,17 @@ pub(super) struct UpdateAgentRequest {
     #[serde(default)]
     sandbox_image: Option<Option<String>>,
     #[serde(default)]
-    node_selector_json: Option<Value>,
+    node_selector: Option<Value>,
     #[serde(default)]
-    sandbox_policy_json: Option<Value>,
+    sandbox_policy: Option<Value>,
     #[serde(default)]
-    skills_refs_json: Option<Value>,
+    skill_references: Option<Value>,
     #[serde(default)]
     skills_lock_sha256: Option<Option<String>>,
     #[serde(default)]
-    default_repositories_json: Option<Value>,
+    default_repositories: Option<Value>,
     #[serde(default)]
-    capabilities_json: Option<Value>,
+    capabilities: Option<Value>,
     #[serde(default)]
     delegation_policy: Option<String>,
     #[serde(default)]
@@ -562,7 +552,8 @@ pub(super) async fn update_agent(
     else {
         return Err(AuthError::not_found("agent not found"));
     };
-    let (ctx, summary) = load_org_snapshot(&service, identity.user_id, organization_id).await?;
+    let (ctx, summary) =
+        load_organization_snapshot(&service, identity.user_id, organization_id).await?;
     let Some(current) = fetch_agent(&client, agent_id).await? else {
         return Err(AuthError::not_found("agent not found"));
     };
@@ -608,23 +599,21 @@ pub(super) async fn update_agent(
     let allowed_caller_project_ids =
         validate_allowed_caller_projects(&allowed_caller_project_ids, &delegation_policy)?;
     let node_selector_value = request
-        .node_selector_json
-        .unwrap_or_else(|| current.node_selector_json.clone());
-    let (node_selector_json, _selector) =
+        .node_selector
+        .unwrap_or_else(|| current.node_selector.clone());
+    let (node_selector, _selector) =
         validate_agent_node_selector(Some(node_selector_value), runtime_kind)?;
-    let floor = policy_floor(&summary.parent_policy_floor_json)?;
-    let organization_policy = organization_sandbox_policy(&summary.policy_json)?;
-    let agent_policy = match request.sandbox_policy_json {
-        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy_json")?,
-        None => {
-            sandbox_policy_from_json(&current.sandbox_policy_json, "stored sandbox_policy_json")?
-        }
+    let floor = policy_floor(&summary.parent_policy_floor)?;
+    let organization_policy = organization_sandbox_policy(&summary.policy)?;
+    let agent_policy = match request.sandbox_policy {
+        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy")?,
+        None => sandbox_policy_from_json(&current.sandbox_policy, "stored sandbox_policy")?,
     };
     floor
         .merge_floor(&organization_policy)
         .and_then(|base| base.merge_floor(&agent_policy))
         .map_err(map_policy_error)?;
-    let sandbox_policy_json = serde_json::to_value(&agent_policy)?;
+    let sandbox_policy = serde_json::to_value(&agent_policy)?;
     let view = AgentView {
         id: agent_id,
         organization_id: organization_id.as_uuid(),
@@ -638,18 +627,16 @@ pub(super) async fn update_agent(
         agent_runtime_kind: runtime_kind.as_str().to_string(),
         model_id: request.model_id.unwrap_or(current.model_id),
         sandbox_image: request.sandbox_image.unwrap_or(current.sandbox_image),
-        node_selector_json: node_selector_json.clone(),
-        sandbox_policy_json: sandbox_policy_json.clone(),
-        skills_refs_json: request.skills_refs_json.unwrap_or(current.skills_refs_json),
+        node_selector: node_selector.clone(),
+        sandbox_policy: sandbox_policy.clone(),
+        skill_references: request.skill_references.unwrap_or(current.skill_references),
         skills_lock_sha256: request
             .skills_lock_sha256
             .unwrap_or(current.skills_lock_sha256),
-        default_repositories_json: request
-            .default_repositories_json
-            .unwrap_or(current.default_repositories_json),
-        capabilities_json: request
-            .capabilities_json
-            .unwrap_or(current.capabilities_json),
+        default_repositories: request
+            .default_repositories
+            .unwrap_or(current.default_repositories),
+        capabilities: request.capabilities.unwrap_or(current.capabilities),
         delegation_policy,
         allowed_caller_project_ids,
         system_prompt_sha256: request
@@ -662,8 +649,8 @@ pub(super) async fn update_agent(
         "ASSERT EXISTS (SELECT 1 FROM agents WHERE _id = {}), 'agent not found'; \
          UPDATE agents SET project_id = {}, name = {}, profile_version = {}::BIGINT, \
          gitops_source_url = {}, agent_runtime_kind = {}, model_id = {}, sandbox_image = {}, \
-         node_selector_json = {}, sandbox_policy_json = {}, skills_refs_json = {}, \
-         skills_lock_sha256 = {}, default_repositories_json = {}, capabilities_json = {}, \
+         node_selector = {}, sandbox_policy = {}, skill_references = {}, \
+         skills_lock_sha256 = {}, default_repositories = {}, capabilities = {}, \
          delegation_policy = {}, allowed_caller_project_ids = {}, system_prompt_sha256 = {}, \
          is_active = {} WHERE _id = {};",
         uuid_literal(agent_id),
@@ -674,12 +661,12 @@ pub(super) async fn update_agent(
         sql_literal(&view.agent_runtime_kind),
         optional_string_literal(view.model_id.as_deref()),
         optional_string_literal(view.sandbox_image.as_deref()),
-        sql_literal(&serde_json::to_string(&node_selector_json)?),
-        sql_literal(&serde_json::to_string(&sandbox_policy_json)?),
-        sql_literal(&serde_json::to_string(&view.skills_refs_json)?),
+        sql_literal(&serde_json::to_string(&node_selector)?),
+        sql_literal(&serde_json::to_string(&sandbox_policy)?),
+        sql_literal(&serde_json::to_string(&view.skill_references)?),
         optional_string_literal(view.skills_lock_sha256.as_deref()),
-        sql_literal(&serde_json::to_string(&view.default_repositories_json)?),
-        sql_literal(&serde_json::to_string(&view.capabilities_json)?),
+        sql_literal(&serde_json::to_string(&view.default_repositories)?),
+        sql_literal(&serde_json::to_string(&view.capabilities)?),
         sql_literal(&view.delegation_policy),
         sql_literal(&serde_json::to_string(&view.allowed_caller_project_ids)?),
         optional_string_literal(view.system_prompt_sha256.as_deref()),
@@ -797,11 +784,11 @@ pub(super) struct TaskView {
     pub(super) project_id: Uuid,
     pub(super) parent_task_id: Option<Uuid>,
     pub(super) title: String,
-    pub(super) description_md: Option<String>,
+    pub(super) description: Option<String>,
     pub(super) status: String,
     pub(super) priority: i32,
     pub(super) assigned_agent_id: Option<Uuid>,
-    pub(super) node_selector_json: Value,
+    pub(super) node_selector: Value,
     pub(super) retry_on_agent_error: bool,
     pub(super) created_by_organization_member_id: Uuid,
     pub(super) version: i64,
@@ -816,10 +803,10 @@ const TASK_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(organization_id AS VARCHAR) AS organization_id, \
     CAST(project_id AS VARCHAR) AS project_id, \
     CAST(parent_task_id AS VARCHAR) AS parent_task_id, CAST(title AS VARCHAR) AS title, \
-    CAST(description_md AS VARCHAR) AS description_md, CAST(status AS VARCHAR) AS status, \
+    CAST(description AS VARCHAR) AS description, CAST(status AS VARCHAR) AS status, \
     CAST(priority AS BIGINT) AS priority, \
     CAST(assigned_agent_id AS VARCHAR) AS assigned_agent_id, \
-    CAST(node_selector_json AS VARCHAR) AS node_selector_json, \
+    CAST(node_selector AS VARCHAR) AS node_selector, \
     CAST(retry_on_agent_error AS VARCHAR) AS retry_on_agent_error, \
     CAST(created_by_organization_member_id AS VARCHAR) AS created_by_organization_member_id, \
     CAST(version AS BIGINT) AS version";
@@ -834,7 +821,7 @@ pub(super) fn task_from_row(row: &tokio_postgres::Row) -> Result<TaskView, AuthE
             "parent_task_id",
         )?,
         title: row_text(row, "title")?,
-        description_md: row_opt_text(row, "description_md")?,
+        description: row_opt_text(row, "description")?,
         status: row_text(row, "status")?,
         priority: i32::try_from(row_i64(row, "priority")?)
             .map_err(|_| AuthError::internal("task priority overflow"))?,
@@ -842,10 +829,7 @@ pub(super) fn task_from_row(row: &tokio_postgres::Row) -> Result<TaskView, AuthE
             row_opt_text(row, "assigned_agent_id")?,
             "assigned_agent_id",
         )?,
-        node_selector_json: parse_json_text(
-            &row_text(row, "node_selector_json")?,
-            "node_selector_json",
-        )?,
+        node_selector: parse_json_text(&row_text(row, "node_selector")?, "node_selector")?,
         retry_on_agent_error: parse_bool_text(
             &row_text(row, "retry_on_agent_error")?,
             "retry_on_agent_error",
@@ -876,14 +860,14 @@ fn validate_task_selector(
 ) -> Result<(Value, NodeSelector), AuthError> {
     let value = value.unwrap_or_else(|| json!({}));
     let selector: NodeSelector = serde_json::from_value(value.clone())
-        .map_err(|error| AuthError::validation(format!("invalid node_selector_json: {error}")))?;
+        .map_err(|error| AuthError::validation(format!("invalid node_selector: {error}")))?;
     if let (Some(task_kind), Some(agent_kind)) = (selector.agent_runtime_kind, agent_kind)
         && task_kind.as_str() != agent_kind
     {
         return Err(AuthError::new(
             422,
             "NODE_SELECTOR_CONFLICT",
-            "task node_selector_json.agent_runtime_kind conflicts with the assigned agent",
+            "task node_selector.agent_runtime_kind conflicts with the assigned agent",
         ));
     }
     Ok((serde_json::to_value(&selector)?, selector))
@@ -932,7 +916,7 @@ pub(super) async fn validate_task_references(
             return Err(AuthError::new(
                 422,
                 "NODE_SELECTOR_CONFLICT",
-                "task node_selector_json.agent_runtime_kind conflicts with the assigned agent",
+                "task node_selector.agent_runtime_kind conflicts with the assigned agent",
             ));
         }
         agent_kind = Some(agent.agent_runtime_kind);
@@ -948,7 +932,7 @@ pub(super) struct CreateTaskRequest {
     parent_task_id: Option<Uuid>,
     title: String,
     #[serde(default)]
-    description_md: Option<String>,
+    description: Option<String>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -956,7 +940,7 @@ pub(super) struct CreateTaskRequest {
     #[serde(default)]
     assigned_agent_id: Option<Uuid>,
     #[serde(default)]
-    node_selector_json: Option<Value>,
+    node_selector: Option<Value>,
     #[serde(default)]
     retry_on_agent_error: Option<bool>,
 }
@@ -996,13 +980,14 @@ pub(super) async fn create_task(
             "tasks can only be created in an active project",
         ));
     }
-    let selector_pre = request.node_selector_json.clone();
-    let parsed_selector: Option<NodeSelector> = match selector_pre {
-        Some(value) => Some(serde_json::from_value(value).map_err(|error| {
-            AuthError::validation(format!("invalid node_selector_json: {error}"))
-        })?),
-        None => None,
-    };
+    let selector_pre = request.node_selector.clone();
+    let parsed_selector: Option<NodeSelector> =
+        match selector_pre {
+            Some(value) => Some(serde_json::from_value(value).map_err(|error| {
+                AuthError::validation(format!("invalid node_selector: {error}"))
+            })?),
+            None => None,
+        };
     let _ = validate_task_references(
         &client,
         request.project_id,
@@ -1011,7 +996,7 @@ pub(super) async fn create_task(
         parsed_selector.as_ref(),
     )
     .await?;
-    let node_selector_json = match parsed_selector {
+    let node_selector = match parsed_selector {
         Some(selector) => serde_json::to_value(&selector)?,
         None => json!({}),
     };
@@ -1022,11 +1007,11 @@ pub(super) async fn create_task(
         project_id: request.project_id,
         parent_task_id: request.parent_task_id,
         title: title.to_string(),
-        description_md: request.description_md,
+        description: request.description,
         status: status.as_str().to_string(),
         priority,
         assigned_agent_id: request.assigned_agent_id,
-        node_selector_json: node_selector_json.clone(),
+        node_selector: node_selector.clone(),
         retry_on_agent_error: request.retry_on_agent_error.unwrap_or(false),
         created_by_organization_member_id: ctx.organization_member_id.as_uuid(),
         version: 1,
@@ -1034,19 +1019,19 @@ pub(super) async fn create_task(
     let response_body = serde_json::to_value(&view)?;
     let domain_sql = format!(
         "INSERT INTO tasks RECORDS {{ _id: {}, organization_id: {}, project_id: {}, \
-         parent_task_id: {}, title: {}, description_md: {}, status: {}, priority: {}::BIGINT, \
-         assigned_agent_id: {}, node_selector_json: {}, retry_on_agent_error: {}, \
+         parent_task_id: {}, title: {}, description: {}, status: {}, priority: {}::BIGINT, \
+         assigned_agent_id: {}, node_selector: {}, retry_on_agent_error: {}, \
          created_by_organization_member_id: {}, version: 1::BIGINT }};",
         uuid_literal(task_id),
         uuid_literal(organization_id.as_uuid()),
         uuid_literal(request.project_id),
         optional_uuid_literal(request.parent_task_id),
         sql_literal(title),
-        optional_string_literal(view.description_md.as_deref()),
+        optional_string_literal(view.description.as_deref()),
         sql_literal(status.as_str()),
         priority,
         optional_uuid_literal(request.assigned_agent_id),
-        sql_literal(&serde_json::to_string(&node_selector_json)?),
+        sql_literal(&serde_json::to_string(&node_selector)?),
         view.retry_on_agent_error,
         uuid_literal(ctx.organization_member_id.as_uuid()),
     );
@@ -1121,7 +1106,7 @@ pub(super) async fn list_tasks(
         return Ok((StatusCode::OK, Json(TaskListResponse { items })).into_response());
     }
     let organizations: Vec<xfeat_core::OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_org_uuid(uuid)?]
+        vec![super::parse_organization_uuid(uuid)?]
     } else {
         list_user_organizations(&service.pools, &service.signer, identity.user_id)
             .await?
@@ -1179,7 +1164,7 @@ pub(super) struct UpdateTaskRequest {
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
-    description_md: Option<Option<String>>,
+    description: Option<Option<String>>,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -1187,7 +1172,7 @@ pub(super) struct UpdateTaskRequest {
     #[serde(default)]
     assigned_agent_id: Option<Option<Uuid>>,
     #[serde(default)]
-    node_selector_json: Option<Value>,
+    node_selector: Option<Value>,
     #[serde(default)]
     retry_on_agent_error: Option<bool>,
 }
@@ -1254,9 +1239,9 @@ pub(super) async fn update_task(
         None => current.assigned_agent_id,
     };
     let node_selector_value = request
-        .node_selector_json
-        .unwrap_or_else(|| current.node_selector_json.clone());
-    let (node_selector_json, selector) = validate_task_selector(Some(node_selector_value), None)?;
+        .node_selector
+        .unwrap_or_else(|| current.node_selector.clone());
+    let (node_selector, selector) = validate_task_selector(Some(node_selector_value), None)?;
     let _ = validate_task_references(
         &client,
         current.project_id,
@@ -1271,11 +1256,11 @@ pub(super) async fn update_task(
         project_id: current.project_id,
         parent_task_id,
         title: title.clone(),
-        description_md: request.description_md.unwrap_or(current.description_md),
+        description: request.description.unwrap_or(current.description),
         status: status.as_str().to_string(),
         priority: request.priority.unwrap_or(current.priority),
         assigned_agent_id,
-        node_selector_json: node_selector_json.clone(),
+        node_selector: node_selector.clone(),
         retry_on_agent_error: request
             .retry_on_agent_error
             .unwrap_or(current.retry_on_agent_error),
@@ -1285,17 +1270,17 @@ pub(super) async fn update_task(
     let response_body = serde_json::to_value(&view)?;
     let domain_sql = format!(
         "ASSERT EXISTS (SELECT 1 FROM tasks WHERE _id = {}), 'task not found'; \
-         UPDATE tasks SET parent_task_id = {}, title = {}, description_md = {}, status = {}, \
-         priority = {}::BIGINT, assigned_agent_id = {}, node_selector_json = {}, \
+         UPDATE tasks SET parent_task_id = {}, title = {}, description = {}, status = {}, \
+         priority = {}::BIGINT, assigned_agent_id = {}, node_selector = {}, \
          retry_on_agent_error = {}, version = {}::BIGINT WHERE _id = {};",
         uuid_literal(task_id),
         optional_uuid_literal(view.parent_task_id),
         sql_literal(&view.title),
-        optional_string_literal(view.description_md.as_deref()),
+        optional_string_literal(view.description.as_deref()),
         sql_literal(&view.status),
         view.priority,
         optional_uuid_literal(view.assigned_agent_id),
-        sql_literal(&serde_json::to_string(&node_selector_json)?),
+        sql_literal(&serde_json::to_string(&node_selector)?),
         view.retry_on_agent_error,
         view.version,
         uuid_literal(task_id),

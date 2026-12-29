@@ -2,7 +2,7 @@
 #MISE description="Stop and remove the dev stack containers (named volumes are kept)"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
 
 fnox exec -- docker compose -f deploy/docker-compose.dev.yml down --remove-orphans

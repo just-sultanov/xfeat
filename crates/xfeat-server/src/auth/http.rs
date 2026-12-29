@@ -133,7 +133,7 @@ pub fn auth_router(service: AuthService) -> Router {
                 .delete(delete_device_token_body),
         )
         .route(
-            "/v1/auth/device-tokens/{id}",
+            "/v1/auth/device-tokens/{token_id}",
             delete(delete_device_token_by_path),
         )
         .route("/v1/ws-tickets", post(issue_ws_ticket))
@@ -455,9 +455,9 @@ async fn list_device_tokens(
 async fn delete_device_token_by_path(
     State(service): State<AuthService>,
     headers: HeaderMap,
-    Path(id): Path<Uuid>,
+    Path(token_id): Path<Uuid>,
 ) -> Result<Response, AuthError> {
-    delete_device_token_common(&service, &headers, id).await
+    delete_device_token_common(&service, &headers, token_id).await
 }
 
 async fn delete_device_token_body(
@@ -467,14 +467,14 @@ async fn delete_device_token_body(
     payload: Result<Json<DeleteDeviceTokenBody>, JsonRejection>,
 ) -> Result<Response, AuthError> {
     let Query(query) = query.map_err(reject_query)?;
-    let id = match query.id {
-        Some(id) => id,
+    let token_id = match query.id {
+        Some(token_id) => token_id,
         None => match payload {
             Ok(Json(body)) => body.id,
             Err(rejection) => return Err(reject_json(rejection)),
         },
     };
-    delete_device_token_common(&service, &headers, id).await
+    delete_device_token_common(&service, &headers, token_id).await
 }
 
 async fn delete_device_token_common(

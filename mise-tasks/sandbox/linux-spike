@@ -2,11 +2,11 @@
 #MISE description="Run the XF-5 Linux Kata Containers + gVisor sandbox spike"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-redact="$repo_root/mise-tasks/evidence/redact"
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
 
 main() {
-cd "$repo_root"
+cd "$repository_root"
 
 if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
   echo "sandbox:linux-spike: XF-5 requires Linux x86_64" >&2
@@ -42,7 +42,7 @@ alpine_url="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-m
 alpine_sha256='cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012'
 lab_image='debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979'
 
-workdir="$repo_root/target/xf5-spike"
+workdir="$repository_root/target/xf5-spike"
 cache="$workdir/cache"
 mkdir -p "$cache" "$workdir/bin"
 

@@ -509,7 +509,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     let iam = IamService::new(auth.clone())
         .with_xtdb(Arc::clone(&router))
         .with_bootstrap_policy(BootstrapPolicy {
-            allow_self_serve_org_creation: false,
+            allow_self_serve_organization_creation: false,
             bootstrap_admin_emails: vec!["bootstrap@example.com".to_string()],
         })
         .with_audit_ip_hmac_key([0x21; 32]);
@@ -535,7 +535,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &client,
         &format!("{base}/v1/organizations"),
         &headers_for(&denied),
-        &json!({ "slug": "denied-org", "display_name": "Denied Org" }),
+        &json!({ "slug": "denied-organization", "display_name": "Denied Organization" }),
     )
     .await?;
     assert_eq!(denied_reply.status, StatusCode::FORBIDDEN);
@@ -545,17 +545,17 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     );
 
     // 2. Bootstrap first organization with Idempotency-Key replay and 409 mismatch.
-    let org_body = json!({
-        "slug": "head-org",
+    let organization_body = json!({
+        "slug": "head-organization",
         "display_name": "Head Organization",
         "xtdb_cluster_id": "xf21-local-shared",
     });
-    let idem_headers = with_idempotency(owner_headers.clone(), "org-bootstrap-1");
+    let idem_headers = with_idempotency(owner_headers.clone(), "organization-bootstrap-1");
     let created = send_post_json(
         &client,
         &format!("{base}/v1/organizations"),
         &idem_headers,
-        &org_body,
+        &organization_body,
     )
     .await?;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
@@ -563,20 +563,20 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         created.text_field(&["provisioning_status"]).as_deref(),
         Some("active")
     );
-    let head_org = Uuid::parse_str(
+    let head_organization = Uuid::parse_str(
         &created
             .text_field(&["id"])
-            .ok_or_else(|| test_error("missing org id"))?,
+            .ok_or_else(|| test_error("missing organization id"))?,
     )?;
     assert_eq!(
         created.text_field(&["xtdb_database_name"]).as_deref(),
-        Some(organization_database_name(head_org).as_str())
+        Some(organization_database_name(head_organization).as_str())
     );
     let replay = send_post_json(
         &client,
         &format!("{base}/v1/organizations"),
         &idem_headers,
-        &org_body,
+        &organization_body,
     )
     .await?;
     assert_eq!(replay.status, StatusCode::CREATED);
@@ -589,7 +589,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &client,
         &format!("{base}/v1/organizations"),
         &idem_headers,
-        &json!({ "slug": "other-org", "display_name": "Other Org" }),
+        &json!({ "slug": "other-organization", "display_name": "Other Organization" }),
     )
     .await?;
     assert_eq!(mismatch.status, StatusCode::CONFLICT);
@@ -600,7 +600,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     let role: String = sqlx::query_scalar(
         "SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
     )
-    .bind(head_org)
+    .bind(head_organization)
     .bind(owner.user_id)
     .fetch_one(&superuser)
     .await?;
@@ -608,7 +608,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     let profile_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM organization_user_profiles WHERE organization_id = $1 AND user_id = $2 AND NOT is_erased",
     )
-    .bind(head_org)
+    .bind(head_organization)
     .bind(owner.user_id)
     .fetch_one(&superuser)
     .await?;
@@ -629,11 +629,11 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     // 3. PATCH organization settings via SECURITY DEFINER function.
     let patched = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{head_org}"),
+        &format!("{base}/v1/organizations/{head_organization}"),
         &owner_headers,
         &json!({
             "display_name": "Head Organization Updated",
-            "policy_json": { "allow_self_approval": true },
+            "policy": { "allow_self_approval": true },
         }),
     )
     .await?;
@@ -642,17 +642,14 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         patched.text_field(&["display_name"]).as_deref(),
         Some("Head Organization Updated")
     );
-    assert_eq!(
-        patched.body["policy_json"]["allow_self_approval"],
-        json!(true)
-    );
+    assert_eq!(patched.body["policy"]["allow_self_approval"], json!(true));
 
     // 4. Invitation lifecycle: create/list/delete + local accept atomicity.
     let invitation = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/invitations"),
+        &format!("{base}/v1/organizations/{head_organization}/invitations"),
         &owner_headers,
-        &json!({ "invited_email": "Second@Example.COM", "role": "member" }),
+        &json!({ "invited_email": "Second@Example.COM", "role": "organization_member" }),
     )
     .await?;
     assert_eq!(
@@ -666,7 +663,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         .ok_or_else(|| test_error("missing invitation token"))?;
     let invitations = send_get(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/invitations"),
+        &format!("{base}/v1/organizations/{head_organization}/invitations"),
         &owner_headers,
     )
     .await?;
@@ -681,9 +678,9 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     );
     let temp_invitation = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/invitations"),
+        &format!("{base}/v1/organizations/{head_organization}/invitations"),
         &owner_headers,
-        &json!({ "invited_email": "temp@example.com", "role": "member" }),
+        &json!({ "invited_email": "temp@example.com", "role": "organization_member" }),
     )
     .await?;
     let temp_id = temp_invitation
@@ -691,7 +688,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         .ok_or_else(|| test_error("missing temp invitation id"))?;
     let deleted = send_delete(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/invitations?invitation_id={temp_id}"),
+        &format!("{base}/v1/organizations/{head_organization}/invitations?invitation_id={temp_id}"),
         &owner_headers,
         None,
     )
@@ -719,7 +716,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     let accepted_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "SELECT accepted_at FROM organization_invitations WHERE organization_id = $1 AND invited_email = 'second@example.com'",
     )
-    .bind(head_org)
+    .bind(head_organization)
     .fetch_one(&superuser)
     .await?;
     assert!(accepted_at.is_some());
@@ -744,9 +741,9 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     // Concurrent acceptance of the same token has exactly one winner.
     let race_invitation = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/invitations"),
+        &format!("{base}/v1/organizations/{head_organization}/invitations"),
         &owner_headers,
-        &json!({ "invited_email": "race@example.com", "role": "member" }),
+        &json!({ "invited_email": "race@example.com", "role": "organization_member" }),
     )
     .await?;
     let race_token = race_invitation
@@ -803,9 +800,9 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     // Rollback leaves neither a user nor a partial membership.
     let rollback_invitation = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/invitations"),
+        &format!("{base}/v1/organizations/{head_organization}/invitations"),
         &owner_headers,
-        &json!({ "invited_email": "rollback@example.com", "role": "member" }),
+        &json!({ "invited_email": "rollback@example.com", "role": "organization_member" }),
     )
     .await?;
     let rollback_token = rollback_invitation
@@ -842,9 +839,9 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     // 5. OIDC invitation acceptance: mandatory case-insensitive email match, then accept.
     let oidc_invitation = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/invitations"),
+        &format!("{base}/v1/organizations/{head_organization}/invitations"),
         &owner_headers,
-        &json!({ "invited_email": "oidc-invitee@example.com", "role": "member" }),
+        &json!({ "invited_email": "oidc-invitee@example.com", "role": "organization_member" }),
     )
     .await?;
     let oidc_token = oidc_invitation
@@ -860,7 +857,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     let oidc_iam = IamService::new(oidc_auth.clone())
         .with_xtdb(Arc::clone(&router))
         .with_bootstrap_policy(BootstrapPolicy {
-            allow_self_serve_org_creation: true,
+            allow_self_serve_organization_creation: true,
             bootstrap_admin_emails: Vec::new(),
         });
     let oidc_server = spawn_api_server("127.0.0.1:0", oidc_auth, oidc_iam)
@@ -906,7 +903,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     )
     .await?;
     assert_eq!(oidc_accept.status, StatusCode::OK, "{}", oidc_accept.body);
-    assert_eq!(oidc_accept.body["role"], json!("member"));
+    assert_eq!(oidc_accept.body["role"], json!("organization_member"));
     let oidc_reuse = send_post_json(
         &client,
         &format!("{oidc_base}/v1/invitations/{oidc_token}/accept"),
@@ -924,7 +921,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &format!("{base}/v1/teams"),
         &owner_headers,
         &json!({
-            "organization_id": head_org,
+            "organization_id": head_organization,
             "slug": "core-team",
             "display_name": "Core Team",
         }),
@@ -941,7 +938,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &format!("{base}/v1/teams"),
         &owner_headers,
         &json!({
-            "organization_id": head_org,
+            "organization_id": head_organization,
             "slug": "core-team",
             "display_name": "Core Team Duplicate",
         }),
@@ -956,7 +953,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &client,
         &format!("{base}/v1/teams/{team_id}/members"),
         &owner_headers,
-        &json!({ "user_id": second_id, "team_role": "member" }),
+        &json!({ "user_id": second_id, "team_role": "team_member" }),
     )
     .await?;
     assert_eq!(
@@ -977,25 +974,28 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     // 7. Child organization creation, policy floor and tenant isolation.
     let child = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/children"),
+        &format!("{base}/v1/organizations/{head_organization}/children"),
         &owner_headers,
         &json!({
-            "slug": "child-org",
+            "slug": "child-organization",
             "display_name": "Child Organization",
             "owner_user_id": second_id,
         }),
     )
     .await?;
     assert_eq!(child.status, StatusCode::CREATED, "{}", child.body);
-    let child_org = Uuid::parse_str(
+    let child_organization = Uuid::parse_str(
         &child
             .text_field(&["id"])
             .ok_or_else(|| test_error("missing child id"))?,
     )?;
-    assert_eq!(child.body["parent_organization_id"], json!(head_org));
+    assert_eq!(
+        child.body["parent_organization_id"],
+        json!(head_organization)
+    );
     let children = send_get(
         &client,
-        &format!("{base}/v1/organizations/{head_org}/children"),
+        &format!("{base}/v1/organizations/{head_organization}/children"),
         &owner_headers,
     )
     .await?;
@@ -1003,7 +1003,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     assert_eq!(children.body["items"].as_array().map(Vec::len), Some(1));
     let head_owner_child_access = send_get(
         &client,
-        &format!("{base}/v1/organizations/{child_org}"),
+        &format!("{base}/v1/organizations/{child_organization}"),
         &owner_headers,
     )
     .await?;
@@ -1011,7 +1011,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     let second_headers = headers_for(&second);
     let second_child_access = send_get(
         &client,
-        &format!("{base}/v1/organizations/{child_org}"),
+        &format!("{base}/v1/organizations/{child_organization}"),
         &second_headers,
     )
     .await?;
@@ -1021,7 +1021,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &format!("{base}/v1/projects"),
         &second_headers,
         &json!({
-            "organization_id": child_org,
+            "organization_id": child_organization,
             "slug": "child-project",
             "display_name": "Child Project",
         }),
@@ -1047,7 +1047,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     assert_eq!(isolated.status, StatusCode::NOT_FOUND);
     let isolated_list = send_get(
         &client,
-        &format!("{base}/v1/projects?organization_id={child_org}"),
+        &format!("{base}/v1/projects?organization_id={child_organization}"),
         &owner_headers,
     )
     .await?;
@@ -1060,18 +1060,18 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     });
     let floor_set = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{child_org}/policy-floor"),
+        &format!("{base}/v1/organizations/{child_organization}/policy-floor"),
         &owner_headers,
-        &json!({ "policy_floor_json": floor_one }),
+        &json!({ "parent_policy_floor": floor_one }),
     )
     .await?;
     assert_eq!(floor_set.status, StatusCode::OK, "{}", floor_set.body);
     let floor_weaker = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{child_org}/policy-floor"),
+        &format!("{base}/v1/organizations/{child_organization}/policy-floor"),
         &owner_headers,
         &json!({
-            "policy_floor_json": {
+            "parent_policy_floor": {
                 "version": 1,
                 "isolation": { "required_isolation_tier": "userspace_kernel" },
             }
@@ -1085,10 +1085,10 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     );
     let child_weaker = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{child_org}"),
+        &format!("{base}/v1/organizations/{child_organization}"),
         &second_headers,
         &json!({
-            "policy_json": {
+            "policy": {
                 "sandbox_policy": {
                     "version": 1,
                     "isolation": { "required_isolation_tier": "userspace_kernel" },
@@ -1110,12 +1110,12 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &format!("{base}/v1/projects"),
         &owner_headers,
         &json!({
-            "organization_id": head_org,
+            "organization_id": head_organization,
             "slug": "project-one",
             "display_name": "Project One",
             "owner_team_id": team_id,
             "require_attested_sandbox": true,
-            "sandbox_policy_json": project_policy,
+            "sandbox_policy": project_policy,
         }),
     )
     .await?;
@@ -1135,7 +1135,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &format!("{base}/v1/projects"),
         &owner_headers,
         &json!({
-            "organization_id": head_org,
+            "organization_id": head_organization,
             "slug": "project-one",
             "display_name": "Project One Duplicate",
         }),
@@ -1151,7 +1151,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &format!("{base}/v1/projects"),
         &owner_headers,
         &json!({
-            "organization_id": head_org,
+            "organization_id": head_organization,
             "slug": "project-two",
             "display_name": "Project Two",
             "owner_team_id": team_id,
@@ -1171,7 +1171,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     )?;
     let projects = send_get(
         &client,
-        &format!("{base}/v1/projects?organization_id={head_org}"),
+        &format!("{base}/v1/projects?organization_id={head_organization}"),
         &owner_headers,
     )
     .await?;
@@ -1199,12 +1199,12 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &format!("{base}/v1/agents"),
         &owner_headers,
         &json!({
-            "organization_id": head_org,
+            "organization_id": head_organization,
             "owner_team_id": team_id,
             "project_id": project_one_id,
             "name": "agent-one",
             "agent_runtime_kind": "mock_deterministic",
-            "node_selector_json": {
+            "node_selector": {
                 "allowed_sandbox_runtimes": ["kata"],
                 "required_isolation_tier": "microvm"
             },
@@ -1222,12 +1222,12 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &format!("{base}/v1/agents"),
         &owner_headers,
         &json!({
-            "organization_id": head_org,
+            "organization_id": head_organization,
             "owner_team_id": team_id,
             "project_id": project_two_id,
             "name": "agent-two",
             "agent_runtime_kind": "mock_deterministic",
-            "node_selector_json": {
+            "node_selector": {
                 "allowed_sandbox_runtimes": ["kata"],
                 "required_isolation_tier": "microvm"
             },
@@ -1374,15 +1374,30 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     .await?;
     assert_eq!(edge_cd.status, StatusCode::CREATED, "{}", edge_cd.body);
     assert_eq!(
-        xtdb_version(&router, head_org, &format!("project:{project_one_id}")).await?,
+        xtdb_version(
+            &router,
+            head_organization,
+            &format!("project:{project_one_id}")
+        )
+        .await?,
         1
     );
     assert_eq!(
-        xtdb_version(&router, head_org, &format!("project:{project_two_id}")).await?,
+        xtdb_version(
+            &router,
+            head_organization,
+            &format!("project:{project_two_id}")
+        )
+        .await?,
         1
     );
     assert_eq!(
-        xtdb_version(&router, head_org, &format!("teams:{head_org}")).await?,
+        xtdb_version(
+            &router,
+            head_organization,
+            &format!("teams:{head_organization}")
+        )
+        .await?,
         1
     );
     let removed_edge = send_delete(
@@ -1394,11 +1409,21 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     .await?;
     assert_eq!(removed_edge.status, StatusCode::OK, "{}", removed_edge.body);
     assert_eq!(
-        xtdb_version(&router, head_org, &format!("project:{project_two_id}")).await?,
+        xtdb_version(
+            &router,
+            head_organization,
+            &format!("project:{project_two_id}")
+        )
+        .await?,
         2
     );
     assert_eq!(
-        xtdb_version(&router, head_org, &format!("project:{project_one_id}")).await?,
+        xtdb_version(
+            &router,
+            head_organization,
+            &format!("project:{project_one_id}")
+        )
+        .await?,
         1
     );
 
@@ -1414,11 +1439,11 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     assert!(run.header("x-tx-id").is_some());
     assert_eq!(run.body["status"], json!("queued"));
     assert_eq!(
-        run.body["effective_node_selector_json"]["required_isolation_tier"],
+        run.body["effective_node_selector"]["required_isolation_tier"],
         json!("microvm")
     );
     assert_eq!(
-        run.body["effective_node_selector_json"]["allowed_sandbox_runtimes"],
+        run.body["effective_node_selector"]["allowed_sandbox_runtimes"],
         json!(["kata"])
     );
     let run_id = Uuid::parse_str(
@@ -1458,23 +1483,23 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         Some("CONTEXT_MANIFEST_NOT_AVAILABLE")
     );
     let xtdb_client = router
-        .client_for(head_org)
+        .client_for(head_organization)
         .await
         .map_err(|error| test_error(error.to_string()))?;
     let manifest_sql = format!(
-        "INSERT INTO context_manifests RECORDS {{ _id: UUID '{run_id}', organization_id: UUID '{head_org}', run_id: UUID '{run_id}', \
+        "INSERT INTO context_manifests RECORDS {{ _id: UUID '{run_id}', organization_id: UUID '{head_organization}', run_id: UUID '{run_id}', \
          assigned_node_id: NULL, snapshot_system_time: TIMESTAMP '2026-12-29T00:00:00.000000Z', \
          snapshot_valid_time: TIMESTAMP '2026-12-29T00:00:00.000000Z', \
          snapshot_tx_id: 1::BIGINT, task_version: 1::BIGINT, agent_profile_version: 1::BIGINT, \
-         skill_bundles_pinned_json: '[]', skills_lock_sha256: 'lock', \
-         agent_config_snapshot_s3_key: 'organizations/{head_org}/manifests/{run_id}/agent.json', \
+         skill_bundles_pinned: '[]', skills_lock_sha256: 'lock', \
+         agent_config_snapshot_s3_key: 'organizations/{head_organization}/manifests/{run_id}/agent.json', \
          agent_config_sha256: 'sha', required_isolation_tier: 'microvm', \
          selected_sandbox_runtime: 'kata', sandbox_attestation_status: 'operator_managed', \
-         effective_sandbox_policy_s3_key: 'organizations/{head_org}/manifests/{run_id}/policy.yaml', \
-         sandbox_policy_sha256: 'sha', workspace_repositories_json: '[]', \
-         sandbox_image_digest: 'sha256:00', memory_refs_json: '[]', \
+         effective_sandbox_policy_s3_key: 'organizations/{head_organization}/manifests/{run_id}/policy.yaml', \
+         sandbox_policy_sha256: 'sha', workspace_repositories: '[]', \
+         sandbox_image_digest: 'sha256:00', memory_references: '[]', \
          secret_ids_bound: '[]', secret_names_bound: '[]', \
-         prompt_bundle_s3_key: 'organizations/{head_org}/manifests/{run_id}/prompt.json', \
+         prompt_bundle_s3_key: 'organizations/{head_organization}/manifests/{run_id}/prompt.json', \
          prompt_bundle_sha256: 'sha', prompt_bundle_size_bytes: 10::BIGINT }};"
     );
     xtdb_client
@@ -1530,7 +1555,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     // 11. Audit events: organization_admin+ or auditor; members are denied.
     let audit = send_get(
         &client,
-        &format!("{base}/v1/audit-events?organization_id={head_org}"),
+        &format!("{base}/v1/audit-events?organization_id={head_organization}"),
         &owner_headers,
     )
     .await?;
@@ -1562,7 +1587,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     }
     let member_audit = send_get(
         &client,
-        &format!("{base}/v1/audit-events?organization_id={head_org}"),
+        &format!("{base}/v1/audit-events?organization_id={head_organization}"),
         &second_headers,
     )
     .await?;
@@ -1580,7 +1605,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         &client,
         &format!("{base}/v1/organizations"),
         &owner_headers,
-        &json!({ "slug": "no-cluster-org", "display_name": "No Cluster Org" }),
+        &json!({ "slug": "no-cluster-organization", "display_name": "No Cluster Organization" }),
     )
     .await?;
     assert_eq!(no_cluster.status, StatusCode::UNPROCESSABLE_ENTITY);

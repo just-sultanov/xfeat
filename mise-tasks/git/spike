@@ -2,11 +2,11 @@
 #MISE description="Run the XF-7 safe Git, Git gateway and SSH signing proxy spike"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-redact="$repo_root/mise-tasks/evidence/redact"
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
 
 main() {
-cd "$repo_root"
+cd "$repository_root"
 
 if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
   echo "git:spike: XF-7 sandbox evidence requires Linux x86_64" >&2
@@ -39,7 +39,7 @@ kata_url="https://github.com/kata-containers/kata-containers/releases/download/$
 kata_sha256='f4159b24c3057f8426f4054cec3cd3721aa6b050b0ca836a3f2e3bf64f213dcf'
 lab_image='debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979'
 
-workdir="$repo_root/target/xf7-spike"
+workdir="$repository_root/target/xf7-spike"
 cache="$workdir/cache"
 mkdir -p "$cache" "$workdir/bin" "$workdir/tools"
 

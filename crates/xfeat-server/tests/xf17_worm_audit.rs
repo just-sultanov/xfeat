@@ -132,7 +132,7 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
             "xf17-shared",
             &[
                 "CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, \
-                action, resource_type, resource_id, decision, client_ip_hmac, metadata_json);"
+                action, resource_type, resource_id, decision, client_ip_hmac, metadata);"
                     .to_string(),
             ],
         )
@@ -156,13 +156,13 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
            action: 'task.update', resource_type: 'task', resource_id: UUID '{resource_id}', \
            decision: 'allow', client_ip_hmac: 'hmac-sha256:xf17-audit', \
-           metadata_json: '{{\"order\":2}}' \
+           metadata: '{{\"order\":2}}' \
          }}, {{ \
            _id: UUID '{event_one}', organization_id: UUID '{organization_id}', \
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
            action: 'task.create', resource_type: 'task', resource_id: UUID '{resource_id}', \
            decision: 'allow', client_ip_hmac: 'hmac-sha256:xf17-audit', \
-           metadata_json: '{{\"order\":1}}' \
+           metadata: '{{\"order\":1}}' \
          }}; \
          COMMIT;"
     ))
@@ -174,7 +174,7 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
            action: 'task.complete', resource_type: 'task', resource_id: UUID '{resource_id}', \
            decision: 'allow', client_ip_hmac: 'hmac-sha256:xf17-audit', \
-           metadata_json: '{{\"order\":3}}' \
+           metadata: '{{\"order\":3}}' \
          }}; \
          COMMIT;"
     ))
@@ -292,7 +292,7 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
            action: 'task.archive', resource_type: 'task', resource_id: UUID '{resource_id}', \
            decision: 'allow', client_ip_hmac: 'hmac-sha256:xf17-audit', \
-           metadata_json: '{{\"order\":4}}' \
+           metadata: '{{\"order\":4}}' \
          }}; \
          COMMIT;"
     ))

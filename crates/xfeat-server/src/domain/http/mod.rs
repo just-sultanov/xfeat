@@ -172,7 +172,7 @@ pub(super) fn idempotency_key_header(headers: &HeaderMap) -> Result<Option<Strin
     idempotency_key(headers)
 }
 
-pub(super) fn parse_org_uuid(uuid: Uuid) -> Result<OrganizationId, AuthError> {
+pub(super) fn parse_organization_uuid(uuid: Uuid) -> Result<OrganizationId, AuthError> {
     parse_organization_id(uuid)
 }
 
@@ -307,7 +307,7 @@ pub(super) async fn load_context_snapshot(
     Ok(ctx)
 }
 
-pub(super) async fn load_org_snapshot(
+pub(super) async fn load_organization_snapshot(
     service: &IamService,
     user_id: UserId,
     organization_id: OrganizationId,
@@ -491,18 +491,18 @@ pub(super) fn sandbox_policy_from_json(
 }
 
 pub(super) fn organization_sandbox_policy(
-    policy_json: &Value,
+    policy: &Value,
 ) -> Result<xfeat_core::SandboxPolicy, AuthError> {
-    match policy_json.get("sandbox_policy") {
-        Some(value) => sandbox_policy_from_json(value, "organizations.policy_json.sandbox_policy"),
+    match policy.get("sandbox_policy") {
+        Some(value) => sandbox_policy_from_json(value, "organizations.policy.sandbox_policy"),
         None => Ok(xfeat_core::SandboxPolicy::default()),
     }
 }
 
 pub(super) fn policy_floor(
-    parent_policy_floor_json: &Value,
+    parent_policy_floor: &Value,
 ) -> Result<xfeat_core::SandboxPolicy, AuthError> {
-    sandbox_policy_from_json(parent_policy_floor_json, "parent_policy_floor_json")
+    sandbox_policy_from_json(parent_policy_floor, "parent_policy_floor")
 }
 
 pub(super) fn map_policy_error(error: xfeat_core::AppError) -> AuthError {
@@ -542,7 +542,7 @@ pub(super) async fn execute_domain_mutation_http(
     domain_events: Vec<DomainEventInput>,
     audit_events: Vec<AuditEventInput>,
 ) -> Result<Response, AuthError> {
-    let response_json = serde_json::to_string(response_body)?;
+    let response = serde_json::to_string(response_body)?;
     let key = idempotency_key_header(headers)?;
     if let Some(key) = key.as_deref() {
         validate_idempotency_key(key)?;
@@ -556,7 +556,7 @@ pub(super) async fn execute_domain_mutation_http(
             entity_type,
             entity_id,
             response_status,
-            response_json,
+            response,
             expires_at,
         );
         let outcome = match execute_domain_idempotent(

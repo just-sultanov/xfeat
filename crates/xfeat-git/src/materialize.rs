@@ -368,7 +368,7 @@ mod tests {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    fn init_repo(directory: &Path) -> Result<(), GitError> {
+    fn init_repository(directory: &Path) -> Result<(), GitError> {
         fs::create_dir_all(directory)?;
         git(directory, &["init", "-q"])?;
         git(directory, &["config", "user.name", "Test User"])?;
@@ -385,8 +385,8 @@ mod tests {
     #[test]
     fn materializes_without_checkout_filters_or_hooks() -> Result<(), GitError> {
         let temp = tempfile::tempdir()?;
-        let repository = temp.path().join("repo");
-        init_repo(&repository)?;
+        let repository = temp.path().join("repository");
+        init_repository(&repository)?;
         fs::write(repository.join("file.txt"), "hello\n")?;
         fs::create_dir_all(repository.join("sub"))?;
         fs::write(repository.join("sub/inside.txt"), "inside\n")?;
@@ -457,8 +457,8 @@ mod tests {
     #[test]
     fn rejects_symlink_escaping_workspace_root() -> Result<(), GitError> {
         let temp = tempfile::tempdir()?;
-        let repository = temp.path().join("repo");
-        init_repo(&repository)?;
+        let repository = temp.path().join("repository");
+        init_repository(&repository)?;
         fs::write(repository.join("safe.txt"), "safe\n")?;
         symlink("../outside-secret", repository.join("escape"))?;
         let commit = commit_all(&repository, "escaping symlink")?;
@@ -480,8 +480,8 @@ mod tests {
     #[test]
     fn rejects_absolute_symlink_and_nested_symlink_entries() -> Result<(), GitError> {
         let temp = tempfile::tempdir()?;
-        let repository = temp.path().join("repo1");
-        init_repo(&repository)?;
+        let repository = temp.path().join("repository1");
+        init_repository(&repository)?;
         symlink("/etc/passwd", repository.join("absolute"))?;
         let commit = commit_all(&repository, "absolute symlink")?;
         let destination = temp.path().join("materialized1");
@@ -495,17 +495,17 @@ mod tests {
             Err(GitError::SymlinkEscapesRoot(_))
         ));
 
-        let repo2 = temp.path().join("repo2");
-        init_repo(&repo2)?;
-        symlink("target", repo2.join("dir"))?;
-        git(&repo2, &["add", "dir"])?;
-        git(&repo2, &["commit", "-q", "-m", "symlink root"])?;
+        let repository2 = temp.path().join("repository2");
+        init_repository(&repository2)?;
+        symlink("target", repository2.join("dir"))?;
+        git(&repository2, &["add", "dir"])?;
+        git(&repository2, &["commit", "-q", "-m", "symlink root"])?;
         // Create a tree where a directory named `dir` already exists is impossible alongside
         // the symlink, so validate the archive-level defense with a direct archive build test.
-        let commit2 = git(&repo2, &["rev-parse", "HEAD"])?;
+        let commit2 = git(&repository2, &["rev-parse", "HEAD"])?;
         let destination2 = temp.path().join("materialized2");
         let outcome = materialize_git_archive(
-            &repo2,
+            &repository2,
             &commit2,
             &destination2,
             MaterializeLimits::default(),
@@ -567,8 +567,8 @@ mod tests {
     #[test]
     fn refuses_non_empty_destination() -> Result<(), GitError> {
         let temp = tempfile::tempdir()?;
-        let repository = temp.path().join("repo");
-        init_repo(&repository)?;
+        let repository = temp.path().join("repository");
+        init_repository(&repository)?;
         fs::write(repository.join("a"), "a")?;
         let commit = commit_all(&repository, "initial")?;
         let destination = temp.path().join("existing");

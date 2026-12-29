@@ -6,15 +6,15 @@ VALUES ('shared-test', 'shared_cluster', 'kafka', 'xtdb-shared-test-dsn', 100, t
 
 INSERT INTO organizations (id, parent_organization_id, slug, display_name, xtdb_isolation_mode, xtdb_cluster_id, xtdb_database_name, provisioning_status)
 VALUES
-    ('01900000-0000-7000-8000-000000000001', NULL, 'org-a', 'Org A', 'shared_cluster', 'shared-test',
+    ('01900000-0000-7000-8000-000000000001', NULL, 'organization-a', 'Organization A', 'shared_cluster', 'shared-test',
      'organization_' || replace('01900000-0000-7000-8000-000000000001', '-', '_'), 'active'),
-    ('01900000-0000-7000-8000-000000000002', NULL, 'org-b', 'Org B', 'shared_cluster', 'shared-test',
+    ('01900000-0000-7000-8000-000000000002', NULL, 'organization-b', 'Organization B', 'shared_cluster', 'shared-test',
      'organization_' || replace('01900000-0000-7000-8000-000000000002', '-', '_'), 'active'),
-    ('01900000-0000-7000-8000-000000000003', NULL, 'org-parent', 'Org Parent', 'shared_cluster', 'shared-test',
+    ('01900000-0000-7000-8000-000000000003', NULL, 'organization-parent', 'Organization Parent', 'shared_cluster', 'shared-test',
      'organization_' || replace('01900000-0000-7000-8000-000000000003', '-', '_'), 'active'),
-    ('01900000-0000-7000-8000-000000000004', '01900000-0000-7000-8000-000000000003', 'org-child', 'Org Child', 'shared_cluster', 'shared-test',
+    ('01900000-0000-7000-8000-000000000004', '01900000-0000-7000-8000-000000000003', 'organization-child', 'Organization Child', 'shared_cluster', 'shared-test',
      'organization_' || replace('01900000-0000-7000-8000-000000000004', '-', '_'), 'active'),
-    ('01900000-0000-7000-8000-000000000005', NULL, 'org-purge', 'Org Purge', 'shared_cluster', 'shared-test',
+    ('01900000-0000-7000-8000-000000000005', NULL, 'organization-purge', 'Organization Purge', 'shared_cluster', 'shared-test',
      'organization_' || replace('01900000-0000-7000-8000-000000000005', '-', '_'), 'active');
 
 INSERT INTO users (id, oidc_issuer, oidc_subject, is_disabled)

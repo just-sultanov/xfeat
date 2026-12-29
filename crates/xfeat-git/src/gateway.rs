@@ -51,8 +51,8 @@ pub struct GatewayConfig {
     /// Public key blob of the run bot key; private key remains host-side.
     pub bot_public_key_blob: Vec<u8>,
     pub require_signed_commits: bool,
-    pub changeset_id: String,
-    pub changeset_state: ChangeSetState,
+    pub change_set_id: String,
+    pub change_set_state: ChangeSetState,
     pub fencing_token: String,
     pub peer_identity: PeerIdentity,
 }
@@ -62,11 +62,11 @@ impl GatewayConfig {
         if self.organization_id.is_empty()
             || self.repository_id.is_empty()
             || self.run_id.is_empty()
-            || self.changeset_id.is_empty()
+            || self.change_set_id.is_empty()
             || self.fencing_token.is_empty()
         {
             return Err(GitError::InvalidConfig(
-                "empty organization/repository/run/changeset/fencing field".to_string(),
+                "empty organization/repository/run/change_set/fencing field".to_string(),
             ));
         }
         if !is_strict_refname(&self.expected_refname)
@@ -113,7 +113,7 @@ impl GatewayConfig {
     }
 
     pub fn to_text(&self) -> String {
-        let changeset_state = match self.changeset_state {
+        let change_set_state = match self.change_set_state {
             ChangeSetState::Open => "open",
             ChangeSetState::Closed => "closed",
             ChangeSetState::Superseded => "superseded",
@@ -141,8 +141,8 @@ impl GatewayConfig {
                     "false".to_string()
                 },
             ),
-            ("changeset_id", self.changeset_id.clone()),
-            ("changeset_state", changeset_state.to_string()),
+            ("change_set_id", self.change_set_id.clone()),
+            ("change_set_state", change_set_state.to_string()),
             ("fencing_token", self.fencing_token.clone()),
             ("peer_identity", peer_identity),
             (
@@ -175,8 +175,8 @@ impl GatewayConfig {
         let mut expected_upstream_oid = None;
         let mut upstream_path = None;
         let mut require_signed_commits = None;
-        let mut changeset_id = None;
-        let mut changeset_state = None;
+        let mut change_set_id = None;
+        let mut change_set_state = None;
         let mut fencing_token = None;
         let mut peer_identity = None;
         let mut bot_public_key_blob = None;
@@ -209,15 +209,15 @@ impl GatewayConfig {
                         }
                     });
                 }
-                "changeset_id" => changeset_id = Some(value.to_string()),
-                "changeset_state" => {
-                    changeset_state = Some(match value {
+                "change_set_id" => change_set_id = Some(value.to_string()),
+                "change_set_state" => {
+                    change_set_state = Some(match value {
                         "open" => ChangeSetState::Open,
                         "closed" => ChangeSetState::Closed,
                         "superseded" => ChangeSetState::Superseded,
                         _ => {
                             return Err(GitError::InvalidConfig(
-                                "invalid changeset_state".to_string(),
+                                "invalid change_set_state".to_string(),
                             ));
                         }
                     });
@@ -277,8 +277,8 @@ impl GatewayConfig {
             allowed_committers,
             bot_public_key_blob: required(bot_public_key_blob, "bot_public_key_blob")?,
             require_signed_commits: required(require_signed_commits, "require_signed_commits")?,
-            changeset_id: required(changeset_id, "changeset_id")?,
-            changeset_state: required(changeset_state, "changeset_state")?,
+            change_set_id: required(change_set_id, "change_set_id")?,
+            change_set_state: required(change_set_state, "change_set_state")?,
             fencing_token: required(fencing_token, "fencing_token")?,
             peer_identity: required(peer_identity, "peer_identity")?,
         };
@@ -337,7 +337,7 @@ pub fn validate_push_update(
     push_options: &[String],
 ) -> Result<(), GitError> {
     config.validate()?;
-    if config.changeset_state != ChangeSetState::Open {
+    if config.change_set_state != ChangeSetState::Open {
         return Err(GitError::ProtectedRef(
             "ChangeSet is not open for publication".to_string(),
         ));
@@ -607,7 +607,7 @@ pub fn run_pre_receive_hook(
     push_options: &[String],
 ) -> Result<PushOutcome, GitError> {
     config.validate()?;
-    if config.changeset_state != ChangeSetState::Open {
+    if config.change_set_state != ChangeSetState::Open {
         return Err(GitError::ProtectedRef(
             "ChangeSet is not open for publication".to_string(),
         ));
@@ -807,10 +807,10 @@ mod tests {
         let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])
             .map_err(|error| GitError::InvalidConfig(error.to_string()))?;
         Ok(GatewayConfig {
-            organization_id: "org-xf7".to_string(),
-            repository_id: "repo-xf7".to_string(),
+            organization_id: "organization-xf7".to_string(),
+            repository_id: "repository-xf7".to_string(),
             run_id: "run-xf7".to_string(),
-            expected_refname: "refs/heads/agent/task-xf7/run-xf7/1/repo".to_string(),
+            expected_refname: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
             base_oid: "1111111111111111111111111111111111111111".to_string(),
             expected_upstream_oid: ZERO_OID.to_string(),
             upstream_path: "/tmp/upstream.git".to_string(),
@@ -818,8 +818,8 @@ mod tests {
             allowed_committers: vec![identity],
             bot_public_key_blob: key.public_key_blob(),
             require_signed_commits: true,
-            changeset_id: "changeset-xf7".to_string(),
-            changeset_state: ChangeSetState::Open,
+            change_set_id: "change_set-xf7".to_string(),
+            change_set_state: ChangeSetState::Open,
             fencing_token: "fence-7".to_string(),
             peer_identity: PeerIdentity::VsockGuestCid(42),
         })
@@ -859,10 +859,13 @@ mod tests {
     #[test]
     fn ref_update_parser_and_protected_ref_rules() -> Result<(), GitError> {
         let line = format!(
-            "{ZERO_OID} 1111111111111111111111111111111111111111 refs/heads/agent/task-xf7/run-xf7/1/repo"
+            "{ZERO_OID} 1111111111111111111111111111111111111111 refs/heads/agent/task-xf7/run-xf7/1/repository"
         );
         let update = parse_ref_update_line(&line)?;
-        assert_eq!(update.refname, "refs/heads/agent/task-xf7/run-xf7/1/repo");
+        assert_eq!(
+            update.refname,
+            "refs/heads/agent/task-xf7/run-xf7/1/repository"
+        );
         assert!(matches!(
             parse_ref_update_line("bad line"),
             Err(GitError::InvalidRefname(_))
@@ -926,18 +929,18 @@ mod tests {
     }
 
     #[test]
-    fn hook_rejects_closed_changeset_and_multiple_refs() -> Result<(), GitError> {
+    fn hook_rejects_closed_change_set_and_multiple_refs() -> Result<(), GitError> {
         let mut config = config()?;
-        config.changeset_state = ChangeSetState::Closed;
+        config.change_set_state = ChangeSetState::Closed;
         let temp = tempfile::tempdir()?;
         let line = format!(
-            "{ZERO_OID} 1111111111111111111111111111111111111111 refs/heads/agent/task-xf7/run-xf7/1/repo"
+            "{ZERO_OID} 1111111111111111111111111111111111111111 refs/heads/agent/task-xf7/run-xf7/1/repository"
         );
         assert!(matches!(
             run_pre_receive_hook(temp.path(), &config, std::slice::from_ref(&line), &[]),
             Err(GitError::ProtectedRef(_))
         ));
-        config.changeset_state = ChangeSetState::Open;
+        config.change_set_state = ChangeSetState::Open;
         assert!(matches!(
             run_pre_receive_hook(temp.path(), &config, &[line.clone(), line], &[]),
             Err(GitError::ProtectedRef(_))

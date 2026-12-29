@@ -371,14 +371,14 @@ static int connect_guest_socket(const char *path) {
 
 static int initialize_agent_session(const char *session_id, const char *node,
                                     int turns) {
-  if (mkdir_p(RW_ROOT "/agent") != 0 || mkdir_p(RW_ROOT "/repo/src") != 0 ||
+  if (mkdir_p(RW_ROOT "/agent") != 0 || mkdir_p(RW_ROOT "/repository/src") != 0 ||
       mkdir_p(SESSION_ROOT) != 0) {
     return -1;
   }
   char content[512];
   snprintf(content, sizeof(content), "main file for session %s on %s\n",
            session_id, node);
-  if (write_text(RW_ROOT "/repo/src/main.txt", content) != 0) {
+  if (write_text(RW_ROOT "/repository/src/main.txt", content) != 0) {
     return -1;
   }
   for (int turn = 1; turn <= turns; turn++) {

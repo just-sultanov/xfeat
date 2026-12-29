@@ -332,8 +332,8 @@ async fn seed_fixture(
     sqlx::query(
         "INSERT INTO organizations \
          (id, slug, display_name, xtdb_isolation_mode, xtdb_cluster_id, xtdb_database_name, \
-          provisioning_status, policy_json) \
-         VALUES ($1, 'xf20-org', 'XF-20 Org', 'shared_cluster', 'xf20-shared', $2, 'active', '{}'::jsonb)",
+          provisioning_status, policy) \
+         VALUES ($1, 'xf20-organization', 'XF-20 Organization', 'shared_cluster', 'xf20-shared', $2, 'active', '{}'::jsonb)",
     )
     .bind(organization_id)
     .bind(&organization_database)
@@ -351,9 +351,9 @@ async fn seed_fixture(
     let accounts = [
         ("owner@example.com", "organization_owner", "Owner"),
         ("admin@example.com", "organization_admin", "Admin"),
-        ("member@example.com", "member", "Member"),
-        ("member2@example.com", "member", "Member Two"),
-        ("auditor@example.com", "auditor", "Auditor"),
+        ("member@example.com", "organization_member", "Member"),
+        ("member2@example.com", "organization_member", "Member Two"),
+        ("auditor@example.com", "organization_auditor", "Auditor"),
     ];
     let mut ids = Vec::new();
     for (login, role, display_name) in accounts {
@@ -444,7 +444,7 @@ async fn seed_fixture(
     sqlx::query(
         "INSERT INTO organization_membership_projects \
          (organization_id, user_id, project_id, project_role) \
-         VALUES ($1, $2, $3, 'viewer')",
+         VALUES ($1, $2, $3, 'project_viewer')",
     )
     .bind(organization_id)
     .bind(member_id)
@@ -454,7 +454,7 @@ async fn seed_fixture(
     sqlx::query(
         "INSERT INTO organization_membership_projects \
          (organization_id, user_id, project_id, project_role) \
-         VALUES ($1, $2, $3, 'member')",
+         VALUES ($1, $2, $3, 'project_member')",
     )
     .bind(organization_id)
     .bind(member2_id)
@@ -541,22 +541,22 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let base = format!("http://{}", server.addr());
     let client = http_client()?;
     let fixture = seed_fixture(&owner_pool, &superuser, &client, &base).await?;
-    let org = fixture.organization_id;
+    let organization = fixture.organization_id;
 
     // 1. Auditor receives 403 on mutations and replay, but can read.
     let auditor_headers = auth_headers(&fixture.auditor.cookie_token, &fixture.auditor.csrf_token);
     let auditor_list = send_get(
         &client,
-        &format!("{base}/v1/organizations/{org}/memberships"),
+        &format!("{base}/v1/organizations/{organization}/memberships"),
         &auditor_headers,
     )
     .await?;
     assert_eq!(auditor_list.status, StatusCode::OK);
     let auditor_mutation = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{org}/memberships"),
+        &format!("{base}/v1/organizations/{organization}/memberships"),
         &auditor_headers,
-        &json!({ "user_id": fixture.new_user, "role": "member" }),
+        &json!({ "user_id": fixture.new_user, "role": "organization_member" }),
     )
     .await?;
     assert_eq!(auditor_mutation.status, StatusCode::FORBIDDEN);
@@ -564,25 +564,25 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
         auditor_mutation.text_field(&["error", "code"]).as_deref(),
         Some("AUDITOR_READ_ONLY")
     );
-    let auditor_patch_org = send_patch_json(
+    let auditor_patch_organization = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{org}"),
+        &format!("{base}/v1/organizations/{organization}"),
         &auditor_headers,
         &json!({ "display_name": "Auditor Attempt" }),
     )
     .await?;
-    assert_eq!(auditor_patch_org.status, StatusCode::FORBIDDEN);
+    assert_eq!(auditor_patch_organization.status, StatusCode::FORBIDDEN);
     let auditor_project_mutation = send_post_json(
         &client,
         &format!("{base}/v1/projects/{}/memberships", fixture.project1),
         &auditor_headers,
-        &json!({ "user_id": fixture.member2_id, "project_role": "member" }),
+        &json!({ "user_id": fixture.member2_id, "project_role": "project_member" }),
     )
     .await?;
     assert_eq!(auditor_project_mutation.status, StatusCode::FORBIDDEN);
     let auditor_profile = send_patch_json(
         &client,
-        &format!("{base}/v1/me/profile?organization_id={org}"),
+        &format!("{base}/v1/me/profile?organization_id={organization}"),
         &auditor_headers,
         &json!({ "display_name": "Auditor Changed" }),
     )
@@ -618,7 +618,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let admin_headers = auth_headers(&fixture.admin.cookie_token, &fixture.admin.csrf_token);
     let admin_assign_owner = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{org}/memberships"),
+        &format!("{base}/v1/organizations/{organization}/memberships"),
         &admin_headers,
         &json!({ "user_id": fixture.new_user, "role": "organization_owner" }),
     )
@@ -631,7 +631,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let admin_demote_owner = send_patch_json(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.owner.user_id
         ),
         &admin_headers,
@@ -642,7 +642,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let admin_delete_owner = send_delete(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.owner.user_id
         ),
         &admin_headers,
@@ -651,7 +651,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     assert_eq!(admin_delete_owner.status, StatusCode::FORBIDDEN);
     let admin_invite_owner = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{org}/invitations"),
+        &format!("{base}/v1/organizations/{organization}/invitations"),
         &admin_headers,
         &json!({ "invited_email": "new-owner@example.com", "role": "organization_owner" }),
     )
@@ -663,9 +663,9 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     );
     let admin_self_approval = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{org}"),
+        &format!("{base}/v1/organizations/{organization}"),
         &admin_headers,
-        &json!({ "policy_json": { "allow_self_approval": true } }),
+        &json!({ "policy": { "allow_self_approval": true } }),
     )
     .await?;
     assert_eq!(admin_self_approval.status, StatusCode::FORBIDDEN);
@@ -675,46 +675,44 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
             .as_deref(),
         Some("ALLOW_SELF_APPROVAL_OWNER_ONLY")
     );
-    let stored_policy: Value =
-        sqlx::query_scalar("SELECT policy_json FROM organizations WHERE id = $1")
-            .bind(org)
-            .fetch_one(&superuser)
-            .await?;
+    let stored_policy: Value = sqlx::query_scalar("SELECT policy FROM organizations WHERE id = $1")
+        .bind(organization)
+        .fetch_one(&superuser)
+        .await?;
     assert_eq!(stored_policy.get("allow_self_approval"), None);
 
     // 3. organization_owner may change allow_self_approval.
     let owner_headers = auth_headers(&fixture.owner.cookie_token, &fixture.owner.csrf_token);
     let owner_self_approval = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{org}"),
+        &format!("{base}/v1/organizations/{organization}"),
         &owner_headers,
-        &json!({ "policy_json": { "allow_self_approval": true } }),
+        &json!({ "policy": { "allow_self_approval": true } }),
     )
     .await?;
     assert_eq!(owner_self_approval.status, StatusCode::OK);
     assert_eq!(
-        owner_self_approval.body["policy_json"]["allow_self_approval"],
+        owner_self_approval.body["policy"]["allow_self_approval"],
         json!(true)
     );
-    let stored_policy: Value =
-        sqlx::query_scalar("SELECT policy_json FROM organizations WHERE id = $1")
-            .bind(org)
-            .fetch_one(&superuser)
-            .await?;
+    let stored_policy: Value = sqlx::query_scalar("SELECT policy FROM organizations WHERE id = $1")
+        .bind(organization)
+        .fetch_one(&superuser)
+        .await?;
     assert_eq!(stored_policy.get("allow_self_approval"), Some(&json!(true)));
     let admin_same_value = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{org}"),
+        &format!("{base}/v1/organizations/{organization}"),
         &admin_headers,
-        &json!({ "policy_json": { "allow_self_approval": true } }),
+        &json!({ "policy": { "allow_self_approval": true } }),
     )
     .await?;
     assert_eq!(admin_same_value.status, StatusCode::OK);
     let admin_change_value = send_patch_json(
         &client,
-        &format!("{base}/v1/organizations/{org}"),
+        &format!("{base}/v1/organizations/{organization}"),
         &admin_headers,
-        &json!({ "policy_json": { "allow_self_approval": false } }),
+        &json!({ "policy": { "allow_self_approval": false } }),
     )
     .await?;
     assert_eq!(admin_change_value.status, StatusCode::FORBIDDEN);
@@ -723,7 +721,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let demote_last_owner = send_patch_json(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.owner.user_id
         ),
         &owner_headers,
@@ -738,7 +736,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let delete_last_owner = send_delete(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.owner.user_id
         ),
         &owner_headers,
@@ -749,7 +747,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let appoint_owner = send_patch_json(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.admin_id
         ),
         &owner_headers,
@@ -760,7 +758,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let demote_original = send_patch_json(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.owner.user_id
         ),
         &owner_headers,
@@ -772,7 +770,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let readmin_owner = send_patch_json(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.owner.user_id
         ),
         &admin_headers,
@@ -783,7 +781,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let demote_last_again = send_patch_json(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.admin_id
         ),
         &admin_headers,
@@ -795,32 +793,35 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     // 5. Membership add/update/delete with profile creation and project roles.
     let add_member = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{org}/memberships"),
+        &format!("{base}/v1/organizations/{organization}/memberships"),
         &owner_headers,
         &json!({
             "user_id": fixture.new_user,
-            "role": "member",
+            "role": "organization_member",
             "email": "newuser@example.com",
             "display_name": "New User",
-            "project_roles": [{ "project_id": fixture.project1, "project_role": "member" }]
+            "project_roles": [{ "project_id": fixture.project1, "project_role": "project_member" }]
         }),
     )
     .await?;
     assert_eq!(add_member.status, StatusCode::CREATED);
-    assert_eq!(add_member.text_field(&["role"]).as_deref(), Some("member"));
+    assert_eq!(
+        add_member.text_field(&["role"]).as_deref(),
+        Some("organization_member")
+    );
     let new_membership_role: String = sqlx::query_scalar(
         "SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
     )
-    .bind(org)
+    .bind(organization)
     .bind(fixture.new_user)
     .fetch_one(&superuser)
     .await?;
-    assert_eq!(new_membership_role, "member");
+    assert_eq!(new_membership_role, "organization_member");
     let project_rows: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM organization_membership_projects \
          WHERE organization_id = $1 AND user_id = $2 AND project_id = $3",
     )
-    .bind(org)
+    .bind(organization)
     .bind(fixture.new_user)
     .bind(fixture.project1)
     .fetch_one(&superuser)
@@ -829,23 +830,23 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let update_to_auditor = send_patch_json(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.new_user
         ),
         &owner_headers,
-        &json!({ "role": "auditor" }),
+        &json!({ "role": "organization_auditor" }),
     )
     .await?;
     assert_eq!(update_to_auditor.status, StatusCode::OK);
     assert_eq!(
         update_to_auditor.text_field(&["role"]).as_deref(),
-        Some("auditor")
+        Some("organization_auditor")
     );
     let cleared_project_rows: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM organization_membership_projects \
          WHERE organization_id = $1 AND user_id = $2",
     )
-    .bind(org)
+    .bind(organization)
     .bind(fixture.new_user)
     .fetch_one(&superuser)
     .await?;
@@ -853,7 +854,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let delete_member = send_delete(
         &client,
         &format!(
-            "{base}/v1/organizations/{org}/memberships/{}",
+            "{base}/v1/organizations/{organization}/memberships/{}",
             fixture.new_user
         ),
         &owner_headers,
@@ -863,7 +864,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let memberships_left: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
     )
-    .bind(org)
+    .bind(organization)
     .bind(fixture.new_user)
     .fetch_one(&superuser)
     .await?;
@@ -875,7 +876,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
         &client,
         &format!("{base}/v1/projects/{}/memberships", fixture.project1),
         &member_headers,
-        &json!({ "user_id": fixture.member2_id, "project_role": "viewer" }),
+        &json!({ "user_id": fixture.member2_id, "project_role": "project_viewer" }),
     )
     .await?;
     assert_eq!(add_project_member.status, StatusCode::CREATED);
@@ -886,7 +887,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
             fixture.project1, fixture.member2_id
         ),
         &member_headers,
-        &json!({ "user_id": fixture.member2_id, "project_role": "member" }),
+        &json!({ "user_id": fixture.member2_id, "project_role": "project_member" }),
     )
     .await?;
     assert_eq!(patch_project_member.status, StatusCode::OK);
@@ -919,7 +920,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     // 7. /v1/me/profile read/update and ownership isolation.
     let profile_get = send_get(
         &client,
-        &format!("{base}/v1/me/profile?organization_id={org}"),
+        &format!("{base}/v1/me/profile?organization_id={organization}"),
         &member_headers,
     )
     .await?;
@@ -930,7 +931,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     );
     let profile_patch = send_patch_json(
         &client,
-        &format!("{base}/v1/me/profile?organization_id={org}"),
+        &format!("{base}/v1/me/profile?organization_id={organization}"),
         &member_headers,
         &json!({ "display_name": "Renamed Member" }),
     )
@@ -989,7 +990,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     );
     let list_grants = send_get(
         &client,
-        &format!("{base}/v1/agent-grants?organization_id={org}"),
+        &format!("{base}/v1/agent-grants?organization_id={organization}"),
         &member_headers,
     )
     .await?;
@@ -1018,7 +1019,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let revoked_at: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
         "SELECT revoked_at FROM agent_grants WHERE organization_id = $1 AND id = $2",
     )
-    .bind(org)
+    .bind(organization)
     .bind(Uuid::parse_str(&grant_id).map_err(|error| test_error(error.to_string()))?)
     .fetch_one(&superuser)
     .await?;
@@ -1037,7 +1038,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     };
     let first = send_patch_json(
         &client,
-        &format!("{base}/v1/me/profile?organization_id={org}"),
+        &format!("{base}/v1/me/profile?organization_id={organization}"),
         &member_idem_headers,
         &json!({ "display_name": "Idem A" }),
     )
@@ -1049,7 +1050,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     );
     let replay = send_patch_json(
         &client,
-        &format!("{base}/v1/me/profile?organization_id={org}"),
+        &format!("{base}/v1/me/profile?organization_id={organization}"),
         &member_idem_headers,
         &json!({ "display_name": "Idem A" }),
     )
@@ -1065,7 +1066,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     );
     let conflict = send_patch_json(
         &client,
-        &format!("{base}/v1/me/profile?organization_id={org}"),
+        &format!("{base}/v1/me/profile?organization_id={organization}"),
         &member_idem_headers,
         &json!({ "display_name": "Idem A changed" }),
     )
@@ -1077,7 +1078,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     );
     let other_user_same_key = send_patch_json(
         &client,
-        &format!("{base}/v1/me/profile?organization_id={org}"),
+        &format!("{base}/v1/me/profile?organization_id={organization}"),
         &member2_idem_headers,
         &json!({ "display_name": "Idem B" }),
     )
@@ -1091,7 +1092,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
         "SELECT display_name FROM organization_user_profiles \
          WHERE organization_id = $1 AND user_id = $2",
     )
-    .bind(org)
+    .bind(organization)
     .bind(fixture.member.user_id)
     .fetch_one(&superuser)
     .await?;
@@ -1100,7 +1101,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
         "SELECT principal_id, idempotency_key FROM idempotency_keys \
          WHERE organization_id = $1 ORDER BY principal_id",
     )
-    .bind(org)
+    .bind(organization)
     .fetch_all(&superuser)
     .await?;
     assert_eq!(idem_rows.len(), 2);
@@ -1118,12 +1119,12 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     };
     let invite_body = json!({
         "invited_email": "idem@example.com",
-        "role": "member",
-        "initial_project_roles_json": []
+        "role": "organization_member",
+        "initial_project_roles": []
     });
     let invite_first = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{org}/invitations"),
+        &format!("{base}/v1/organizations/{organization}/invitations"),
         &invite_headers,
         &invite_body,
     )
@@ -1131,7 +1132,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     assert_eq!(invite_first.status, StatusCode::CREATED);
     let invite_replay = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{org}/invitations"),
+        &format!("{base}/v1/organizations/{organization}/invitations"),
         &invite_headers,
         &invite_body,
     )
@@ -1149,18 +1150,18 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
         "SELECT count(*) FROM organization_invitations \
          WHERE organization_id = $1 AND invited_email = 'idem@example.com'",
     )
-    .bind(org)
+    .bind(organization)
     .fetch_one(&superuser)
     .await?;
     assert_eq!(invitation_count, 1);
     let invite_conflict = send_post_json(
         &client,
-        &format!("{base}/v1/organizations/{org}/invitations"),
+        &format!("{base}/v1/organizations/{organization}/invitations"),
         &invite_headers,
         &json!({
             "invited_email": "different@example.com",
-            "role": "member",
-            "initial_project_roles_json": []
+            "role": "organization_member",
+            "initial_project_roles": []
         }),
     )
     .await?;
@@ -1171,7 +1172,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     stale_timeout_headers.insert("x-min-tx-id", "10".to_string());
     let timeout_reply = send_get(
         &client,
-        &format!("{base}/v1/organizations/{org}/memberships"),
+        &format!("{base}/v1/organizations/{organization}/memberships"),
         &stale_timeout_headers,
     )
     .await?;
@@ -1190,7 +1191,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     allow_stale_headers.insert("x-allow-stale-read", "true".to_string());
     let stale_reply = send_get(
         &client,
-        &format!("{base}/v1/organizations/{org}/memberships"),
+        &format!("{base}/v1/organizations/{organization}/memberships"),
         &allow_stale_headers,
     )
     .await?;
@@ -1202,12 +1203,12 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     );
     let mut wait_headers = owner_headers.clone();
     wait_headers.insert("x-min-tx-id", "6".to_string());
-    let url = format!("{base}/v1/organizations/{org}/memberships");
+    let url = format!("{base}/v1/organizations/{organization}/memberships");
     let wait_client = client.clone();
     let pending = tokio::spawn(async move { send_get(&wait_client, &url, &wait_headers).await });
     tokio::time::sleep(Duration::from_millis(120)).await;
     sqlx::query("UPDATE sync_watermarks SET last_applied_tx_id = 6 WHERE organization_id = $1")
-        .bind(org)
+        .bind(organization)
         .execute(&superuser)
         .await?;
     let wait_reply = pending
@@ -1238,7 +1239,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     };
     let reply = HttpReply {
         status: 201,
-        body: json!({ "id": "org-a" }),
+        body: json!({ "id": "organization-a" }),
     };
     finish_bootstrap_pg_idempotency(&mut tx, &Some(pending), &reply).await?;
     tx.commit().await?;
@@ -1257,7 +1258,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     {
         BootstrapIdempotencyStart::Replayed(replayed) => {
             assert_eq!(replayed.status, 201);
-            assert_eq!(replayed.body, json!({ "id": "org-a" }));
+            assert_eq!(replayed.body, json!({ "id": "organization-a" }));
         }
         _ => return Err(test_error("expected bootstrap replay")),
     }
@@ -1300,7 +1301,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     };
     let reply_b = HttpReply {
         status: 201,
-        body: json!({ "id": "org-b" }),
+        body: json!({ "id": "organization-b" }),
     };
     finish_bootstrap_pg_idempotency(&mut tx, &Some(pending_b), &reply_b).await?;
     tx.commit().await?;

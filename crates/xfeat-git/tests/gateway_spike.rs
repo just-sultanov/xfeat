@@ -203,11 +203,11 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
 
     let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
     let trusted_identity = CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?;
-    let branch = "agent/task-xf7/run-xf7/1/repo";
+    let branch = "agent/task-xf7/run-xf7/1/repository";
     let expected_ref = format!("refs/heads/{branch}");
     let config = GatewayConfig {
-        organization_id: "org-xf7".to_string(),
-        repository_id: "repo-xf7".to_string(),
+        organization_id: "organization-xf7".to_string(),
+        repository_id: "repository-xf7".to_string(),
         run_id: "run-xf7".to_string(),
         expected_refname: expected_ref.clone(),
         base_oid: base_oid.clone(),
@@ -217,8 +217,8 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
         allowed_committers: vec![trusted_identity],
         bot_public_key_blob: key.public_key_blob(),
         require_signed_commits: true,
-        changeset_id: "changeset-xf7".to_string(),
-        changeset_state: ChangeSetState::Open,
+        change_set_id: "change_set-xf7".to_string(),
+        change_set_state: ChangeSetState::Open,
         fencing_token: "fence-7".to_string(),
         peer_identity: PeerIdentity::VsockGuestCid(42),
     };

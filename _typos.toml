@@ -1,17 +1,48 @@
 # Generated, installed or lock files, not prose.
 [files]
+ignore-hidden = false
 extend-exclude = [
+  ".git/**",
   ".agents/**",
   ".opencode/**",
   "apm_modules/**",
   "assets/**",
   ".plans/**",
   "apm.lock.yaml",
+  "Cargo.lock",
+  "crates/xfeat-ui/assets/**",
+  # This file defines forbidden words as corrections; it must not flag itself.
+  "_typos.toml",
+  # Historical decision records and verification evidence quote old names.
+  "docs/glossary.md",
+  "docs/adr/**",
+  "docs/spikes/**",
 ]
+
+[default]
+# Ignore hostnames and URLs so that .org domains and repository names in
+# references are not treated as domain abbreviations.
+extend-ignore-re = [
+  "(?i)(?:https?|file)://[^\\s<>')]+",
+  "(?i)\\b[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.org\\b",
+]
+
+# Canonical full domain names and technical abbreviations. A correction that
+# maps a word to a different spelling is reported by `typos` and can be
+# applied with `typos --write-changes`.
+[default.extend-words]
+org = "organization"
+orgs = "organizations"
+repo = "repository"
+repos = "repositories"
+proj = "project"
+projs = "projects"
+changeset = "change_set"
+changesets = "change_sets"
+cx = "ctx"
 
 # RPO/RTO are standard disaster-recovery recovery-point/recovery-time acronyms.
 # EDN is XTDB's Extensible Data Notation serialization format.
-[default.extend-words]
 rto = "rto"
 rpo = "rpo"
 edn = "edn"

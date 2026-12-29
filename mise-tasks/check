@@ -2,8 +2,8 @@
 #MISE description="Validate toolchain pin, Cargo workspace, fnox config and dev Compose model"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
 
 expected_rust="1.100.1"
 actual_rust="$(rustc --version | awk '{print $2}')"

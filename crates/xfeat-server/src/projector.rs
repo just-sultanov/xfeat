@@ -34,7 +34,7 @@ pub const PROJECTOR_TX_BATCH_LIMIT: usize = 100;
 pub const PROJECTOR_EVENT_MAX_ATTEMPTS: u32 = 3;
 pub const PROJECTOR_BATCH_MAX_RETRIES: u32 = 5;
 pub const PROJECTOR_POLL_INTERVAL: Duration = Duration::from_millis(250);
-pub const PROJECTOR_ORG_CONCURRENCY: usize = 8;
+pub const PROJECTOR_ORGANIZATION_CONCURRENCY: usize = 8;
 pub const PROJECTOR_STATEMENT_TIMEOUT_MS: u64 = 5_000;
 
 #[derive(Debug)]
@@ -153,7 +153,7 @@ pub struct DomainEventRecord {
     pub entity_type: String,
     pub entity_id: Uuid,
     pub event_type: String,
-    pub payload_json: String,
+    pub payload: String,
     pub event_batch_id: String,
     pub tx_id: i64,
     pub system_time: DateTime<Utc>,
@@ -357,7 +357,7 @@ impl ProjectionHandler for ProjectProjectionHandler {
                  CAST(slug AS VARCHAR) AS slug, CAST(display_name AS VARCHAR) AS display_name, \
                  CAST(status AS VARCHAR) AS status, \
                  CAST(require_attested_sandbox AS VARCHAR) AS require_attested_sandbox, \
-                 CAST(sandbox_policy_json AS VARCHAR) AS sandbox_policy_json",
+                 CAST(sandbox_policy AS VARCHAR) AS sandbox_policy",
                 event.system_time,
                 event.entity_id,
             )
@@ -375,12 +375,12 @@ impl ProjectionHandler for ProjectProjectionHandler {
                 "require_attested_sandbox",
             )?;
             let policy_text =
-                row_optional_text(&row, "sandbox_policy_json")?.unwrap_or_else(|| "{}".to_string());
-            let sandbox_policy_json = parse_json(&policy_text, "sandbox_policy_json")?;
+                row_optional_text(&row, "sandbox_policy")?.unwrap_or_else(|| "{}".to_string());
+            let sandbox_policy = parse_json(&policy_text, "sandbox_policy")?;
             sqlx::query(
                 "INSERT INTO projection_projects \
                  (id, organization_id, owner_team_id, slug, display_name, status, \
-                  require_attested_sandbox, sandbox_policy_json, source_tx_id) \
+                  require_attested_sandbox, sandbox_policy, source_tx_id) \
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
                  ON CONFLICT (organization_id, id) DO UPDATE SET \
                    owner_team_id = EXCLUDED.owner_team_id, \
@@ -388,7 +388,7 @@ impl ProjectionHandler for ProjectProjectionHandler {
                    display_name = EXCLUDED.display_name, \
                    status = EXCLUDED.status, \
                    require_attested_sandbox = EXCLUDED.require_attested_sandbox, \
-                   sandbox_policy_json = EXCLUDED.sandbox_policy_json, \
+                   sandbox_policy = EXCLUDED.sandbox_policy, \
                    source_tx_id = EXCLUDED.source_tx_id \
                  WHERE projection_projects.source_tx_id <= EXCLUDED.source_tx_id",
             )
@@ -399,7 +399,7 @@ impl ProjectionHandler for ProjectProjectionHandler {
             .bind(display_name)
             .bind(status)
             .bind(require_attested_sandbox)
-            .bind(sqlx::types::Json(sandbox_policy_json))
+            .bind(sqlx::types::Json(sandbox_policy))
             .bind(event.tx_id)
             .execute(&mut *connection)
             .await?;
@@ -513,7 +513,7 @@ fn parse_run_selector(
 ) -> Result<RunSelectorDocument, HandlerError> {
     let selector: RunSelectorDocument = serde_json::from_str(raw).map_err(|error| {
         HandlerError::Invalid(format!(
-            "invalid effective_node_selector_json for event {}: {error}",
+            "invalid effective_node_selector for event {}: {error}",
             event.event_id
         ))
     })?;
@@ -621,7 +621,7 @@ impl ProjectionHandler for RunProjectionHandler {
                  CAST(workspace_snapshot_s3_key AS VARCHAR) AS workspace_snapshot_s3_key, \
                  CAST(exit_code AS VARCHAR) AS exit_code, \
                  CAST(error_summary AS VARCHAR) AS error_summary, \
-                 CAST(effective_node_selector_json AS VARCHAR) AS effective_node_selector_json",
+                 CAST(effective_node_selector AS VARCHAR) AS effective_node_selector",
                 event.system_time,
                 event.entity_id,
             )
@@ -667,7 +667,7 @@ impl ProjectionHandler for RunProjectionHandler {
                 })
                 .transpose()?;
             let error_summary = row_optional_text(&row, "error_summary")?;
-            let selector_raw = row_optional_text(&row, "effective_node_selector_json")?
+            let selector_raw = row_optional_text(&row, "effective_node_selector")?
                 .unwrap_or_else(|| "{}".to_string());
             let selector = parse_run_selector(event, &selector_raw)?;
             let required_scope = selector
@@ -693,7 +693,7 @@ impl ProjectionHandler for RunProjectionHandler {
                 queue_status
             };
             let event_payload =
-                serde_json::from_str::<Value>(&event.payload_json).unwrap_or(Value::Null);
+                serde_json::from_str::<Value>(&event.payload).unwrap_or(Value::Null);
             let resume_increment = event_payload
                 .get("resume_count_incremented")
                 .and_then(Value::as_bool)
@@ -932,7 +932,7 @@ impl ProjectionHandler for S3BlobReferencePinHandler {
         event: &'a DomainEventRecord,
     ) -> HandlerFuture<'a, HandlerOutcome> {
         Box::pin(async move {
-            let payload = parse_json(&event.payload_json, "event payload_json")?;
+            let payload = parse_json(&event.payload, "event payload")?;
             let retention_days = Self::retention_days(connection, organization_id).await?;
             let payload_pinned_until = payload
                 .get("pinned_until")
@@ -974,7 +974,7 @@ impl ProjectionHandler for S3BlobReferencePinHandler {
                 "CAST(agent_config_snapshot_s3_key AS VARCHAR) AS agent_config_snapshot_s3_key, \
                  CAST(effective_sandbox_policy_s3_key AS VARCHAR) AS effective_sandbox_policy_s3_key, \
                  CAST(prompt_bundle_s3_key AS VARCHAR) AS prompt_bundle_s3_key, \
-                 CAST(skill_bundles_pinned_json AS VARCHAR) AS skill_bundles_pinned_json",
+                 CAST(skill_bundles_pinned AS VARCHAR) AS skill_bundles_pinned",
                 event.system_time,
                 event.entity_id,
             )
@@ -994,7 +994,7 @@ impl ProjectionHandler for S3BlobReferencePinHandler {
                     keys.push(value);
                 }
             }
-            if let Some(skill_json) = row_optional_text(&row, "skill_bundles_pinned_json")?
+            if let Some(skill_json) = row_optional_text(&row, "skill_bundles_pinned")?
                 && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&skill_json)
             {
                 for item in items {
@@ -1042,7 +1042,7 @@ struct TxRecord {
 }
 
 #[derive(Debug, Clone)]
-pub struct OrgProjectionReport {
+pub struct OrganizationProjectionReport {
     pub organization_id: Uuid,
     pub applied_txs: u64,
     pub applied_events: u64,
@@ -1057,7 +1057,7 @@ pub struct OrgProjectionReport {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProjectorCycleReport {
-    pub organizations: Vec<OrgProjectionReport>,
+    pub organizations: Vec<OrganizationProjectionReport>,
     pub errors: Vec<(Uuid, String)>,
 }
 
@@ -1096,7 +1096,7 @@ impl Default for ProjectorConfig {
             tx_batch_limit: PROJECTOR_TX_BATCH_LIMIT,
             event_max_attempts: PROJECTOR_EVENT_MAX_ATTEMPTS,
             batch_max_retries: PROJECTOR_BATCH_MAX_RETRIES,
-            organization_concurrency: PROJECTOR_ORG_CONCURRENCY,
+            organization_concurrency: PROJECTOR_ORGANIZATION_CONCURRENCY,
             statement_timeout_ms: PROJECTOR_STATEMENT_TIMEOUT_MS,
             poll_interval: PROJECTOR_POLL_INTERVAL,
         }
@@ -1305,7 +1305,7 @@ impl Projector {
         let sql = format!(
             "SELECT CAST(t._id AS BIGINT) AS tx_id, CAST(d._id AS VARCHAR) AS event_id, \
              CAST(d.entity_type AS VARCHAR) AS entity_type, CAST(d.entity_id AS VARCHAR) AS entity_id, \
-             CAST(d.event_type AS VARCHAR) AS event_type, CAST(d.payload_json AS VARCHAR) AS payload_json, \
+             CAST(d.event_type AS VARCHAR) AS event_type, CAST(d.payload AS VARCHAR) AS payload, \
              CAST(d.event_batch_id AS VARCHAR) AS event_batch_id \
              FROM domain_events FOR ALL SYSTEM_TIME FOR ALL VALID_TIME d \
              JOIN xt.txs t ON d._system_from = t.system_time \
@@ -1330,9 +1330,9 @@ impl Projector {
             let event_type: String = row
                 .try_get("event_type")
                 .map_err(|error| ProjectorError::Invalid(format!("reading event_type: {error}")))?;
-            let payload_json: String = row.try_get("payload_json").map_err(|error| {
-                ProjectorError::Invalid(format!("reading payload_json: {error}"))
-            })?;
+            let payload: String = row
+                .try_get("payload")
+                .map_err(|error| ProjectorError::Invalid(format!("reading payload: {error}")))?;
             let event_batch_id: Option<String> =
                 row.try_get("event_batch_id").map_err(|error| {
                     ProjectorError::Invalid(format!("reading event_batch_id: {error}"))
@@ -1348,7 +1348,7 @@ impl Projector {
                 entity_type,
                 entity_id,
                 event_type,
-                payload_json,
+                payload,
                 event_batch_id: event_batch_id.unwrap_or_default(),
                 tx_id,
                 system_time: DateTime::<Utc>::UNIX_EPOCH,
@@ -1363,14 +1363,14 @@ impl Projector {
         organization_id: Uuid,
         fence: &LeaderFence,
         force_replay: bool,
-    ) -> Result<OrgProjectionReport, ProjectorError> {
-        let org_row: Option<(String, String)> = sqlx::query_as(
+    ) -> Result<OrganizationProjectionReport, ProjectorError> {
+        let organization_row: Option<(String, String)> = sqlx::query_as(
             "SELECT xtdb_cluster_id, xtdb_database_name FROM organizations WHERE id = $1",
         )
         .bind(organization_id)
         .fetch_optional(&self.projector_pg)
         .await?;
-        let Some((xtdb_cluster_id, xtdb_database_name)) = org_row else {
+        let Some((xtdb_cluster_id, xtdb_database_name)) = organization_row else {
             return Err(ProjectorError::Invalid(format!(
                 "organization {organization_id} does not exist"
             )));
@@ -1392,7 +1392,7 @@ impl Projector {
         xtdb_database_name: &str,
         fence: &LeaderFence,
         force_replay: bool,
-    ) -> Result<OrgProjectionReport, ProjectorError> {
+    ) -> Result<OrganizationProjectionReport, ProjectorError> {
         self.router
             .register_organization(organization_id, xtdb_cluster_id, xtdb_database_name)?;
         let client = self.router.client_for(organization_id).await?;
@@ -1406,7 +1406,7 @@ impl Projector {
             observed
         };
         let mut replay_active = force_replay && blocked.is_some();
-        let mut report = OrgProjectionReport {
+        let mut report = OrganizationProjectionReport {
             organization_id,
             applied_txs: 0,
             applied_events: 0,
@@ -1946,8 +1946,8 @@ impl Projector {
         let mut report = ProjectorCycleReport::default();
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok((_organization_id, Ok(org_report))) => {
-                    report.organizations.push(org_report);
+                Ok((_organization_id, Ok(organization_report))) => {
+                    report.organizations.push(organization_report);
                 }
                 Ok((organization_id, Err(error))) => {
                     report.errors.push((organization_id, error.to_string()));
@@ -1968,7 +1968,7 @@ impl Projector {
     pub async fn replay_degraded_organizations(
         &self,
         fence: &LeaderFence,
-    ) -> Result<Vec<OrgProjectionReport>, ProjectorError> {
+    ) -> Result<Vec<OrganizationProjectionReport>, ProjectorError> {
         let organizations = self.load_organizations(true).await?;
         let mut reports = Vec::new();
         for organization in organizations {
@@ -2008,10 +2008,10 @@ async fn insert_dead_letter(
     event: &DomainEventRecord,
     error_detail: &str,
 ) -> Result<(), sqlx::Error> {
-    let payload_value = serde_json::from_str::<Value>(&event.payload_json).unwrap_or(Value::Null);
+    let payload_value = serde_json::from_str::<Value>(&event.payload).unwrap_or(Value::Null);
     sqlx::query(
         "INSERT INTO projector_dead_letter \
-         (id, organization_id, source_tx_id, event_id, entity_type, entity_id, error_detail, payload_json) \
+         (id, organization_id, source_tx_id, event_id, entity_type, entity_id, error_detail, payload) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          ON CONFLICT (organization_id, source_tx_id, event_id) DO NOTHING",
     )

@@ -36,8 +36,8 @@ pub struct RunOptions {
 
 const FONT_LATIN: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf");
 
-fn bind_spike_keys(cx: &mut App) {
-    cx.bind_keys([
+fn bind_spike_keys(ctx: &mut App) {
+    ctx.bind_keys([
         KeyBinding::new("tab", Tab, None),
         KeyBinding::new("shift-tab", TabPrev, None),
         KeyBinding::new("enter", Activate, None),
@@ -45,7 +45,7 @@ fn bind_spike_keys(cx: &mut App) {
         KeyBinding::new("up", MoveUp, None),
         KeyBinding::new("down", MoveDown, None),
     ]);
-    bind_text_input_keys(cx);
+    bind_text_input_keys(ctx);
 }
 
 /// Run the shared XF-10 spike application.
@@ -53,11 +53,11 @@ pub fn run(options: RunOptions) {
     #[cfg(target_family = "wasm")]
     gpui_platform::web_init();
 
-    gpui_platform::application().run(move |cx| {
-        let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(FONT_LATIN)]);
-        bind_spike_keys(cx);
+    gpui_platform::application().run(move |ctx| {
+        let _ = ctx.text_system().add_fonts(vec![Cow::Borrowed(FONT_LATIN)]);
+        bind_spike_keys(ctx);
 
-        let bounds = Bounds::centered(None, size(px(1000.0), px(760.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1000.0), px(760.0)), ctx);
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(gpui::TitlebarOptions {
@@ -66,13 +66,13 @@ pub fn run(options: RunOptions) {
             }),
             ..Default::default()
         };
-        cx.open_window(window_options, move |window, cx| {
-            cx.new(|cx| {
-                SpikeScreen::new(window, cx, options.benchmark, options.exit_after_benchmark)
+        ctx.open_window(window_options, move |window, ctx| {
+            ctx.new(|ctx| {
+                SpikeScreen::new(window, ctx, options.benchmark, options.exit_after_benchmark)
             })
         })
-        .detach_and_log_err(cx);
-        cx.activate(true);
+        .detach_and_log_err(ctx);
+        ctx.activate(true);
     });
 }
 
@@ -102,16 +102,16 @@ pub(crate) struct SpikeScreen {
 impl SpikeScreen {
     fn new(
         window: &mut Window,
-        cx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
         benchmark: bool,
         exit_after_benchmark: bool,
     ) -> Self {
-        let list_focus = cx.focus_handle().tab_index(1).tab_stop(true);
-        let input_focus = cx.focus_handle().tab_index(2).tab_stop(true);
-        let reset_focus = cx.focus_handle().tab_index(3).tab_stop(true);
+        let list_focus = ctx.focus_handle().tab_index(1).tab_stop(true);
+        let input_focus = ctx.focus_handle().tab_index(2).tab_stop(true);
+        let reset_focus = ctx.focus_handle().tab_index(3).tab_stop(true);
         let text_input_focus = input_focus.clone();
-        let text_input = cx.new(|_cx| SpikeTextInput::new(text_input_focus));
-        window.focus(&list_focus, cx);
+        let text_input = ctx.new(|_ctx| SpikeTextInput::new(text_input_focus));
+        window.focus(&list_focus, ctx);
 
         let mut screen = Self {
             model: SpikeModel::default(),
@@ -130,16 +130,16 @@ impl SpikeScreen {
             benchmark_fps: 0.0,
             exit_after_benchmark,
         };
-        screen.publish(window, cx);
+        screen.publish(window, ctx);
 
         if benchmark {
-            cx.spawn(async move |this, cx| {
+            ctx.spawn(async move |this, ctx| {
                 loop {
-                    cx.background_executor()
+                    ctx.background_executor()
                         .timer(Duration::from_millis(16))
                         .await;
                     let finished = this
-                        .update(cx, |this, cx| {
+                        .update(ctx, |this, ctx| {
                             if !this.benchmark_active {
                                 return true;
                             }
@@ -152,7 +152,7 @@ impl SpikeScreen {
                             this.scroll_handle
                                 .scroll_to_item(next, ScrollStrategy::Nearest);
                             this.benchmark_elapsed_ms = elapsed_ms;
-                            cx.notify();
+                            ctx.notify();
                             if elapsed_ms >= BENCHMARK_DURATION_MS {
                                 this.benchmark_active = false;
                                 this.benchmark_done = true;
@@ -162,13 +162,13 @@ impl SpikeScreen {
                                 } else {
                                     0.0
                                 };
-                                let snapshot = this.snapshot(cx);
+                                let snapshot = this.snapshot(ctx);
                                 publish_snapshot(snapshot);
                                 if this.exit_after_benchmark {
                                     use std::io::Write as _;
                                     println!("{}", snapshot_json());
                                     let _ = std::io::stdout().flush();
-                                    cx.quit();
+                                    ctx.quit();
                                 }
                                 true
                             } else {
@@ -201,8 +201,8 @@ impl SpikeScreen {
         }
     }
 
-    fn snapshot(&self, cx: &App) -> SpikeSnapshot {
-        let input_text = self.text_input.read(cx).content();
+    fn snapshot(&self, ctx: &App) -> SpikeSnapshot {
+        let input_text = self.text_input.read(ctx).content();
         self.model.snapshot(
             self.focus,
             input_text,
@@ -221,93 +221,93 @@ impl SpikeScreen {
         };
     }
 
-    fn publish(&mut self, window: &Window, cx: &App) {
+    fn publish(&mut self, window: &Window, ctx: &App) {
         self.update_focus(window);
-        let snapshot = self.snapshot(cx);
+        let snapshot = self.snapshot(ctx);
         publish_snapshot(snapshot);
     }
 
-    fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_next(cx);
+    fn on_tab(&mut self, _: &Tab, window: &mut Window, ctx: &mut Context<Self>) {
+        window.focus_next(ctx);
         self.focus = self.focus.next();
         self.model
             .set_status(format!("tab: focus {}", self.focus.as_str()));
-        self.text_input.update(cx, |_, cx| cx.notify());
-        self.publish(window, cx);
-        cx.notify();
+        self.text_input.update(ctx, |_, ctx| ctx.notify());
+        self.publish(window, ctx);
+        ctx.notify();
     }
 
-    fn on_tab_prev(&mut self, _: &TabPrev, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev(cx);
+    fn on_tab_prev(&mut self, _: &TabPrev, window: &mut Window, ctx: &mut Context<Self>) {
+        window.focus_prev(ctx);
         self.focus = self.focus.previous();
         self.model
             .set_status(format!("shift-tab: focus {}", self.focus.as_str()));
-        self.text_input.update(cx, |_, cx| cx.notify());
-        self.publish(window, cx);
-        cx.notify();
+        self.text_input.update(ctx, |_, ctx| ctx.notify());
+        self.publish(window, ctx);
+        ctx.notify();
     }
 
-    fn on_activate(&mut self, _: &Activate, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_activate(&mut self, _: &Activate, window: &mut Window, ctx: &mut Context<Self>) {
         if self.input_focus.is_focused(window) {
-            let text = self.text_input.read(cx).content().to_owned();
+            let text = self.text_input.read(ctx).content().to_owned();
             self.model.set_status(format!("submitted: {text}"));
         } else if self.reset_focus.is_focused(window) {
-            self.reset(window, cx);
+            self.reset(window, ctx);
             return;
         } else {
             self.model.activate_selected();
         }
-        self.publish(window, cx);
-        cx.notify();
+        self.publish(window, ctx);
+        ctx.notify();
     }
 
-    fn on_cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_cancel(&mut self, _: &Cancel, window: &mut Window, ctx: &mut Context<Self>) {
         self.model.cancel();
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-        self.publish(window, cx);
-        cx.notify();
+        self.publish(window, ctx);
+        ctx.notify();
     }
 
-    fn on_move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_move_up(&mut self, _: &MoveUp, window: &mut Window, ctx: &mut Context<Self>) {
         if self.list_focus.is_focused(window) {
             self.model.move_selection(-1);
             let selected = self.model.selected_row();
             self.scroll_handle
                 .scroll_to_item(selected, ScrollStrategy::Nearest);
-            self.publish(window, cx);
-            cx.notify();
+            self.publish(window, ctx);
+            ctx.notify();
         }
     }
 
-    fn on_move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_move_down(&mut self, _: &MoveDown, window: &mut Window, ctx: &mut Context<Self>) {
         if self.list_focus.is_focused(window) {
             self.model.move_selection(1);
             let selected = self.model.selected_row();
             self.scroll_handle
                 .scroll_to_item(selected, ScrollStrategy::Nearest);
-            self.publish(window, cx);
-            cx.notify();
+            self.publish(window, ctx);
+            ctx.notify();
         }
     }
 
-    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reset(&mut self, window: &mut Window, ctx: &mut Context<Self>) {
         self.model.reset();
         let input = self.text_input.clone();
-        input.update(cx, |input, cx| input.reset_from_parent(window, cx));
+        input.update(ctx, |input, ctx| input.reset_from_parent(window, ctx));
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-        self.publish(window, cx);
-        cx.notify();
+        self.publish(window, ctx);
+        ctx.notify();
     }
 }
 
 impl Render for SpikeScreen {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, ctx: &mut Context<Self>) -> impl IntoElement {
         self.render_count = self.render_count.wrapping_add(1);
         if self.benchmark_active {
             self.benchmark_frames = self.benchmark_frames.wrapping_add(1);
         }
         self.update_focus(window);
-        let snapshot = self.snapshot(cx);
+        let snapshot = self.snapshot(ctx);
         publish_snapshot(snapshot);
 
         let selected_row = self.model.selected_row();
@@ -341,12 +341,12 @@ impl Render for SpikeScreen {
             .role(Role::Application)
             .aria_label("XFeat XF-10 GPUI spike")
             .key_context("XfeatSpike")
-            .on_action(cx.listener(Self::on_tab))
-            .on_action(cx.listener(Self::on_tab_prev))
-            .on_action(cx.listener(Self::on_activate))
-            .on_action(cx.listener(Self::on_cancel))
-            .on_action(cx.listener(Self::on_move_up))
-            .on_action(cx.listener(Self::on_move_down))
+            .on_action(ctx.listener(Self::on_tab))
+            .on_action(ctx.listener(Self::on_tab_prev))
+            .on_action(ctx.listener(Self::on_activate))
+            .on_action(ctx.listener(Self::on_cancel))
+            .on_action(ctx.listener(Self::on_move_up))
+            .on_action(ctx.listener(Self::on_move_down))
             .size_full()
             .flex()
             .flex_col()
@@ -408,11 +408,11 @@ impl Render for SpikeScreen {
                     .tab_stop(true)
                     .track_focus(&self.list_focus)
                     .focus(|style| style.border_2().border_color(rgb(0x2563eb)))
-                    .on_click(cx.listener(|this, _event, window, cx| {
-                        window.focus(&this.list_focus, cx);
-                        this.text_input.update(cx, |_, cx| cx.notify());
-                        this.publish(window, cx);
-                        cx.notify();
+                    .on_click(ctx.listener(|this, _event, window, ctx| {
+                        window.focus(&this.list_focus, ctx);
+                        this.text_input.update(ctx, |_, ctx| ctx.notify());
+                        this.publish(window, ctx);
+                        ctx.notify();
                     }))
                     .h(px(390.))
                     .w_full()
@@ -425,7 +425,7 @@ impl Render for SpikeScreen {
                         uniform_list(
                             "spike-rows",
                             ROW_COUNT,
-                            cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _window, cx| {
+                            ctx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _window, ctx| {
                                 let selected = this.model.selected_row();
                                 let activated = this.model.activated_row();
                                 range
@@ -450,12 +450,12 @@ impl Render for SpikeScreen {
                                             })
                                             .hover(|style| style.bg(rgb(0xe5e7eb)))
                                             .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                                window.focus(&this.list_focus, cx);
-                                                this.text_input.update(cx, |_, cx| cx.notify());
+                                            .on_click(ctx.listener(move |this, _event, window, ctx| {
+                                                window.focus(&this.list_focus, ctx);
+                                                this.text_input.update(ctx, |_, ctx| ctx.notify());
                                                 this.model.select_row(index);
-                                                this.publish(window, cx);
-                                                cx.notify();
+                                                this.publish(window, ctx);
+                                                ctx.notify();
                                             }))
                                             .child(row_label(index))
                                             .into_any_element()
@@ -492,9 +492,9 @@ impl Render for SpikeScreen {
                             .text_color(gpui::white())
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0x1d4ed8)))
-                            .on_click(cx.listener(|this, _event, window, cx| {
-                                window.focus(&this.reset_focus, cx);
-                                this.reset(window, cx);
+                            .on_click(ctx.listener(|this, _event, window, ctx| {
+                                window.focus(&this.reset_focus, ctx);
+                                this.reset(window, ctx);
                             }))
                             .child("Reset"),
                     )
@@ -523,22 +523,22 @@ pub fn render_desktop_screenshot(path: &str) -> Result<(), String> {
     use gpui::VisualTestAppContext;
 
     let platform = gpui_platform::current_platform(false);
-    let mut cx = VisualTestAppContext::new(platform);
-    cx.update(bind_spike_keys);
-    let window = cx
-        .open_offscreen_window_default(|window, cx| {
-            cx.new(|cx| SpikeScreen::new(window, cx, false, false))
+    let mut ctx = VisualTestAppContext::new(platform);
+    ctx.update(bind_spike_keys);
+    let window = ctx
+        .open_offscreen_window_default(|window, ctx| {
+            ctx.new(|ctx| SpikeScreen::new(window, ctx, false, false))
         })
         .map_err(|error| format!("failed to open visual offscreen window: {error:#}"))?;
     let handle: gpui::AnyWindowHandle = window.into();
 
-    cx.update_window(handle, |_, window, cx| {
+    ctx.update_window(handle, |_, window, ctx| {
         window.activate_window();
-        window.draw(cx).clear(cx);
+        window.draw(ctx).clear(ctx);
         let tab = gpui::Keystroke::parse("tab")
             .map_err(|_| "failed to parse tab keystroke".to_owned())?;
-        window.dispatch_keystroke(tab, cx);
-        window.draw(cx).clear(cx);
+        window.dispatch_keystroke(tab, ctx);
+        window.draw(ctx).clear(ctx);
         for character in "Привет, XFeat".chars() {
             let text = character.to_string();
             let keystroke = gpui::Keystroke {
@@ -546,9 +546,9 @@ pub fn render_desktop_screenshot(path: &str) -> Result<(), String> {
                 key: text.clone(),
                 key_char: Some(text),
             };
-            window.dispatch_keystroke(keystroke, cx);
+            window.dispatch_keystroke(keystroke, ctx);
         }
-        window.draw(cx).clear(cx);
+        window.draw(ctx).clear(ctx);
         Ok::<(), String>(())
     })
     .map_err(|error| format!("update window failed: {error:#}"))??;
@@ -561,7 +561,7 @@ pub fn render_desktop_screenshot(path: &str) -> Result<(), String> {
         ));
     }
 
-    let image = cx
+    let image = ctx
         .capture_screenshot(handle)
         .map_err(|error| format!("capture screenshot failed: {error:#}"))?;
     if let Some(parent) = std::path::Path::new(path).parent() {
@@ -588,8 +588,8 @@ pub(crate) mod test_support {
     use super::*;
     use gpui::TestAppContext;
 
-    pub(crate) fn open_spike_window(cx: &mut TestAppContext) -> gpui::WindowHandle<SpikeScreen> {
-        cx.update(bind_spike_keys);
-        cx.add_window(|window, cx| SpikeScreen::new(window, cx, false, false))
+    pub(crate) fn open_spike_window(ctx: &mut TestAppContext) -> gpui::WindowHandle<SpikeScreen> {
+        ctx.update(bind_spike_keys);
+        ctx.add_window(|window, ctx| SpikeScreen::new(window, ctx, false, false))
     }
 }

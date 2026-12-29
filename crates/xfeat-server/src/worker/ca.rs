@@ -319,14 +319,14 @@ mod tests {
         let node_key = KeyPair::generate()?;
         let params = CertificateParams::new(Vec::new())?;
         let csr = params.serialize_request(&node_key)?.pem()?;
-        let org = Uuid::now_v7();
+        let organization = Uuid::now_v7();
         let node = Uuid::now_v7();
-        let issued = ca.issue_node_certificate(&csr, org, node, "personal_local")?;
-        assert!(issued.spiffe_id.contains(&org.to_string()));
+        let issued = ca.issue_node_certificate(&csr, organization, node, "personal_local")?;
+        assert!(issued.spiffe_id.contains(&organization.to_string()));
         assert_eq!(issued.cert_fingerprint.len(), 64);
         let der = pem_parse(&issued.certificate_pem)?;
         let parsed = parse_node_certificate(&der)?;
-        assert_eq!(parsed.organization_id, org);
+        assert_eq!(parsed.organization_id, organization);
         assert_eq!(parsed.node_id, node);
         assert_eq!(parsed.scope, "personal_local");
         assert_eq!(parsed.fingerprint, issued.cert_fingerprint);

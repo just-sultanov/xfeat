@@ -288,10 +288,10 @@ impl RunScopedJwtKeyRing {
         };
         let header_json =
             serde_json::to_vec(&header).map_err(|error| RunJwtError::Crypto(error.to_string()))?;
-        let payload_json =
+        let payload =
             serde_json::to_vec(claims).map_err(|error| RunJwtError::Crypto(error.to_string()))?;
         let header_part = URL_SAFE_NO_PAD.encode(header_json);
-        let payload_part = URL_SAFE_NO_PAD.encode(payload_json);
+        let payload_part = URL_SAFE_NO_PAD.encode(payload);
         let signing_input = format!("{header_part}.{payload_part}");
         let signature = self.active.key.sign(signing_input.as_bytes());
         let signature_part = URL_SAFE_NO_PAD.encode(signature.to_bytes());

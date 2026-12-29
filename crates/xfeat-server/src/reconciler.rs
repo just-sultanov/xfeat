@@ -17,7 +17,7 @@ use xfeat_xtdb::{XtdbClient, XtdbTenantRouter};
 
 use crate::leader::LeaderFence;
 use crate::metrics::Metrics;
-use crate::projector::{OrgProjectionReport, Projector, ProjectorError};
+use crate::projector::{OrganizationProjectionReport, Projector, ProjectorError};
 
 pub const RECONCILER_INTERVAL: Duration = Duration::from_secs(600);
 pub const RECONCILER_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
@@ -62,7 +62,7 @@ pub struct WindowReconcileCheck {
 
 #[derive(Clone, Debug, Default)]
 pub struct ReconcilerReport {
-    pub replayed: Vec<OrgProjectionReport>,
+    pub replayed: Vec<OrganizationProjectionReport>,
     pub replay_errors: Vec<(Uuid, String)>,
     pub window_checks: Vec<WindowReconcileCheck>,
     pub errors: Vec<(Uuid, String)>,
@@ -90,7 +90,7 @@ struct OrganizationRow {
 }
 
 #[derive(Clone, Debug)]
-struct ProjectionOrgState {
+struct ProjectionOrganizationState {
     projects: HashSet<Uuid>,
     tasks: HashSet<Uuid>,
     runs: HashSet<Uuid>,
@@ -171,7 +171,7 @@ impl Reconciler {
     async fn load_projection_state(
         &self,
         organization_id: Uuid,
-    ) -> Result<ProjectionOrgState, ProjectorError> {
+    ) -> Result<ProjectionOrganizationState, ProjectorError> {
         let parsed_organization_id = Self::organization_id(organization_id)?;
         let mut tx = TenantTx::begin(
             &self.projector_pg,
@@ -199,7 +199,7 @@ impl Reconciler {
         .fetch_all(&mut *tx.connection())
         .await?;
         tx.commit().await?;
-        Ok(ProjectionOrgState {
+        Ok(ProjectionOrganizationState {
             projects: projects.into_iter().collect(),
             tasks: tasks.into_iter().collect(),
             runs: runs.into_iter().collect(),
@@ -248,7 +248,7 @@ impl Reconciler {
 
     async fn compare_touched_entities(
         client: &XtdbClient,
-        pg_state: &ProjectionOrgState,
+        pg_state: &ProjectionOrganizationState,
         touched: &HashMap<String, HashSet<Uuid>>,
     ) -> Result<(u64, u64, String, String, Vec<ReconcileMismatch>), ProjectorError> {
         let mut xtdb_all: HashMap<String, HashSet<Uuid>> = HashMap::new();
@@ -378,11 +378,11 @@ impl Reconciler {
 
         match self.projector.replay_degraded_organizations(fence).await {
             Ok(replayed) => {
-                for org_report in replayed {
-                    if org_report.replayed_dead_letter {
+                for organization_report in replayed {
+                    if organization_report.replayed_dead_letter {
                         self.metrics.inc_reconciler_replay();
                     }
-                    report.replayed.push(org_report);
+                    report.replayed.push(organization_report);
                 }
             }
             Err(error) => {
@@ -545,7 +545,7 @@ impl Reconciler {
             }
             .await;
             match result {
-                Ok(org_report) => report.organizations.push(org_report),
+                Ok(organization_report) => report.organizations.push(organization_report),
                 Err(error) => report.errors.push((organization.id, error.to_string())),
             }
         }

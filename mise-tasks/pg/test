@@ -2,8 +2,8 @@
 #MISE description="Run PostgreSQL 19 bootstrap, migrations and XF-16 schema/RLS/context/purge tests"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
 
 pg_image='pgvector/pgvector:1.0.0-pg19@sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837'
 container='xfeat-xf16-pg'
@@ -55,7 +55,7 @@ main() {
     -v xfeat_app_login_password="$app_password" \
     -v xfeat_projector_login_password="$projector_password" \
     -v xfeat_admin_login_password="$admin_password" \
-    < "$repo_root/crates/xfeat-pg/bootstrap.sql" >/dev/null
+    < "$repository_root/crates/xfeat-pg/bootstrap.sql" >/dev/null
 
   export XFEAT_PG_TEST_SUPERUSER_URL="postgres://xfeat:${superuser_password}@127.0.0.1:${port}/xfeat?sslmode=disable"
   export XFEAT_PG_TEST_OWNER_URL="postgres://xfeat_owner:${owner_password}@127.0.0.1:${port}/xfeat?sslmode=disable"
@@ -66,4 +66,4 @@ main() {
   mise exec -- cargo test --locked -p xfeat-pg --test pg19 -- --ignored --exact --nocapture
 }
 
-main "$@" 2>&1 | "$repo_root/mise-tasks/evidence/redact"
+main "$@" 2>&1 | "$repository_root/mise-tasks/evidence/redact"

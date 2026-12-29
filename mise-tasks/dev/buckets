@@ -2,8 +2,8 @@
 #MISE description="Create the xfeat-blobs, xfeat-xtdb and Object-Locked xfeat-audit-worm dev buckets"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
 
 dc() {
   fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"

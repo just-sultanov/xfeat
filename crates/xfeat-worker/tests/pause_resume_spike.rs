@@ -227,25 +227,25 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
             status, fencing_token, context_manifest_id, workspace_snapshot_s3_key, \
             workspace_snapshot_sha256, workspace_snapshot_size_bytes); \
          CREATE TABLE run_transitions (_id, organization_id, run_id, transition_id, \
-            from_status, to_status, resulting_fencing_token, response_json); \
+            from_status, to_status, resulting_fencing_token, response); \
          CREATE TABLE context_manifests (_id, organization_id, run_id, assigned_node_id, \
             snapshot_system_time, snapshot_tx_id, snapshot_valid_time, task_version, \
-            agent_profile_version, skill_bundles_pinned_json, skills_lock_sha256, \
+            agent_profile_version, skill_bundles_pinned, skills_lock_sha256, \
             agent_config_snapshot_s3_key, agent_config_sha256, required_isolation_tier, \
             selected_sandbox_runtime, sandbox_attestation_status, \
             effective_sandbox_policy_s3_key, sandbox_policy_sha256, \
-            workspace_repositories_json, sandbox_image_digest, memory_refs_json, \
+            workspace_repositories, sandbox_image_digest, memory_references, \
             secret_ids_bound, secret_names_bound, prompt_bundle_s3_key, \
             prompt_bundle_sha256, prompt_bundle_size_bytes); \
          CREATE TABLE context_manifest_events (_id, organization_id, run_id, \
-            context_manifest_id, event_kind, payload_json); \
+            context_manifest_id, event_kind, payload); \
          CREATE TABLE approvals (_id, organization_id, project_id, run_id, approval_kind, \
             target_resource_type, target_resource_id, status, created_at, expires_at, \
             decided_by_organization_member_id); \
          CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
-            event_type, actor_type, actor_id, payload_json, event_batch_id); \
+            event_type, actor_type, actor_id, payload, event_batch_id); \
          CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
-            resource_type, resource_id, decision, client_ip_hmac, metadata_json);",
+            resource_type, resource_id, decision, client_ip_hmac, metadata);",
     )
     .await?;
 
@@ -275,13 +275,13 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
          run_id: UUID '{run_id}', assigned_node_id: UUID '{node_a}', \
          snapshot_system_time: TIMESTAMP '2026-12-28T12:00:00Z', snapshot_tx_id: 0::BIGINT, \
          snapshot_valid_time: TIMESTAMP '2026-12-28T12:00:00Z', task_version: 1::BIGINT, \
-         agent_profile_version: 1::BIGINT, skill_bundles_pinned_json: '[]', skills_lock_sha256: '00', \
+         agent_profile_version: 1::BIGINT, skill_bundles_pinned: '[]', skills_lock_sha256: '00', \
          agent_config_snapshot_s3_key: 'organizations/{organization_id}/manifests/{run_id}/agent_config.json', \
          agent_config_sha256: '00', required_isolation_tier: 'userspace_kernel', \
          selected_sandbox_runtime: 'gvisor', sandbox_attestation_status: 'operator_managed', \
          effective_sandbox_policy_s3_key: 'organizations/{organization_id}/manifests/{run_id}/sandbox_policy.yaml', \
-         sandbox_policy_sha256: '00', workspace_repositories_json: '[]', \
-         sandbox_image_digest: 'sha256:0000', memory_refs_json: '[]', secret_ids_bound: '[]', \
+         sandbox_policy_sha256: '00', workspace_repositories: '[]', \
+         sandbox_image_digest: 'sha256:0000', memory_references: '[]', secret_ids_bound: '[]', \
          secret_names_bound: ['GIT_PAT'], \
          prompt_bundle_s3_key: 'organizations/{organization_id}/manifests/{run_id}/prompt.json', \
          prompt_bundle_sha256: '00', prompt_bundle_size_bytes: 1::BIGINT }}; {approval_record}"
@@ -343,7 +343,7 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
 fn synthetic_snapshot(session_id: &str, node: &str, turns: u32) -> SessionSnapshot {
     let mut snapshot = SessionSnapshot::default();
     snapshot.workspace_files.insert(
-        "repo/src/main.txt".to_string(),
+        "repository/src/main.txt".to_string(),
         format!("main file for session {session_id} on {node}\n").into_bytes(),
     );
     let mut transcript = String::new();
@@ -876,7 +876,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .context_manifest_event_id
         .ok_or_else(|| test_error("run_node_reassigned event was not recorded"))?;
     let event_sql = format!(
-        "SELECT CAST(event_kind AS VARCHAR) AS event_kind, CAST(payload_json AS VARCHAR) AS payload_json \
+        "SELECT CAST(event_kind AS VARCHAR) AS event_kind, CAST(payload AS VARCHAR) AS payload \
          FROM context_manifest_events WHERE _id = UUID '{event_id}'"
     );
     let event_rows = context.xtdb.query(&event_sql, &[]).await?;
@@ -884,7 +884,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .first()
         .ok_or_else(|| test_error("context_manifest_events row is missing"))?;
     let event_kind: String = event_row.try_get("event_kind")?;
-    let payload: String = event_row.try_get("payload_json")?;
+    let payload: String = event_row.try_get("payload")?;
     assert_eq!(event_kind, "run_node_reassigned");
     assert!(payload.contains(&context.node_a.to_string()));
     assert!(payload.contains(&context.node_b.to_string()));

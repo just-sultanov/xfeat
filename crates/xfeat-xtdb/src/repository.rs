@@ -49,7 +49,7 @@ pub struct DomainEventInput {
     pub event_type: String,
     pub actor_type: String,
     pub actor_id: Option<Uuid>,
-    pub payload_json: String,
+    pub payload: String,
 }
 
 impl DomainEventInput {
@@ -58,7 +58,7 @@ impl DomainEventInput {
         entity_id: Uuid,
         event_type: impl Into<String>,
         actor_organization_member_id: Uuid,
-        payload_json: impl Into<String>,
+        payload: impl Into<String>,
     ) -> Self {
         Self {
             entity_type: entity_type.into(),
@@ -66,7 +66,7 @@ impl DomainEventInput {
             event_type: event_type.into(),
             actor_type: "organization_member".to_string(),
             actor_id: Some(actor_organization_member_id),
-            payload_json: payload_json.into(),
+            payload: payload.into(),
         }
     }
 }
@@ -80,7 +80,7 @@ pub struct AuditEventInput {
     pub resource_id: Option<Uuid>,
     pub decision: String,
     pub client_ip_hmac: String,
-    pub metadata_json: String,
+    pub metadata: String,
 }
 
 impl AuditEventInput {
@@ -90,7 +90,7 @@ impl AuditEventInput {
         resource_type: impl Into<String>,
         resource_id: Uuid,
         client_ip_hmac: impl Into<String>,
-        metadata_json: impl Into<String>,
+        metadata: impl Into<String>,
     ) -> Self {
         Self {
             actor_type: "organization_member".to_string(),
@@ -100,7 +100,7 @@ impl AuditEventInput {
             resource_id: Some(resource_id),
             decision: "allow".to_string(),
             client_ip_hmac: client_ip_hmac.into(),
-            metadata_json: metadata_json.into(),
+            metadata: metadata.into(),
         }
     }
 }
@@ -115,7 +115,7 @@ pub struct IdempotencyRequest {
     pub result_entity_type: String,
     pub result_entity_id: Uuid,
     pub response_status: i32,
-    pub response_body_json: String,
+    pub response_body: String,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -147,7 +147,7 @@ impl IdempotencyRequest {
                 "idempotency request fields must not be empty".to_string(),
             ));
         }
-        validate_json("response_body_json", &self.response_body_json)
+        validate_json("response_body", &self.response_body)
     }
 }
 
@@ -168,7 +168,7 @@ pub fn idempotency_record_id(
         result_entity_type: String::new(),
         result_entity_id: Uuid::nil(),
         response_status: 0,
-        response_body_json: "{}".to_string(),
+        response_body: "{}".to_string(),
         expires_at: Utc::now(),
     };
     request.record_id(organization_id)
@@ -227,10 +227,10 @@ fn build_transaction(
         }
     }
     for event in domain_events {
-        validate_json("domain event payload_json", &event.payload_json)?;
+        validate_json("domain event payload", &event.payload)?;
         let event_id = Uuid::now_v7();
         sql.push_str(&format!(
-            "INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: {}, entity_id: {}, event_type: {}, actor_type: {}, actor_id: {}, payload_json: {}, event_batch_id: {} }}; ",
+            "INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: {}, entity_id: {}, event_type: {}, actor_type: {}, actor_id: {}, payload: {}, event_batch_id: {} }}; ",
             uuid_literal(event_id),
             uuid_literal(organization_id),
             sql_literal(&event.entity_type),
@@ -238,15 +238,15 @@ fn build_transaction(
             sql_literal(&event.event_type),
             sql_literal(&event.actor_type),
             optional_uuid_literal(event.actor_id),
-            sql_literal(&event.payload_json),
+            sql_literal(&event.payload),
             uuid_literal(event_batch_id),
         ));
     }
     for audit in audit_events {
-        validate_json("audit metadata_json", &audit.metadata_json)?;
+        validate_json("audit metadata", &audit.metadata)?;
         let audit_id = Uuid::now_v7();
         sql.push_str(&format!(
-            "INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: {}, actor_id: {}, action: {}, resource_type: {}, resource_id: {}, decision: {}, client_ip_hmac: {}, metadata_json: {} }}; ",
+            "INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: {}, actor_id: {}, action: {}, resource_type: {}, resource_id: {}, decision: {}, client_ip_hmac: {}, metadata: {} }}; ",
             uuid_literal(audit_id),
             uuid_literal(organization_id),
             sql_literal(&audit.actor_type),
@@ -256,7 +256,7 @@ fn build_transaction(
             optional_uuid_literal(audit.resource_id),
             sql_literal(&audit.decision),
             sql_literal(&audit.client_ip_hmac),
-            sql_literal(&audit.metadata_json),
+            sql_literal(&audit.metadata),
         ));
     }
     if let Some((record_id, idempotency)) = idempotency {
@@ -264,7 +264,7 @@ fn build_transaction(
             .expires_at
             .to_rfc3339_opts(SecondsFormat::Micros, true);
         sql.push_str(&format!(
-            "INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: {}, principal_id: {}, method: {}, path: {}, request_hash: {}, result_entity_type: {}, result_entity_id: {}, response_status: {}::BIGINT, response_body_json: {}, expires_at: TIMESTAMP {} }}; ",
+            "INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: {}, principal_id: {}, method: {}, path: {}, request_hash: {}, result_entity_type: {}, result_entity_id: {}, response_status: {}::BIGINT, response_body: {}, expires_at: TIMESTAMP {} }}; ",
             sql_literal(record_id),
             uuid_literal(organization_id),
             sql_literal(&idempotency.principal_id),
@@ -274,7 +274,7 @@ fn build_transaction(
             sql_literal(&idempotency.result_entity_type),
             uuid_literal(idempotency.result_entity_id),
             idempotency.response_status,
-            sql_literal(&idempotency.response_body_json),
+            sql_literal(&idempotency.response_body),
             sql_literal(&expires_at),
         ));
     }
@@ -319,11 +319,11 @@ pub enum DomainMutationOutcome {
     Committed {
         tx_id: i64,
         response_status: i32,
-        response_body_json: String,
+        response_body: String,
     },
     Replayed {
         response_status: i32,
-        response_body_json: String,
+        response_body: String,
     },
     Conflict409,
 }
@@ -348,7 +348,7 @@ pub async fn execute_domain_mutation(
             Ok(DomainMutationOutcome::Committed {
                 tx_id,
                 response_status: request.idempotency.response_status,
-                response_body_json: request.idempotency.response_body_json.clone(),
+                response_body: request.idempotency.response_body.clone(),
             })
         }
         Err(XtdbError::Postgres(error)) if is_assert_failed(&error) => {
@@ -356,7 +356,7 @@ pub async fn execute_domain_mutation(
                 .query(
                     "SELECT CAST(request_hash AS VARCHAR) AS request_hash, \
                      CAST(response_status AS BIGINT) AS response_status, \
-                     CAST(response_body_json AS VARCHAR) AS response_body_json \
+                     CAST(response_body AS VARCHAR) AS response_body \
                      FROM idempotency_records WHERE _id = $1::VARCHAR \
                      AND expires_at > CURRENT_TIMESTAMP",
                     &[&record_id],
@@ -370,10 +370,10 @@ pub async fn execute_domain_mutation(
                 return Ok(DomainMutationOutcome::Conflict409);
             }
             let response_status = row.try_get::<_, i64>("response_status")? as i32;
-            let response_body_json = first_string(row, "response_body_json")?;
+            let response_body = first_string(row, "response_body")?;
             Ok(DomainMutationOutcome::Replayed {
                 response_status,
-                response_body_json,
+                response_body,
             })
         }
         Err(error) => Err(error),
@@ -418,9 +418,9 @@ pub struct RunTransitionRequest {
     pub to_status: String,
     pub worker_fencing_token: i64,
     pub resulting_fencing_token: i64,
-    pub response_json: String,
+    pub response: String,
     pub domain_event_type: String,
-    pub payload_json: String,
+    pub payload: String,
     pub audit_action: String,
 }
 
@@ -431,7 +431,7 @@ pub struct RunTransitionOutcome {
     pub from_status: String,
     pub to_status: String,
     pub resulting_fencing_token: i64,
-    pub response_json: String,
+    pub response: String,
 }
 
 /// Records a run transition idempotently by `run_transitions._id =
@@ -450,13 +450,13 @@ pub async fn record_run_transition(
             from_status: existing.from_status,
             to_status: existing.to_status,
             resulting_fencing_token: existing.resulting_fencing_token,
-            response_json: existing.response_json,
+            response: existing.response,
         });
     }
     let body = format!(
         "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = {} AND fencing_token = {}::BIGINT), 'run transition fencing mismatch'; \
          UPDATE runs SET status = {}, fencing_token = {}::BIGINT WHERE _id = {}; \
-         INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: {}, to_status: {}, resulting_fencing_token: {}::BIGINT, response_json: {} }};",
+         INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: {}, to_status: {}, resulting_fencing_token: {}::BIGINT, response: {} }};",
         uuid_literal(request.run_id),
         sql_literal(&request.expected_from_status),
         request.worker_fencing_token,
@@ -470,14 +470,14 @@ pub async fn record_run_transition(
         sql_literal(&request.expected_from_status),
         sql_literal(&request.to_status),
         request.resulting_fencing_token,
-        sql_literal(&request.response_json),
+        sql_literal(&request.response),
     );
     let domain_events = vec![DomainEventInput::for_organization_member(
         "run",
         request.run_id,
         request.domain_event_type.clone(),
         request.actor_organization_member_id,
-        request.payload_json.clone(),
+        request.payload.clone(),
     )];
     let audit_events = vec![AuditEventInput::allow(
         request.actor_organization_member_id,
@@ -485,7 +485,7 @@ pub async fn record_run_transition(
         "run",
         request.run_id,
         request.client_ip_hmac.clone(),
-        request.payload_json.clone(),
+        request.payload.clone(),
     )];
     let pieces = build_transaction(
         request.organization_id,
@@ -503,7 +503,7 @@ pub async fn record_run_transition(
                 from_status: request.expected_from_status.clone(),
                 to_status: request.to_status.clone(),
                 resulting_fencing_token: request.resulting_fencing_token,
-                response_json: request.response_json.clone(),
+                response: request.response.clone(),
             })
         }
         Err(XtdbError::Postgres(error)) if is_assert_failed(&error) => {
@@ -514,7 +514,7 @@ pub async fn record_run_transition(
                     from_status: existing.from_status,
                     to_status: existing.to_status,
                     resulting_fencing_token: existing.resulting_fencing_token,
-                    response_json: existing.response_json,
+                    response: existing.response,
                 });
             }
             Err(XtdbError::AssertConflict(xtdb_error_message(&error)))
@@ -527,7 +527,7 @@ struct StoredTransition {
     from_status: String,
     to_status: String,
     resulting_fencing_token: i64,
-    response_json: String,
+    response: String,
 }
 
 async fn lookup_run_transition(
@@ -539,7 +539,7 @@ async fn lookup_run_transition(
             "SELECT CAST(from_status AS VARCHAR) AS from_status, \
              CAST(to_status AS VARCHAR) AS to_status, \
              CAST(resulting_fencing_token AS BIGINT) AS resulting_fencing_token, \
-             CAST(response_json AS VARCHAR) AS response_json \
+             CAST(response AS VARCHAR) AS response \
              FROM run_transitions WHERE _id = $1::VARCHAR",
             &[&journal_id],
         )
@@ -551,7 +551,7 @@ async fn lookup_run_transition(
         from_status: first_string(row, "from_status")?,
         to_status: first_string(row, "to_status")?,
         resulting_fencing_token: row.try_get::<_, i64>("resulting_fencing_token")?,
-        response_json: first_string(row, "response_json")?,
+        response: first_string(row, "response")?,
     }))
 }
 
@@ -710,14 +710,14 @@ pub async fn add_task_dependency(
             uuid_literal(request.blocked_by_task_id),
             sql_literal(&scope_id),
         );
-        let payload_json = serde_json::json!({
+        let payload = serde_json::json!({
             "project_id": request.project_id.to_string(),
             "task_id": request.task_id.to_string(),
             "blocked_by_task_id": request.blocked_by_task_id.to_string(),
             "resulting_version": version + 1,
         })
         .to_string();
-        let metadata_json = serde_json::json!({
+        let metadata = serde_json::json!({
             "project_id": request.project_id.to_string(),
             "blocked_by_task_id": request.blocked_by_task_id.to_string(),
         })
@@ -727,7 +727,7 @@ pub async fn add_task_dependency(
             request.task_id,
             "task.dependency_added",
             request.actor_organization_member_id,
-            payload_json.clone(),
+            payload.clone(),
         )];
         let audit_events = vec![AuditEventInput::allow(
             request.actor_organization_member_id,
@@ -735,7 +735,7 @@ pub async fn add_task_dependency(
             "task",
             request.task_id,
             request.client_ip_hmac.clone(),
-            metadata_json,
+            metadata,
         )];
         let pieces = build_transaction(
             request.organization_id,
@@ -854,14 +854,14 @@ pub async fn add_task_dependency_idempotent(
             uuid_literal(request.blocked_by_task_id),
             sql_literal(&scope_id),
         );
-        let payload_json = serde_json::json!({
+        let payload = serde_json::json!({
             "project_id": request.project_id.to_string(),
             "task_id": request.task_id.to_string(),
             "blocked_by_task_id": request.blocked_by_task_id.to_string(),
             "resulting_version": version + 1,
         })
         .to_string();
-        let metadata_json = serde_json::json!({
+        let metadata = serde_json::json!({
             "project_id": request.project_id.to_string(),
             "blocked_by_task_id": request.blocked_by_task_id.to_string(),
         })
@@ -871,7 +871,7 @@ pub async fn add_task_dependency_idempotent(
             request.task_id,
             "task.dependency_added",
             request.actor_organization_member_id,
-            payload_json,
+            payload,
         )];
         let audit_events = vec![AuditEventInput::allow(
             request.actor_organization_member_id,
@@ -879,7 +879,7 @@ pub async fn add_task_dependency_idempotent(
             "task",
             request.task_id,
             request.client_ip_hmac.clone(),
-            metadata_json,
+            metadata,
         )];
         let record_id = idempotency.record_id(request.organization_id);
         let pieces = build_transaction(
@@ -970,14 +970,14 @@ pub async fn remove_task_dependency(
             sql_literal(&edge_id),
             sql_literal(&scope_id),
         );
-        let payload_json = serde_json::json!({
+        let payload = serde_json::json!({
             "project_id": request.project_id.to_string(),
             "task_id": request.task_id.to_string(),
             "blocked_by_task_id": request.blocked_by_task_id.to_string(),
             "resulting_version": version + 1,
         })
         .to_string();
-        let metadata_json = serde_json::json!({
+        let metadata = serde_json::json!({
             "project_id": request.project_id.to_string(),
             "blocked_by_task_id": request.blocked_by_task_id.to_string(),
         })
@@ -987,7 +987,7 @@ pub async fn remove_task_dependency(
             request.task_id,
             "task.dependency_removed",
             request.actor_organization_member_id,
-            payload_json,
+            payload,
         )];
         let audit_events = vec![AuditEventInput::allow(
             request.actor_organization_member_id,
@@ -995,7 +995,7 @@ pub async fn remove_task_dependency(
             "task",
             request.task_id,
             request.client_ip_hmac.clone(),
-            metadata_json,
+            metadata,
         )];
         let pieces = build_transaction(
             request.organization_id,
@@ -1091,14 +1091,14 @@ pub async fn remove_task_dependency_idempotent(
             sql_literal(&edge_id),
             sql_literal(&scope_id),
         );
-        let payload_json = serde_json::json!({
+        let payload = serde_json::json!({
             "project_id": request.project_id.to_string(),
             "task_id": request.task_id.to_string(),
             "blocked_by_task_id": request.blocked_by_task_id.to_string(),
             "resulting_version": version + 1,
         })
         .to_string();
-        let metadata_json = serde_json::json!({
+        let metadata = serde_json::json!({
             "project_id": request.project_id.to_string(),
             "blocked_by_task_id": request.blocked_by_task_id.to_string(),
         })
@@ -1108,7 +1108,7 @@ pub async fn remove_task_dependency_idempotent(
             request.task_id,
             "task.dependency_removed",
             request.actor_organization_member_id,
-            payload_json,
+            payload,
         )];
         let audit_events = vec![AuditEventInput::allow(
             request.actor_organization_member_id,
@@ -1116,7 +1116,7 @@ pub async fn remove_task_dependency_idempotent(
             "task",
             request.task_id,
             request.client_ip_hmac.clone(),
-            metadata_json,
+            metadata,
         )];
         let record_id = idempotency.record_id(request.organization_id);
         let pieces = build_transaction(
@@ -1166,7 +1166,7 @@ pub async fn lookup_idempotency_record(
         .query(
             "SELECT CAST(request_hash AS VARCHAR) AS request_hash, \
              CAST(response_status AS BIGINT) AS response_status, \
-             CAST(response_body_json AS VARCHAR) AS response_body_json \
+             CAST(response_body AS VARCHAR) AS response_body \
              FROM idempotency_records WHERE _id = $1::VARCHAR AND expires_at > CURRENT_TIMESTAMP",
             &[&record_id],
         )
@@ -1177,6 +1177,6 @@ pub async fn lookup_idempotency_record(
     Ok(Some((
         first_string(row, "request_hash")?,
         row.try_get::<_, i64>("response_status")? as i32,
-        first_string(row, "response_body_json")?,
+        first_string(row, "response_body")?,
     )))
 }

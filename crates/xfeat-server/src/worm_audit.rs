@@ -219,7 +219,7 @@ pub struct AuditChainEvent {
     pub resource_id: Option<String>,
     pub decision: String,
     pub client_ip_hmac: String,
-    pub metadata_json: String,
+    pub metadata: String,
     pub recorded_system_from: String,
 }
 
@@ -621,7 +621,7 @@ struct AuditRow {
     resource_id: Option<String>,
     decision: String,
     client_ip_hmac: String,
-    metadata_json: String,
+    metadata: String,
     recorded_system_from: String,
 }
 
@@ -964,7 +964,7 @@ fn chunk_rows_to_chain(
             resource_id: row.resource_id.clone(),
             decision: row.decision.clone(),
             client_ip_hmac: row.client_ip_hmac.clone(),
-            metadata_json: row.metadata_json.clone(),
+            metadata: row.metadata.clone(),
             recorded_system_from: row.recorded_system_from.clone(),
         };
         let event_hash = compute_event_hash(&prev_hash, &event)?;
@@ -994,7 +994,7 @@ async fn read_audit_rows(
              CAST(a.resource_id AS VARCHAR) AS resource_id, \
              CAST(a.decision AS VARCHAR) AS decision, \
              CAST(a.client_ip_hmac AS VARCHAR) AS client_ip_hmac, \
-             CAST(a.metadata_json AS VARCHAR) AS metadata_json, \
+             CAST(a.metadata AS VARCHAR) AS metadata, \
              CAST(a._system_from AS VARCHAR) AS recorded_system_from \
              FROM audit_events a JOIN xt.txs t ON a._system_from = t.system_time \
              ORDER BY tx_id ASC, event_id ASC",
@@ -1055,7 +1055,7 @@ async fn read_audit_rows(
             resource_id: resource_id.map(|value| value.to_string()),
             decision: string_column("decision")?,
             client_ip_hmac: string_column("client_ip_hmac")?,
-            metadata_json: string_column("metadata_json")?,
+            metadata: string_column("metadata")?,
             recorded_system_from: string_column("recorded_system_from")?,
         });
     }
@@ -1090,7 +1090,7 @@ mod tests {
                 resource_id: Some(Uuid::from_u128(4).to_string()),
                 decision: "allow".to_string(),
                 client_ip_hmac: "hmac-sha256:test".to_string(),
-                metadata_json: "{\"status\":\"ready\"}".to_string(),
+                metadata: "{\"status\":\"ready\"}".to_string(),
                 recorded_system_from: "2026-12-28 12:00:00Z".to_string(),
             },
             prev_hash: AUDIT_GENESIS_HASH.to_string(),

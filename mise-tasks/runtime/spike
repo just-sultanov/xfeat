@@ -2,11 +2,11 @@
 #MISE description="Run the XF-8 agent session pause/resume on another node spike"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-redact="$repo_root/mise-tasks/evidence/redact"
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
 
 main() {
-cd "$repo_root"
+cd "$repository_root"
 
 if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
   echo "runtime:spike: XF-8 requires Linux x86_64" >&2
@@ -35,7 +35,7 @@ s3_container='xfeat-xf8-s3'
 pg_container='xfeat-xf8-pg'
 xtdb_container='xfeat-xf8-xtdb'
 
-workdir="$repo_root/target/xf8-spike"
+workdir="$repository_root/target/xf8-spike"
 cache="$workdir/cache"
 mkdir -p "$cache" "$workdir/bin"
 
@@ -200,7 +200,7 @@ docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$tmp_
 
 docker run -d --name "$xtdb_container" --network "$network" --network-alias xtdb \
   -p 127.0.0.1:35436:5432 -p 127.0.0.1:38081:8080 \
-  -v "$repo_root/crates/xfeat-worker/tests/fixtures/xtdb-xf8.yaml:/config/config.yaml:ro" \
+  -v "$repository_root/crates/xfeat-worker/tests/fixtures/xtdb-xf8.yaml:/config/config.yaml:ro" \
   "$xtdb_image" -f /config/config.yaml >/dev/null
 wait_xtdb
 

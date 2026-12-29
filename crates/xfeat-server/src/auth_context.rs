@@ -27,8 +27,8 @@ const USER_SCOPED_CONTEXT_ORGANIZATION: &str = "01900000-0000-7000-8000-00000000
 pub enum OrganizationRole {
     OrganizationOwner,
     OrganizationAdmin,
-    Member,
-    Auditor,
+    OrganizationMember,
+    OrganizationAuditor,
 }
 
 impl OrganizationRole {
@@ -36,8 +36,8 @@ impl OrganizationRole {
         match value {
             "organization_owner" => Some(Self::OrganizationOwner),
             "organization_admin" => Some(Self::OrganizationAdmin),
-            "member" => Some(Self::Member),
-            "auditor" => Some(Self::Auditor),
+            "organization_member" => Some(Self::OrganizationMember),
+            "organization_auditor" => Some(Self::OrganizationAuditor),
             _ => None,
         }
     }
@@ -46,8 +46,8 @@ impl OrganizationRole {
         match self {
             Self::OrganizationOwner => "organization_owner",
             Self::OrganizationAdmin => "organization_admin",
-            Self::Member => "member",
-            Self::Auditor => "auditor",
+            Self::OrganizationMember => "organization_member",
+            Self::OrganizationAuditor => "organization_auditor",
         }
     }
 
@@ -60,13 +60,13 @@ impl OrganizationRole {
     }
 
     pub const fn is_read_only(self) -> bool {
-        matches!(self, Self::Auditor)
+        matches!(self, Self::OrganizationAuditor)
     }
 
     pub const fn has_full_project_access(self) -> bool {
         matches!(
             self,
-            Self::OrganizationOwner | Self::OrganizationAdmin | Self::Auditor
+            Self::OrganizationOwner | Self::OrganizationAdmin | Self::OrganizationAuditor
         )
     }
 }
@@ -74,16 +74,16 @@ impl OrganizationRole {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectRole {
-    Viewer,
-    Member,
+    ProjectViewer,
+    ProjectMember,
     ProjectAdmin,
 }
 
 impl ProjectRole {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "viewer" => Some(Self::Viewer),
-            "member" => Some(Self::Member),
+            "project_viewer" => Some(Self::ProjectViewer),
+            "project_member" => Some(Self::ProjectMember),
             "project_admin" => Some(Self::ProjectAdmin),
             _ => None,
         }
@@ -91,8 +91,8 @@ impl ProjectRole {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Viewer => "viewer",
-            Self::Member => "member",
+            Self::ProjectViewer => "project_viewer",
+            Self::ProjectMember => "project_member",
             Self::ProjectAdmin => "project_admin",
         }
     }
@@ -168,11 +168,11 @@ impl AuthContext {
             project_roles.insert(project_id, parsed);
         }
 
-        let policy_json: Option<serde_json::Value> =
-            sqlx::query_scalar("SELECT policy_json FROM get_organization_summary()")
+        let policy: Option<serde_json::Value> =
+            sqlx::query_scalar("SELECT policy FROM get_organization_summary()")
                 .fetch_optional(&mut *connection)
                 .await?;
-        let allow_self_approval = policy_json
+        let allow_self_approval = policy
             .as_ref()
             .and_then(|policy| policy.get("allow_self_approval"))
             .and_then(serde_json::Value::as_bool)
@@ -192,7 +192,7 @@ impl AuthContext {
         if self.organization_role.is_read_only() {
             return Err(AuthError::forbidden(
                 "AUDITOR_READ_ONLY",
-                "auditor role is strictly read-only",
+                "organization_auditor role is strictly read-only",
             ));
         }
         Ok(())
@@ -273,8 +273,8 @@ impl AuthContext {
         ) {
             return Some(ProjectRole::ProjectAdmin);
         }
-        if self.organization_role == OrganizationRole::Auditor {
-            return Some(ProjectRole::Viewer);
+        if self.organization_role == OrganizationRole::OrganizationAuditor {
+            return Some(ProjectRole::ProjectViewer);
         }
         self.project_roles.get(&project_id).copied()
     }
@@ -283,7 +283,7 @@ impl AuthContext {
         if self.organization_role.is_admin_or_owner() {
             return true;
         }
-        self.organization_role == OrganizationRole::Member
+        self.organization_role == OrganizationRole::OrganizationMember
             && self.project_roles.get(&project_id) == Some(&ProjectRole::ProjectAdmin)
     }
 
@@ -309,15 +309,15 @@ impl AuthContext {
     }
 
     /// `run:create` and `run:replay` are allowed for `organization_owner`,
-    /// `organization_admin`, `project_admin` and `member`; `auditor` and
-    /// `viewer` are strictly read-only.
+    /// `organization_admin`, `project_admin` and `project_member`;
+    /// `organization_auditor` and `project_viewer` are strictly read-only.
     pub fn can_replay_run(&self, project_id: Uuid) -> bool {
         match self.organization_role {
             OrganizationRole::OrganizationOwner | OrganizationRole::OrganizationAdmin => true,
-            OrganizationRole::Auditor => false,
-            OrganizationRole::Member => matches!(
+            OrganizationRole::OrganizationAuditor => false,
+            OrganizationRole::OrganizationMember => matches!(
                 self.project_roles.get(&project_id),
-                Some(ProjectRole::ProjectAdmin | ProjectRole::Member)
+                Some(ProjectRole::ProjectAdmin | ProjectRole::ProjectMember)
             ),
         }
     }
@@ -405,7 +405,7 @@ pub async fn resolve_project_organization(
             tx.rollback().await?;
             continue;
         }
-        if entry.role == OrganizationRole::Member {
+        if entry.role == OrganizationRole::OrganizationMember {
             let has_role: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM organization_membership_projects \
                  WHERE organization_id = $1::UUID AND user_id = $2::UUID AND project_id = $3::UUID)",
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn auditor_is_strictly_read_only_including_replay() -> Result<(), AuthError> {
-        let auditor = context(OrganizationRole::Auditor, &[])?;
+        let auditor = context(OrganizationRole::OrganizationAuditor, &[])?;
         assert!(auditor.require_not_auditor().is_err());
         assert!(auditor.require_organization_admin().is_err());
         assert!(!auditor.can_replay_run(Uuid::nil()));
@@ -496,17 +496,23 @@ mod tests {
     #[test]
     fn project_lattice_default_denies_members() -> Result<(), AuthError> {
         let project = Uuid::nil();
-        let member = context(OrganizationRole::Member, &[(project, ProjectRole::Member)])?;
+        let member = context(
+            OrganizationRole::OrganizationMember,
+            &[(project, ProjectRole::ProjectMember)],
+        )?;
         assert!(member.can_read_project(project));
         assert!(!member.can_manage_project(project));
         assert!(member.can_replay_run(project));
 
-        let viewer = context(OrganizationRole::Member, &[(project, ProjectRole::Viewer)])?;
+        let viewer = context(
+            OrganizationRole::OrganizationMember,
+            &[(project, ProjectRole::ProjectViewer)],
+        )?;
         assert!(viewer.can_read_project(project));
         assert!(!viewer.can_manage_project(project));
         assert!(!viewer.can_replay_run(project));
 
-        let no_roles = context(OrganizationRole::Member, &[])?;
+        let no_roles = context(OrganizationRole::OrganizationMember, &[])?;
         assert!(!no_roles.can_read_project(project));
         assert!(!no_roles.can_manage_project(project));
 
@@ -515,7 +521,7 @@ mod tests {
         assert!(admin.require_can_manage_project(project).is_ok());
         assert!(
             admin
-                .require_can_manage_membership_role(None, OrganizationRole::Member)
+                .require_can_manage_membership_role(None, OrganizationRole::OrganizationMember)
                 .is_ok()
         );
         assert!(

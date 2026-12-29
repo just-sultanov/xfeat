@@ -1,6 +1,6 @@
 # ADR-0017: Uniform style of full names without abbreviations
 
-- Status: Accepted
+- Status: Amended by ADR-0020
 - Date: 2026-12-26
 - Deciders: XFeat architecture (initial baseline)
 

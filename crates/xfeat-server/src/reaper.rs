@@ -107,7 +107,7 @@ struct OrganizationRow {
     id: Uuid,
     xtdb_cluster_id: String,
     xtdb_database_name: String,
-    policy_json: Value,
+    policy: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -179,7 +179,7 @@ impl LeaseReaper {
 
     async fn load_organizations(&self) -> Result<Vec<OrganizationRow>, ReaperError> {
         let rows = sqlx::query(
-            "SELECT id, xtdb_cluster_id, xtdb_database_name, policy_json \
+            "SELECT id, xtdb_cluster_id, xtdb_database_name, policy \
              FROM organizations WHERE provisioning_status IN ('active', 'purging') ORDER BY id",
         )
         .fetch_all(&self.projector_pg)
@@ -190,16 +190,16 @@ impl LeaseReaper {
                 id: row.try_get("id")?,
                 xtdb_cluster_id: row.try_get("xtdb_cluster_id")?,
                 xtdb_database_name: row.try_get("xtdb_database_name")?,
-                policy_json: row
-                    .try_get::<Value, _>("policy_json")
+                policy: row
+                    .try_get::<Value, _>("policy")
                     .unwrap_or_else(|_| Value::Null),
             });
         }
         Ok(organizations)
     }
 
-    fn human_wait_timeout_seconds(policy_json: &Value) -> u64 {
-        policy_json
+    fn human_wait_timeout_seconds(policy: &Value) -> u64 {
+        policy
             .get("sandbox_policy")
             .and_then(|policy| policy.get("resources"))
             .and_then(|resources| resources.get("human_wait_timeout_sec"))
@@ -309,7 +309,7 @@ impl LeaseReaper {
         let rows = client
             .query(
                 "SELECT CAST(event_type AS VARCHAR) AS event_type, \
-                 CAST(payload_json AS VARCHAR) AS payload_json \
+                 CAST(payload AS VARCHAR) AS payload \
                  FROM domain_events \
                  WHERE entity_type = 'run' AND entity_id = $1::UUID \
                  ORDER BY _system_from DESC, _id DESC LIMIT 1",
@@ -320,7 +320,7 @@ impl LeaseReaper {
             return Ok(None);
         };
         let event_type: String = row.try_get("event_type")?;
-        let payload_text: String = row.try_get("payload_json").unwrap_or_else(|_| "{}".into());
+        let payload_text: String = row.try_get("payload").unwrap_or_else(|_| "{}".into());
         let payload = serde_json::from_str::<Value>(&payload_text).unwrap_or(Value::Null);
         Ok(Some((event_type, payload)))
     }
@@ -414,7 +414,7 @@ impl LeaseReaper {
             false,
             false,
         );
-        let response_json = json!({
+        let response = json!({
             "status": "queued",
             "fencing_token": new_token,
         })
@@ -422,14 +422,14 @@ impl LeaseReaper {
         let domain_sql = format!(
             "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {run} AND status = 'queued' AND fencing_token = {prev}::BIGINT), 'claim expired fencing mismatch'; \
              UPDATE runs SET fencing_token = {new}::BIGINT WHERE _id = {run}; \
-             INSERT INTO run_transitions RECORDS {{ _id: '{journal}', organization_id: {org}, run_id: {run}, transition_id: '{transition}', from_status: 'queued', to_status: 'queued', resulting_fencing_token: {new}::BIGINT, response_json: '{response}' }};",
+             INSERT INTO run_transitions RECORDS {{ _id: '{journal}', organization_id: {organization}, run_id: {run}, transition_id: '{transition}', from_status: 'queued', to_status: 'queued', resulting_fencing_token: {new}::BIGINT, response: '{response}' }};",
             run = uuid_literal(run_id),
             prev = previous_token,
             new = new_token,
             journal = journal_id.replace('\'', "''"),
-            org = uuid_literal(organization_id),
+            organization = uuid_literal(organization_id),
             transition = transition_id,
-            response = response_json.replace('\'', "''"),
+            response = response.replace('\'', "''"),
         );
         let events = vec![DomainEventInput {
             entity_type: "run".into(),
@@ -437,7 +437,7 @@ impl LeaseReaper {
             event_type: "run.claim_expired".into(),
             actor_type: REAPER_ACTOR.into(),
             actor_id: None,
-            payload_json: payload.clone(),
+            payload: payload.clone(),
         }];
         let audits = vec![AuditEventInput {
             actor_type: REAPER_ACTOR.into(),
@@ -447,7 +447,7 @@ impl LeaseReaper {
             resource_id: Some(run_id),
             decision: "allow".into(),
             client_ip_hmac: REAPER_IP_HMAC.into(),
-            metadata_json: payload,
+            metadata: payload,
         }];
         xfeat_xtdb::execute_domain_operation(
             client,
@@ -496,7 +496,7 @@ impl LeaseReaper {
             false,
             attempt_incremented,
         );
-        let response_json = json!({
+        let response = json!({
             "status": to_status,
             "fencing_token": new_token,
         })
@@ -517,15 +517,15 @@ impl LeaseReaper {
             ));
         }
         domain_sql.push_str(&format!(
-            "INSERT INTO run_transitions RECORDS {{ _id: '{journal}', organization_id: {org}, run_id: {run}, transition_id: '{transition}', from_status: '{from}', to_status: '{to}', resulting_fencing_token: {new}::BIGINT, response_json: '{response}' }};",
+            "INSERT INTO run_transitions RECORDS {{ _id: '{journal}', organization_id: {organization}, run_id: {run}, transition_id: '{transition}', from_status: '{from}', to_status: '{to}', resulting_fencing_token: {new}::BIGINT, response: '{response}' }};",
             journal = journal_id.replace('\'', "''"),
-            org = uuid_literal(organization_id),
+            organization = uuid_literal(organization_id),
             run = uuid_literal(run_id),
             transition = transition_id,
             from = previous_status.replace('\'', "''"),
             to = to_status.replace('\'', "''"),
             new = new_token,
-            response = response_json.replace('\'', "''"),
+            response = response.replace('\'', "''"),
         ));
         let event_type = match to_status {
             "queued" => "run.requeued".to_string(),
@@ -539,7 +539,7 @@ impl LeaseReaper {
             event_type,
             actor_type: REAPER_ACTOR.into(),
             actor_id: None,
-            payload_json: payload.clone(),
+            payload: payload.clone(),
         }];
         if task_failed {
             events.push(DomainEventInput {
@@ -548,7 +548,7 @@ impl LeaseReaper {
                 event_type: "task.failed".into(),
                 actor_type: REAPER_ACTOR.into(),
                 actor_id: None,
-                payload_json: payload.clone(),
+                payload: payload.clone(),
             });
         }
         let audits = vec![AuditEventInput {
@@ -559,7 +559,7 @@ impl LeaseReaper {
             resource_id: Some(run_id),
             decision: "allow".into(),
             client_ip_hmac: REAPER_IP_HMAC.into(),
-            metadata_json: payload,
+            metadata: payload,
         }];
         xfeat_xtdb::execute_domain_operation(
             client,
@@ -600,7 +600,7 @@ impl LeaseReaper {
             false,
             false,
         );
-        let response_json = json!({
+        let response = json!({
             "status": "timed_out",
             "fencing_token": new_token,
         })
@@ -610,15 +610,15 @@ impl LeaseReaper {
              UPDATE approvals SET status = 'expired' WHERE run_id = {run} AND status = 'pending'; \
              UPDATE runs SET status = 'timed_out', fencing_token = {new}::BIGINT WHERE _id = {run}; \
              UPDATE tasks SET status = 'failed' WHERE _id = {task}; \
-             INSERT INTO run_transitions RECORDS {{ _id: '{journal}', organization_id: {org}, run_id: {run}, transition_id: '{transition}', from_status: 'waiting_human', to_status: 'timed_out', resulting_fencing_token: {new}::BIGINT, response_json: '{response}' }};",
+             INSERT INTO run_transitions RECORDS {{ _id: '{journal}', organization_id: {organization}, run_id: {run}, transition_id: '{transition}', from_status: 'waiting_human', to_status: 'timed_out', resulting_fencing_token: {new}::BIGINT, response: '{response}' }};",
             run = uuid_literal(run_id),
             prev = state.fencing_token,
             new = new_token,
             task = uuid_literal(state.task_id),
             journal = journal_id.replace('\'', "''"),
-            org = uuid_literal(organization_id),
+            organization = uuid_literal(organization_id),
             transition = transition_id,
-            response = response_json.replace('\'', "''"),
+            response = response.replace('\'', "''"),
         );
         let mut events = vec![
             DomainEventInput {
@@ -627,7 +627,7 @@ impl LeaseReaper {
                 event_type: "run.timed_out".into(),
                 actor_type: REAPER_ACTOR.into(),
                 actor_id: None,
-                payload_json: payload.clone(),
+                payload: payload.clone(),
             },
             DomainEventInput {
                 entity_type: "task".into(),
@@ -635,7 +635,7 @@ impl LeaseReaper {
                 event_type: "task.failed".into(),
                 actor_type: REAPER_ACTOR.into(),
                 actor_id: None,
-                payload_json: payload.clone(),
+                payload: payload.clone(),
             },
         ];
         for approval_id in pending_ids {
@@ -645,7 +645,7 @@ impl LeaseReaper {
                 event_type: "approval.expired".into(),
                 actor_type: REAPER_ACTOR.into(),
                 actor_id: None,
-                payload_json: payload.clone(),
+                payload: payload.clone(),
             });
         }
         let audits = vec![AuditEventInput {
@@ -656,7 +656,7 @@ impl LeaseReaper {
             resource_id: Some(run_id),
             decision: "allow".into(),
             client_ip_hmac: REAPER_IP_HMAC.into(),
-            metadata_json: payload,
+            metadata: payload,
         }];
         match xfeat_xtdb::execute_domain_operation(
             client,
@@ -754,7 +754,7 @@ impl LeaseReaper {
         let Some(state) = Self::fetch_run_state(client, row.run_id).await? else {
             return Ok(());
         };
-        let timeout = Self::human_wait_timeout_seconds(&organization.policy_json);
+        let timeout = Self::human_wait_timeout_seconds(&organization.policy);
         match state.status.as_str() {
             "queued" => {
                 if row.queue_status == "claiming" && !row.claim_expired {

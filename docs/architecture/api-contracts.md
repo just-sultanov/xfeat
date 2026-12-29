@@ -49,24 +49,24 @@ xfeat/
 **REST API (`xfeat-server`, prefix `/v1`):**
 
 - `GET /v1/auth/login`, `GET /v1/auth/callback`, `POST /v1/auth/refresh`, `POST /v1/auth/logout`, `GET /v1/auth/session`, `POST /v1/auth/local/bootstrap`, `POST /v1/auth/local/login`, `POST /v1/auth/local/accept-invitation`, `POST /v1/auth/local/password`, `POST/GET/DELETE /v1/auth/device-tokens`, `POST /v1/ws-tickets` (Web BFF OIDC + built-in `local` sign-in for the single server + CSRF + one-time WS ticket)
-- `POST/GET/PATCH /v1/organizations`, `POST/GET /v1/organizations/{id}/children`, `PATCH /v1/organizations/{id}/policy-floor` (bootstrap, child organizations and the top-level policy floor)
-- `POST/GET/DELETE /v1/organizations/{id}/invitations`, `POST /v1/invitations/{token}/accept` (organization onboarding and invitations)
-- `POST/GET/PATCH/DELETE /v1/organizations/{id}/memberships`, `POST/GET/PATCH/DELETE /v1/projects/{id}/memberships`, `GET/PATCH /v1/me/profile`, `POST/GET/DELETE /v1/agent-grants` (IAM management, project roles and agent grants)
-- `POST/GET/PATCH/DELETE /v1/projects`, `GET /v1/projects/{id}/effective-policy` (project lifecycle and `SandboxPolicy`)
-- `POST/GET/PATCH /v1/tasks`, `POST /v1/tasks/{id}/dependencies`, `DELETE /v1/tasks/{id}/dependencies/{dep_id}`
-- `POST/GET /v1/tasks/{id}/runs`, `GET /v1/runs`, `GET /v1/runs/{id}`, `POST /v1/runs/{id}/cancel`, `POST /v1/runs/{id}/replay`
-- `GET /v1/runs/{id}/manifest`, `GET /v1/runs/{id}/manifest-events`, `GET /v1/runs/{id}/context-diff`, `GET /v1/runs/{id}/pty-recording`
-- `POST /v1/runs/{id}/delegations`, `POST /v1/runs/{id}/repository-access-requests`, `POST /v1/runs/{id}/surfaces` (proxying of the worker's local MCP to the Control Plane with validation of the Run-Scoped JWT and `fencing_token`)
-- `GET /v1/approvals`, `POST /v1/approvals/{id}/decide` (trusted server-side approvals)
-- `POST/GET/PATCH /v1/memory`, `POST /v1/memory/search`, `POST /v1/memory/{id}/promote`
+- `POST/GET/PATCH /v1/organizations`, `POST/GET /v1/organizations/{organization_id}/children`, `PATCH /v1/organizations/{organization_id}/policy-floor` (bootstrap, child organizations and the top-level policy floor)
+- `POST/GET/DELETE /v1/organizations/{organization_id}/invitations`, `POST /v1/invitations/{token}/accept` (organization onboarding and invitations)
+- `POST/GET/PATCH/DELETE /v1/organizations/{organization_id}/memberships`, `POST/GET/PATCH/DELETE /v1/projects/{project_id}/memberships`, `GET/PATCH /v1/me/profile`, `POST/GET/DELETE /v1/agent-grants` (IAM management, project roles and agent grants)
+- `POST/GET/PATCH/DELETE /v1/projects`, `GET /v1/projects/{project_id}/effective-policy` (project lifecycle and `SandboxPolicy`)
+- `POST/GET/PATCH /v1/tasks`, `POST /v1/tasks/{task_id}/dependencies`, `DELETE /v1/tasks/{task_id}/dependencies/{blocked_by_task_id}`
+- `POST/GET /v1/tasks/{task_id}/runs`, `GET /v1/runs`, `GET /v1/runs/{run_id}`, `POST /v1/runs/{run_id}/cancel`, `POST /v1/runs/{run_id}/replay`
+- `GET /v1/runs/{run_id}/manifest`, `GET /v1/runs/{run_id}/manifest-events`, `GET /v1/runs/{run_id}/context-diff`, `GET /v1/runs/{run_id}/pty-recording`
+- `POST /v1/runs/{run_id}/delegations`, `POST /v1/runs/{run_id}/repository-access-requests`, `POST /v1/runs/{run_id}/surfaces` (proxying of the worker's local MCP to the Control Plane with validation of the Run-Scoped JWT and `fencing_token`)
+- `GET /v1/approvals`, `POST /v1/approvals/{approval_id}/decide` (trusted server-side approvals)
+- `POST/GET/PATCH /v1/memory`, `POST /v1/memory/search`, `POST /v1/memory/{memory_id}/promote`
 - `GET /v1/time-travel/snapshot?system_time=...&valid_time=...&project_id=...`
-- `POST/GET/PATCH /v1/teams`, `GET /v1/teams/tree`, `GET/POST/DELETE /v1/teams/{id}/members` (optional `parent_team_id` hierarchy up to 5 levels, team membership, effective inherited skills and aggregate quotas), `POST/GET/PATCH /v1/agents`, `GET /v1/agents/catalog`, `POST /v1/agents/{id}/sync-gitops`, `POST/GET /v1/skill-bundles`
-- `POST/GET/PATCH /v1/repositories`, `POST /v1/repositories/import`, `POST/GET /v1/repository-dependencies`, `DELETE /v1/repository-dependencies/{id}`, `POST/GET /v1/products`
-- `GET /v1/change-sets/{id}`, `GET /v1/tasks/{id}/change-sets`
+- `POST/GET/PATCH /v1/teams`, `GET /v1/teams/tree`, `GET/POST/DELETE /v1/teams/{team_id}/members` (optional `parent_team_id` hierarchy up to 5 levels, team membership, effective inherited skills and aggregate quotas), `POST/GET/PATCH /v1/agents`, `GET /v1/agents/catalog`, `POST /v1/agents/{agent_id}/sync-gitops`, `POST/GET /v1/skill-bundles`
+- `POST/GET/PATCH /v1/repositories`, `POST /v1/repositories/import`, `POST/GET /v1/repository-dependencies`, `DELETE /v1/repository-dependencies/{repository_dependency_id}`, `POST/GET /v1/products`
+- `GET /v1/change-sets/{change_set_id}`, `GET /v1/tasks/{task_id}/change-sets`
 - `POST /v1/nodes/join-tokens`, `GET/PATCH/DELETE /v1/nodes` (registry of `worker_nodes`)
-- `GET /v1/secrets` (metadata and IDs only, without values), `PUT/DELETE /v1/secrets/{id}`; `GET /v1/me/provider-credentials`, `PUT/DELETE /v1/me/provider-credentials/{id}`
-- `PUT/GET /v1/budgets`, `POST/GET/DELETE /v1/webhooks`, `GET /v1/webhooks/{id}/deliveries`, `POST /v1/webhooks/inbound/{inbound_token}`
-- `POST /v1/erasure-requests` (for `organization_purge` the server creates a request via `mark_organization_purging()`, then the trusted purge orchestrator extracts `cache_kms_key_ref` from XTDB and persists it via `record_organization_xtdb_storage_key_ref(UUID, TEXT)` for the XTDB storage key and `record_organization_cache_key_ref(UUID, TEXT)` for the worker cache DEK before `ERASE` under a signed `xfeat_admin` principal; the public request body/`xfeat_app` cannot set the key ref), `GET /v1/erasure-requests/{id}` (returns `controlled_scope`, `external_actions`, `retention_exceptions`, stage receipts and reason codes; `completed` means completion of the XFeat-controlled scope only), `GET /v1/audit-events`
+- `GET /v1/secrets` (metadata and IDs only, without values), `PUT/DELETE /v1/secrets/{secret_id}`; `GET /v1/me/provider-credentials`, `PUT/DELETE /v1/me/provider-credentials/{credential_id}`
+- `PUT/GET /v1/budgets`, `POST/GET/DELETE /v1/webhooks`, `GET /v1/webhooks/{webhook_id}/deliveries`, `POST /v1/webhooks/inbound/{inbound_token}`
+- `POST /v1/erasure-requests` (for `organization_purge` the server creates a request via `mark_organization_purging()`, then the trusted purge orchestrator extracts `worker_cache_kms_key_reference` from XTDB and persists it via `record_organization_xtdb_storage_kms_key_reference(UUID, TEXT)` for the XTDB storage key and `record_organization_worker_cache_kms_key_reference(UUID, TEXT)` for the worker cache DEK before `ERASE` under a signed `xfeat_admin` principal; the public request body/`xfeat_app` cannot set the key reference), `GET /v1/erasure-requests/{erasure_request_id}` (returns `controlled_scope`, `external_actions`, `retention_exceptions`, stage receipts and reason codes; `completed` means completion of the XFeat-controlled scope only), `GET /v1/audit-events`
 
 **Mandatory machine-checkable form of contracts (norm v1.0, not a wish):** the list of routes above is only a catalog. Before implementation an endpoint must have an OpenAPI 3.1 operation: request/response schema, required/nullable fields, enums, pagination/cursor, sorting/filter limits, auth scopes, tenant/project policy, idempotency semantics, rate-limit class, error codes, audit action and compatibility policy. `xfeat-proto` contains compatible Protobuf messages for WorkerService, CBOR JSON Schema for WebSocket and MCP tool schemas. Unknown fields are handled according to an explicit version policy; dangerous fields are never ignored silently. All contracts are versioned and verified by contract tests between server, worker and clients. The single source of truth is `api/openapi.yaml`, `proto/`, `schemas/websocket/` and `schemas/mcp/`, and the Markdown catalog is generated/reconciled against them.
 

@@ -2,8 +2,8 @@
 #MISE description="Verify pinned mise toolchain on a self-hosted platform runner"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
 
 rustc --version
 cargo --version

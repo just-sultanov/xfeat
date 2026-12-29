@@ -21,12 +21,12 @@ pub fn organization_storage_prefix(organization_id: Uuid) -> String {
 /// Returns the Kafka log topic for an organization database. The full UUID is
 /// kept in the topic name so two UUIDv7 organizations can never collide.
 pub fn organization_kafka_topic(organization_id: Uuid) -> String {
-    format!("xtdb-org-{organization_id}")
+    format!("xtdb-organization-{organization_id}")
 }
 
 /// Returns the Kafka replica topic for an organization database.
 pub fn organization_kafka_replica_topic(organization_id: Uuid) -> String {
-    format!("xtdb-org-{organization_id}-replica")
+    format!("xtdb-organization-{organization_id}-replica")
 }
 
 /// Returns the per-organization `!Local` log path below the configured root.

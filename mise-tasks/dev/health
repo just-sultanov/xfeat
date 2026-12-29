@@ -2,8 +2,8 @@
 #MISE description="Verify all six dev services are healthy and the three buckets exist"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
 
 dc() {
   fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"

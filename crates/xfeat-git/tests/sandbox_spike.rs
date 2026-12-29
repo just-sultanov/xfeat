@@ -18,7 +18,7 @@ use xfeat_secrets::{
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-const EXPECTED_BRANCH: &str = "refs/heads/agent/task-xf7/run-xf7/1/repo";
+const EXPECTED_BRANCH: &str = "refs/heads/agent/task-xf7/run-xf7/1/repository";
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
@@ -85,8 +85,8 @@ fn start_signing_server(
         expected_parents: Vec::new(),
         allowed_authors: vec![trusted.clone()],
         allowed_committers: vec![trusted],
-        changeset_id: "changeset-xf7".to_string(),
-        changeset_state: ChangeSetState::Open,
+        change_set_id: "change_set-xf7".to_string(),
+        change_set_state: ChangeSetState::Open,
     };
     let binding = SigningBinding {
         run_id: "run-xf7".to_string(),
