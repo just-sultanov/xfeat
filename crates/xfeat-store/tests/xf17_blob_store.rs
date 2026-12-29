@@ -10,11 +10,13 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::TenantSigner;
 use xfeat_store::{
-    BlobStoreContext, BlobStoreError, S3BlobStore, S3Client, S3Config, organization_blob_prefix,
+    BlobStoreContext, BlobStoreError, S3BlobStore, S3Client, S3Config, S3Error,
+    organization_blob_prefix,
 };
 
 type TestError = Box<dyn Error + Send + Sync>;
@@ -108,7 +110,7 @@ async fn two_phase_blob_references_are_tenant_isolated() -> TestResult {
         secret_access_key: env_or("XFEAT_XF17_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
         bucket: "xfeat-blobs".to_string(),
     })?;
-    let store = S3BlobStore::new(s3, app, signer);
+    let store = S3BlobStore::new(s3, app.clone(), signer.clone());
 
     let run_id = Uuid::now_v7();
     let payload = b"xf17 pty recording bytes \x00\x01\x02";
@@ -188,6 +190,60 @@ async fn two_phase_blob_references_are_tenant_isolated() -> TestResult {
         )
         .await;
     assert!(matches!(traversal, Err(BlobStoreError::InvalidKey(_))));
+
+    // A failed S3 upload must surface immediately and must not create a
+    // `pending` reference for an object that does not exist.
+    let fake_s3 = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let fake_s3_port = fake_s3.local_addr()?.port();
+    let fake_s3_server = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = fake_s3.accept().await {
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = stream.flush().await;
+        }
+    });
+    let failing_s3 = S3Client::new(S3Config {
+        endpoint: format!("http://127.0.0.1:{fake_s3_port}"),
+        region: "us-east-1".to_string(),
+        access_key_id: env_or("XFEAT_XF17_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
+        secret_access_key: env_or("XFEAT_XF17_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
+        bucket: "xfeat-blobs".to_string(),
+    })?;
+    let failing_store = S3BlobStore::new(failing_s3, app.clone(), signer.clone());
+    let failed_upload_run_id = Uuid::now_v7();
+    let failed_upload_key = format!("{expected_prefix}runs/{failed_upload_run_id}/pty.cast.zst");
+    let failed_upload = failing_store
+        .put_pending(
+            context,
+            "run",
+            failed_upload_run_id,
+            &format!("runs/{failed_upload_run_id}/pty.cast.zst"),
+            b"must not persist",
+        )
+        .await;
+    match failed_upload {
+        Err(BlobStoreError::S3(S3Error::Http { status, .. })) => {
+            assert_eq!(status, 500, "expected the fake server's HTTP 500 status");
+        }
+        other => {
+            return Err(test_error(format!(
+                "expected S3 HTTP error for a failed upload, got {other:?}"
+            )));
+        }
+    }
+    fake_s3_server.await?;
+    assert!(
+        store
+            .get_reference(context, "run", failed_upload_run_id, &failed_upload_key)
+            .await?
+            .is_none(),
+        "failed upload must not create a pending reference"
+    );
 
     eprintln!(
         "xf17 blob store: prefix={expected_prefix} pending_expires_hours=24 \
