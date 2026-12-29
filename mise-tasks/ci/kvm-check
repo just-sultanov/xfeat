@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Verify self-hosted KVM runner prerequisites: /dev/kvm, Kata and gVisor"
+#MISE description="Verify KVM-capable runner prerequisites manually: /dev/kvm, Kata and gVisor"
 set -euo pipefail
 
 if [ ! -c /dev/kvm ] || [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then

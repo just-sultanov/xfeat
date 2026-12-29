@@ -24,8 +24,21 @@ xtdb_kafka_container='xfeat-xf17-xtdb-kafka'
 xtdb_local_container='xfeat-xf17-xtdb-local'
 
 cleanup() {
-  docker rm -f "$xtdb_local_container" "$xtdb_kafka_container" "$pg_container" "$kafka_container" "$s3_worm_container" "$s3_data_container" >/dev/null 2>&1 || true
+  docker rm -fv "$xtdb_local_container" "$xtdb_kafka_container" "$pg_container" "$kafka_container" "$s3_worm_container" "$s3_data_container" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
+}
+
+published_port() {
+  local container="$1"
+  local container_port="$2"
+  local mapping
+  mapping="$(docker port "$container" "${container_port}/tcp" | head -n1)"
+  mapping="${mapping##*:}"
+  if [ -z "$mapping" ]; then
+    echo "spike:xf17:test: ${container} has no published port for ${container_port}/tcp" >&2
+    return 1
+  fi
+  printf '%s\n' "$mapping"
 }
 
 wait_s3() {
@@ -84,12 +97,15 @@ wait_pg() {
   local attempt=0
   while [ "$attempt" -lt 60 ]; do
     attempt=$((attempt + 1))
-    if docker exec "$pg_container" pg_isready -U xfeat -d xfeat >/dev/null 2>&1; then
+    # `pg_isready` can succeed against the temporary server started by the
+    # image entrypoint before POSTGRES_DB is created on the final server.
+    # Wait for an actual query against the `xfeat` database instead.
+    if docker exec "$pg_container" psql -U xfeat -d xfeat -tAc 'SELECT 1' >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
-  echo "spike:xf17:test: PostgreSQL did not become ready" >&2
+  echo "spike:xf17:test: PostgreSQL did not accept SELECT 1 on database 'xfeat' within 60s" >&2
   docker logs "$pg_container" >&2 || true
   return 1
 }
@@ -113,13 +129,14 @@ docker network create "$network" >/dev/null
 
 # Data SeaweedFS perimeter: xfeat-blobs and xfeat-xtdb.
 docker run -d --name "$s3_data_container" --network "$network" --network-alias seaweedfs \
-  -p 127.0.0.1:38333:8333 \
+  -p 127.0.0.1::8333 \
   -e AWS_ACCESS_KEY_ID="$XFEAT_DEV_S3_ACCESS_KEY" \
   -e AWS_SECRET_ACCESS_KEY="$XFEAT_DEV_S3_SECRET_KEY" \
   -e S3_REGION=us-east-1 \
   "$seaweed_image" server -ip=seaweedfs -ip.bind=0.0.0.0 -master.port=9333 -master.telemetry=false \
-  -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
-wait_s3 "$s3_data_container" 38333
+  -volume.max=100 -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
+s3_data_port="$(published_port "$s3_data_container" 8333)"
+wait_s3 "$s3_data_container" "$s3_data_port"
 for bucket in xfeat-blobs xfeat-xtdb; do
   docker exec -i "$s3_data_container" /usr/bin/weed shell -master=127.0.0.1:9333 <<EOF >/dev/null
 s3.bucket.create -name ${bucket}
@@ -128,19 +145,20 @@ done
 
 # Independent WORM perimeter: xfeat-audit-worm with Object Lock enabled at creation.
 docker run -d --name "$s3_worm_container" --network "$network" --network-alias s3worm \
-  -p 127.0.0.1:38334:8333 \
+  -p 127.0.0.1::8333 \
   -e AWS_ACCESS_KEY_ID="$XFEAT_DEV_S3_ACCESS_KEY" \
   -e AWS_SECRET_ACCESS_KEY="$XFEAT_DEV_S3_SECRET_KEY" \
   -e S3_REGION=us-east-1 \
   "$seaweed_image" server -ip=s3worm -ip.bind=0.0.0.0 -master.port=9333 -master.telemetry=false \
-  -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
-wait_s3 "$s3_worm_container" 38334
+  -volume.max=100 -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
+s3_worm_port="$(published_port "$s3_worm_container" 8333)"
+wait_s3 "$s3_worm_container" "$s3_worm_port"
 docker exec -i "$s3_worm_container" /usr/bin/weed shell -master=127.0.0.1:9333 <<'EOF' >/dev/null
 s3.bucket.create -name xfeat-audit-worm -withLock
 EOF
 
 docker run -d --name "$kafka_container" --network "$network" --network-alias kafka \
-  -p 127.0.0.1:39092:9092 \
+  -p 127.0.0.1::9092 \
   -e KAFKA_NODE_ID=1 \
   -e KAFKA_PROCESS_ROLES=broker,controller \
   -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
@@ -158,12 +176,13 @@ docker run -d --name "$kafka_container" --network "$network" --network-alias kaf
 wait_kafka
 
 docker run -d --name "$pg_container" --network "$network" --network-alias postgres \
-  -p 127.0.0.1:35432:5432 \
+  -p 127.0.0.1::5432 \
   -e POSTGRES_USER=xfeat \
   -e POSTGRES_PASSWORD="$superuser_password" \
   -e POSTGRES_DB=xfeat \
   "$pg_image" >/dev/null
 wait_pg
+pg_port="$(published_port "$pg_container" 5432)"
 
 docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 \
   -v xfeat_owner_password="$owner_password" \
@@ -173,7 +192,7 @@ docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 \
   < "$repository_root/crates/xfeat-pg/bootstrap.sql" >/dev/null
 
 docker run -d --name "$xtdb_kafka_container" --network "$network" \
-  -p 127.0.0.1:35436:5432 -p 127.0.0.1:38081:8080 \
+  -p 127.0.0.1::5432 -p 127.0.0.1::8080 \
   -e NO_PROXY='localhost,127.0.0.1,seaweedfs,kafka,s3worm' \
   -e no_proxy='localhost,127.0.0.1,seaweedfs,kafka,s3worm' \
   -v "$repository_root/crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml:/config/config.yaml:ro" \
@@ -187,23 +206,25 @@ docker run -d --name "$xtdb_kafka_container" --network "$network" \
   -e AWS_SECRET_ACCESS_KEY="$XFEAT_DEV_S3_SECRET_KEY" \
   "$xtdb_image" -f /config/config.yaml >/dev/null
 wait_xtdb_node "$xtdb_kafka_container"
+xtdb_kafka_port="$(published_port "$xtdb_kafka_container" 5432)"
 
 docker run -d --name "$xtdb_local_container" --network "$network" \
-  -p 127.0.0.1:35435:5432 -p 127.0.0.1:38082:8080 \
+  -p 127.0.0.1::5432 -p 127.0.0.1::8080 \
   -e NO_PROXY='localhost,127.0.0.1,seaweedfs,kafka,s3worm' \
   -e no_proxy='localhost,127.0.0.1,seaweedfs,kafka,s3worm' \
   -v "$repository_root/crates/xfeat-xtdb/tests/fixtures/xtdb-local.yaml:/config/config.yaml:ro" \
   "$xtdb_image" -f /config/config.yaml >/dev/null
 wait_xtdb_node "$xtdb_local_container"
+xtdb_local_port="$(published_port "$xtdb_local_container" 5432)"
 
-export XFEAT_XF17_OWNER_URL="postgres://xfeat_owner:${owner_password}@127.0.0.1:35432/xfeat?sslmode=disable"
-export XFEAT_XF17_APP_URL="postgres://xfeat_app_login:${app_password}@127.0.0.1:35432/xfeat?sslmode=disable"
-export XFEAT_XF17_PROJECTOR_URL="postgres://xfeat_projector_login:${projector_password}@127.0.0.1:35432/xfeat?sslmode=disable"
-export XFEAT_XF17_ADMIN_URL="postgres://xfeat_admin_login:${admin_password}@127.0.0.1:35432/xfeat?sslmode=disable"
-export XFEAT_XF17_XTDB_KAFKA_PORT='35436'
-export XFEAT_XF17_XTDB_LOCAL_PORT='35435'
-export XFEAT_XF17_S3_DATA_URL='http://127.0.0.1:38333'
-export XFEAT_XF17_S3_WORM_URL='http://127.0.0.1:38334'
+export XFEAT_XF17_OWNER_URL="postgres://xfeat_owner:${owner_password}@127.0.0.1:${pg_port}/xfeat?sslmode=disable"
+export XFEAT_XF17_APP_URL="postgres://xfeat_app_login:${app_password}@127.0.0.1:${pg_port}/xfeat?sslmode=disable"
+export XFEAT_XF17_PROJECTOR_URL="postgres://xfeat_projector_login:${projector_password}@127.0.0.1:${pg_port}/xfeat?sslmode=disable"
+export XFEAT_XF17_ADMIN_URL="postgres://xfeat_admin_login:${admin_password}@127.0.0.1:${pg_port}/xfeat?sslmode=disable"
+export XFEAT_XF17_XTDB_KAFKA_PORT="$xtdb_kafka_port"
+export XFEAT_XF17_XTDB_LOCAL_PORT="$xtdb_local_port"
+export XFEAT_XF17_S3_DATA_URL="http://127.0.0.1:${s3_data_port}"
+export XFEAT_XF17_S3_WORM_URL="http://127.0.0.1:${s3_worm_port}"
 export XFEAT_XF17_S3_ACCESS_KEY="$XFEAT_DEV_S3_ACCESS_KEY"
 export XFEAT_XF17_S3_SECRET_KEY="$XFEAT_DEV_S3_SECRET_KEY"
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Verify pinned mise toolchain on a self-hosted platform runner"
+#MISE description="Verify pinned mise toolchain on the current platform runner"
 set -euo pipefail
 
 repository_root="$(git rev-parse --show-toplevel)"

@@ -158,7 +158,7 @@ The Linux driver selection keeps ADR-0009 unchanged: Kata (`microvm`) with KVM a
 
 Restrictions and remaining `[REQUIRES VERIFICATION]` items:
 
-- Kata evidence requires a privileged host helper/runner with `/dev/kvm`, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr` and `--shm-size=4g` because the current developer host user lacks `/dev/vhost-vsock` access; the existing CI `kvm-sandbox` job remains skipped without a registered self-hosted KVM runner.
+- Kata evidence requires a privileged host helper/runner with `/dev/kvm`, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr` and `--shm-size=4g` because the current developer host user lacks `/dev/vhost-vsock` access. Standard GitHub-hosted Ubuntu runners do not officially support nested virtualization (experimental); `/dev/kvm` may be present experimentally, but those privileged devices, host `containerd`/`ctr`, shared memory and stable KVM are not guaranteed. No KVM-capable runner (dedicated or bare-metal) is registered, so this path remains `[REQUIRES VERIFICATION]`; `mise run ci:kvm-check` is a manual prerequisite check for a future KVM-capable runner (ADR-0021).
 - Rootless gVisor host cgroup/device enforcement and CPU/PIDs quota enforcement, and Kata PIDs quota propagation, need a delegated-cgroup/root verification path in `XF-30`/`XF-51`.
 - Production guest images, host-side proxy lifecycle, fencing/rotation and multi-run listener cleanup remain for `XF-6`, `XF-7`, `XF-30` and `XF-51`.
 

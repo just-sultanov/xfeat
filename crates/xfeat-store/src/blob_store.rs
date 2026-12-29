@@ -249,7 +249,13 @@ impl S3BlobStore {
         let sha256_hex = sha256_hex(body);
         let size_bytes = i64::try_from(body.len())
             .map_err(|_| BlobStoreError::InvalidKey("blob is too large".to_string()))?;
-        self.s3.put_object(&s3_key, body, &[]).await?;
+        let put_response = self.s3.put_object(&s3_key, body, &[]).await?;
+        if !(200..300).contains(&put_response.status) {
+            return Err(BlobStoreError::S3(S3Error::Http {
+                status: put_response.status,
+                body: put_response.body_text(),
+            }));
+        }
 
         let organization_uuid = context.organization_id;
         let result = async {
