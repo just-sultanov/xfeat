@@ -953,7 +953,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     assert_eq!(resume, 0);
     assert!(human_wait.is_some(), "human_wait_expires_at must be set");
     assert_eq!(lease_count(&superuser, pause_run).await?, 0);
-    let (ref_state, pinned_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+    let (reference_state, pinned_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
         "SELECT state, pinned_until FROM s3_blob_references \
          WHERE organization_id = $1 AND s3_key = $2",
     )
@@ -961,7 +961,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     .bind(&snapshot_key)
     .fetch_one(&superuser)
     .await?;
-    assert_eq!(ref_state, "pinned");
+    assert_eq!(reference_state, "pinned");
     assert!(pinned_until.is_some());
     // Idempotent replay T1 and zombie worker rejection.
     let replay = call_pause(
@@ -1931,7 +1931,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
         .process_cycle(&fence)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let (ref_state, pinned_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+    let (reference_state, pinned_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
         "SELECT state, pinned_until FROM s3_blob_references \
          WHERE organization_id = $1 AND s3_key = $2",
     )
@@ -1940,7 +1940,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     .fetch_one(&superuser)
     .await?;
     assert_eq!(
-        ref_state, "pinned",
+        reference_state, "pinned",
         "Projector fallback must pin pause snapshot"
     );
     assert!(pinned_until.is_some());

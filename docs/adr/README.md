@@ -7,7 +7,7 @@ This directory records the architecture decisions of XFeat. Each decision is one
 - **Decisions are immutable.** Once an ADR is Accepted, its Context, Decision and Consequences are not rewritten to reflect later choices. Corrections of wording that do not change meaning are allowed; any change of decision requires a new ADR.
 - **A new ADR supersedes an old one.** When a decision changes, write a new ADR with the next free number and set the old ADR's status to `Superseded by ADR-NNNN` (and the new one to `Accepted`, optionally noting `Supersedes ADR-NNNN`). Partially replaced decisions use `Amended by ADR-NNNN`.
 - **Numbers are never reused.** Numbers are assigned sequentially (`0001`, `0002`, ...). Deleted, rejected or superseded numbers stay reserved.
-- **Status values.** `Proposed`, `Accepted`, `Rejected`, `Superseded by ADR-NNNN`, `Deprecated`.
+- **Status values.** `Proposed`, `Accepted`, `Rejected`, `Superseded by ADR-NNNN`, `Amended by ADR-NNNN`, `Deprecated`.
 - **Every ADR carries evidence.** Context states the forces and alternatives, the Decision states exactly what was chosen (preserving identifiers, names and numbers), Consequences state the trade-offs and follow-up obligations, and References cite the relevant specification sections and related ADRs.
 
 ## ADR template
@@ -15,7 +15,7 @@ This directory records the architecture decisions of XFeat. Each decision is one
 ```markdown
 # ADR-NNNN: <English title>
 
-- Status: Proposed | Accepted | Rejected | Superseded by ADR-NNNN | Deprecated
+- Status: Proposed | Accepted | Rejected | Superseded by ADR-NNNN | Amended by ADR-NNNN | Deprecated
 - Date: YYYY-MM-DD
 - Deciders: <who decided>
 

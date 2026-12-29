@@ -21,10 +21,10 @@ use super::{
     find_record_organization, finish_tenant_pg_mutation, load_context_snapshot,
     load_organization_snapshot, map_policy_error, map_sql_error, map_xtdb_error,
     optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
-    parse_json_text, parse_optional_i64_text, parse_optional_uuid_text, parse_uuid_text,
-    policy_floor, resolve_single_organization, response_for_tenant_mutation, row_opt_text,
-    row_text, sandbox_policy_from_json, sql_literal, uuid_literal, validate_display_name,
-    validate_slug, xtdb_client_for,
+    parse_json_text, parse_optional_i64_text, parse_optional_uuid_text, parse_sandbox_policy,
+    parse_uuid_text, policy_floor, resolve_single_organization, response_for_tenant_mutation,
+    row_opt_text, row_text, sql_literal, uuid_literal, validate_display_name, validate_slug,
+    xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::{AuthContext, list_user_organizations};
@@ -162,7 +162,7 @@ pub(super) async fn create_project(
     let floor = policy_floor(&summary.parent_policy_floor)?;
     let organization_policy = organization_sandbox_policy(&summary.policy)?;
     let mut project_policy = match request.sandbox_policy {
-        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy")?,
+        Some(value) => parse_sandbox_policy(&value, "sandbox_policy")?,
         None => SandboxPolicy::default(),
     };
     let require_attested_sandbox = request.require_attested_sandbox.unwrap_or(true);
@@ -366,9 +366,9 @@ pub(super) async fn update_project(
         ));
     }
     let mut project_policy =
-        sandbox_policy_from_json(&current.sandbox_policy, "stored project sandbox_policy")?;
+        parse_sandbox_policy(&current.sandbox_policy, "stored project sandbox_policy")?;
     if let Some(value) = request.sandbox_policy {
-        project_policy = sandbox_policy_from_json(&value, "sandbox_policy")?;
+        project_policy = parse_sandbox_policy(&value, "sandbox_policy")?;
     }
     let require_attested = request
         .require_attested_sandbox
@@ -520,8 +520,7 @@ pub(super) async fn get_project_effective_policy(
     };
     let floor = policy_floor(&summary.parent_policy_floor)?;
     let organization_policy = organization_sandbox_policy(&summary.policy)?;
-    let project_policy =
-        sandbox_policy_from_json(&project.sandbox_policy, "project sandbox_policy")?;
+    let project_policy = parse_sandbox_policy(&project.sandbox_policy, "project sandbox_policy")?;
     let effective =
         SandboxPolicy::merge_floor_layers(&[floor, organization_policy, project_policy])
             .map_err(map_policy_error)?;

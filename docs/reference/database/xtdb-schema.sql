@@ -5,7 +5,7 @@
 --
 -- NOTE ON TYPES IN XTDB 2.2 (verified on XTDB 2.2.1):
 -- XTDB 2.2.1 has no JSON type. Nested structures and identifier lists stay
--- JSON-encoded VARCHAR strings (payload, policy, metadata, response,
+-- JSON-encoded VARCHAR strings (payload, sandbox_policy, metadata, response,
 -- response_body, skill_bundles_pinned, workspace_repositories,
 -- memory_references, secret_ids_bound, entries), parsed with serde_json in
 -- Rust. The field name is the same domain name across XTDB, PostgreSQL, API
@@ -65,7 +65,7 @@ INSERT INTO organization_controls RECORDS {
 
 -- projects (project domain entity with a project-level SandboxPolicy and lifecycle)
 -- status IN ('active', 'archived')
--- SandboxPolicy merge: organization -> project -> agent works strictly as strengthening (floor);
+-- SandboxPolicy merge: parent_organization -> organization -> project -> agent works strictly as strengthening (floor);
 -- a child level cannot weaken the parent's required_isolation_tier, egress_allowlist or resource limits.
 INSERT INTO projects RECORDS {
   _id: UUID '0193f1a0-2000-7000-8000-000000000001',
@@ -283,7 +283,8 @@ INSERT INTO approvals RECORDS {
 };
 
 -- memory_entries: scope IN ('run','task','project','organization'); kind IN ('fact','decision','procedure','constraint','lesson')
--- status IN ('candidate','active','superseded','archived') (physical deletion is performed via ERASE; accounting of deleted entries is in PG erasure_tombstones)
+-- status IN ('candidate','active','superseded','archived') in XTDB (physical deletion is performed via ERASE; accounting of deleted entries is in PG erasure_tombstones);
+-- `erased` is a projection-only status in PG projection_memory_entries.status, not an XTDB memory_entries status
 -- acl_visibility IN ('organization_members','project_members','team_scoped','explicit_members')
 INSERT INTO memory_entries RECORDS {
   _id: UUID '0193f1a3-7000-7000-8000-000000000001',

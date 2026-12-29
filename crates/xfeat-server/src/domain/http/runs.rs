@@ -22,7 +22,7 @@ use super::{
     load_context_snapshot, load_organization_snapshot, map_policy_error, map_xtdb_error,
     optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
     parse_json_or_null, parse_json_text, parse_optional_i64_text, parse_optional_uuid_text,
-    parse_uuid_text, policy_floor, row_i64, row_opt_text, row_text, sandbox_policy_from_json,
+    parse_sandbox_policy, parse_uuid_text, policy_floor, row_i64, row_opt_text, row_text,
     sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
@@ -247,8 +247,7 @@ pub(super) async fn create_task_run(
     }
     let parent_floor = policy_floor(&summary.parent_policy_floor)?;
     let organization_policy = organization_sandbox_policy(&summary.policy)?;
-    let project_policy =
-        sandbox_policy_from_json(&project.sandbox_policy, "project sandbox_policy")?;
+    let project_policy = parse_sandbox_policy(&project.sandbox_policy, "project sandbox_policy")?;
     let parent_layer = NodeSelector::from_sandbox_policy(&parent_floor, false);
     let organization_layer = NodeSelector::from_sandbox_policy(
         &organization_policy,

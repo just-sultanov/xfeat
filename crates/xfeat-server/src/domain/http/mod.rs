@@ -481,7 +481,7 @@ pub(super) fn parse_json_or_null(text: Option<String>, field: &str) -> Result<Va
     }
 }
 
-pub(super) fn sandbox_policy_from_json(
+pub(super) fn parse_sandbox_policy(
     value: &Value,
     field: &str,
 ) -> Result<xfeat_core::SandboxPolicy, AuthError> {
@@ -494,7 +494,7 @@ pub(super) fn organization_sandbox_policy(
     policy: &Value,
 ) -> Result<xfeat_core::SandboxPolicy, AuthError> {
     match policy.get("sandbox_policy") {
-        Some(value) => sandbox_policy_from_json(value, "organizations.policy.sandbox_policy"),
+        Some(value) => parse_sandbox_policy(value, "organizations.policy.sandbox_policy"),
         None => Ok(xfeat_core::SandboxPolicy::default()),
     }
 }
@@ -502,7 +502,7 @@ pub(super) fn organization_sandbox_policy(
 pub(super) fn policy_floor(
     parent_policy_floor: &Value,
 ) -> Result<xfeat_core::SandboxPolicy, AuthError> {
-    sandbox_policy_from_json(parent_policy_floor, "parent_policy_floor")
+    parse_sandbox_policy(parent_policy_floor, "parent_policy_floor")
 }
 
 pub(super) fn map_policy_error(error: xfeat_core::AppError) -> AuthError {

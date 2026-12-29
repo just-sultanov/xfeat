@@ -1,4 +1,7 @@
 # Generated, installed or lock files, not prose.
+# This table is the single source of truth for typos exclusions: every typos
+# invocation passes `--force-exclude`. Exclude lists in `hk.pkl` are only
+# hook file-selection prefilters and must stay a subset of this table.
 [files]
 ignore-hidden = false
 extend-exclude = [
@@ -47,8 +50,23 @@ organisation = "organization"
 organisations = "organizations"
 sanitisation = "sanitization"
 
-# RPO/RTO are standard disaster-recovery recovery-point/recovery-time acronyms.
-# EDN is XTDB's Extensible Data Notation serialization format.
+# British spellings present in active files; suggest American spellings.
+authorisation = "authorization"
+pseudonymisation = "pseudonymization"
+anonymisation = "anonymization"
+minimisation = "minimization"
+catalogue = "catalog"
+licence = "license"
+licences = "licenses"
+fulfilment = "fulfillment"
+analogue = "analog"
+analogues = "analogs"
+artefact = "artifact"
+artefacts = "artifacts"
+
+# Identity allowlist entries: RPO/RTO are standard disaster-recovery
+# recovery-point/recovery-time acronyms. EDN is XTDB's Extensible Data Notation
+# serialization format.
 rto = "rto"
 rpo = "rpo"
 edn = "edn"

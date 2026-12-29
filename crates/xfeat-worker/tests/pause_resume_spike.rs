@@ -507,7 +507,7 @@ impl PauseObserver for MainPauseObserver<'_> {
             .await
             .map_err(|error| error.to_string())?;
         let mut record = format!(
-            "{step:?}: leases={leases} refs={references:?} queue_status={} queue_token={} run_status={run_status} run_token={run_token}",
+            "{step:?}: leases={leases} references={references:?} queue_status={} queue_token={} run_status={run_status} run_token={run_token}",
             queue.status, queue.fencing_token
         );
         let check = |condition: bool, message: &str| -> Result<(), String> {
@@ -736,7 +736,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .keys;
     assert_eq!(keys, vec![pause.s3_key.clone()]);
     println!(
-        "xf8: snapshot_encrypted=true plaintext_absent=true object_count={} refs={references:?}",
+        "xf8: snapshot_encrypted=true plaintext_absent=true object_count={} references={references:?}",
         keys.len()
     );
 
@@ -977,7 +977,9 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .await?
         .keys;
     assert_eq!(keys, vec![pause.s3_key.clone()]);
-    println!("xf8: no_orphaned_snapshots=true pinned_refs=1 objects=1 old_sandbox_stopped=true");
+    println!(
+        "xf8: no_orphaned_snapshots=true pinned_references=1 objects=1 old_sandbox_stopped=true"
+    );
     Ok(())
 }
 
@@ -1025,7 +1027,7 @@ async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot()
         "failed pause left orphaned objects: {keys:?}"
     );
     println!(
-        "xf8: pre_commit_failure xtdb_committed=false compensated_refs=0 objects=0 lease_present=true run_status={run_status} token={run_token}"
+        "xf8: pre_commit_failure xtdb_committed=false compensated_references=0 objects=0 lease_present=true run_status={run_status} token={run_token}"
     );
 
     // Oversized workspace snapshot is rejected before any upload/reference/pause.
@@ -1051,7 +1053,7 @@ async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot()
             .await?
             .is_empty()
     );
-    println!("xf8: oversize_snapshot_rejected=true lease_present=true refs=0");
+    println!("xf8: oversize_snapshot_rejected=true lease_present=true references=0");
     Ok(())
 }
 

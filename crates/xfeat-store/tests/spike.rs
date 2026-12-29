@@ -1669,7 +1669,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         )));
     }
     println!(
-        "organization purge completed: status={status} ledger_completed=true storage_key_ref_captured=true storage_key_destroyed=true"
+        "organization purge completed: status={status} ledger_completed=true storage_key_reference_captured=true storage_key_destroyed=true"
     );
 
     // Step 9: purge_organization cascades the erasure bookkeeping only now.

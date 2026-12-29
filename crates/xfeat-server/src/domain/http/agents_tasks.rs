@@ -25,9 +25,9 @@ use super::{
     audit_ip_hmac, execute_domain_mutation_http, find_record_organization, idempotency_key_header,
     idempotency_ttl_chrono, json_response, load_context_snapshot, load_organization_snapshot,
     map_policy_error, map_xtdb_error, optional_uuid_literal, organization_sandbox_policy,
-    parse_bool_text, parse_json_body, parse_json_text, parse_optional_uuid_text, parse_uuid_text,
-    policy_floor, resolve_single_organization, row_i64, row_opt_text, row_text,
-    sandbox_policy_from_json, sql_literal, uuid_literal, xtdb_client_for,
+    parse_bool_text, parse_json_body, parse_json_text, parse_optional_uuid_text,
+    parse_sandbox_policy, parse_uuid_text, policy_floor, resolve_single_organization, row_i64,
+    row_opt_text, row_text, sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::{AuthContext, ProjectRole, list_user_organizations};
@@ -343,7 +343,7 @@ pub(super) async fn create_agent(
     let floor = policy_floor(&summary.parent_policy_floor)?;
     let organization_policy = organization_sandbox_policy(&summary.policy)?;
     let agent_policy = match request.sandbox_policy {
-        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy")?,
+        Some(value) => parse_sandbox_policy(&value, "sandbox_policy")?,
         None => xfeat_core::SandboxPolicy::default(),
     };
     floor
@@ -606,8 +606,8 @@ pub(super) async fn update_agent(
     let floor = policy_floor(&summary.parent_policy_floor)?;
     let organization_policy = organization_sandbox_policy(&summary.policy)?;
     let agent_policy = match request.sandbox_policy {
-        Some(value) => sandbox_policy_from_json(&value, "sandbox_policy")?,
-        None => sandbox_policy_from_json(&current.sandbox_policy, "stored sandbox_policy")?,
+        Some(value) => parse_sandbox_policy(&value, "sandbox_policy")?,
+        None => parse_sandbox_policy(&current.sandbox_policy, "stored sandbox_policy")?,
     };
     floor
         .merge_floor(&organization_policy)

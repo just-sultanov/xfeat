@@ -1,8 +1,0 @@
-#!/usr/bin/env bash
-#MISE description="Reject forbidden domain abbreviations and spelling errors (typos rules in _typos.toml)"
-set -euo pipefail
-
-repository_root="$(git rev-parse --show-toplevel)"
-cd "$repository_root"
-
-exec typos --force-exclude .
