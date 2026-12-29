@@ -24,7 +24,7 @@ xtdb_kafka_container='xfeat-xf17-xtdb-kafka'
 xtdb_local_container='xfeat-xf17-xtdb-local'
 
 cleanup() {
-  docker rm -f "$xtdb_local_container" "$xtdb_kafka_container" "$pg_container" "$kafka_container" "$s3_worm_container" "$s3_data_container" >/dev/null 2>&1 || true
+  docker rm -fv "$xtdb_local_container" "$xtdb_kafka_container" "$pg_container" "$kafka_container" "$s3_worm_container" "$s3_data_container" >/dev/null 2>&1 || true
   docker network rm "$network" >/dev/null 2>&1 || true
 }
 
@@ -84,12 +84,15 @@ wait_pg() {
   local attempt=0
   while [ "$attempt" -lt 60 ]; do
     attempt=$((attempt + 1))
-    if docker exec "$pg_container" pg_isready -U xfeat -d xfeat >/dev/null 2>&1; then
+    # `pg_isready` can succeed against the temporary server started by the
+    # image entrypoint before POSTGRES_DB is created on the final server.
+    # Wait for an actual query against the `xfeat` database instead.
+    if docker exec "$pg_container" psql -U xfeat -d xfeat -tAc 'SELECT 1' >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
-  echo "spike:xf17:test: PostgreSQL did not become ready" >&2
+  echo "spike:xf17:test: PostgreSQL did not accept SELECT 1 on database 'xfeat' within 60s" >&2
   docker logs "$pg_container" >&2 || true
   return 1
 }
@@ -118,7 +121,7 @@ docker run -d --name "$s3_data_container" --network "$network" --network-alias s
   -e AWS_SECRET_ACCESS_KEY="$XFEAT_DEV_S3_SECRET_KEY" \
   -e S3_REGION=us-east-1 \
   "$seaweed_image" server -ip=seaweedfs -ip.bind=0.0.0.0 -master.port=9333 -master.telemetry=false \
-  -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
+  -volume.max=100 -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
 wait_s3 "$s3_data_container" 38333
 for bucket in xfeat-blobs xfeat-xtdb; do
   docker exec -i "$s3_data_container" /usr/bin/weed shell -master=127.0.0.1:9333 <<EOF >/dev/null
@@ -133,7 +136,7 @@ docker run -d --name "$s3_worm_container" --network "$network" --network-alias s
   -e AWS_SECRET_ACCESS_KEY="$XFEAT_DEV_S3_SECRET_KEY" \
   -e S3_REGION=us-east-1 \
   "$seaweed_image" server -ip=s3worm -ip.bind=0.0.0.0 -master.port=9333 -master.telemetry=false \
-  -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
+  -volume.max=100 -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
 wait_s3 "$s3_worm_container" 38334
 docker exec -i "$s3_worm_container" /usr/bin/weed shell -master=127.0.0.1:9333 <<'EOF' >/dev/null
 s3.bucket.create -name xfeat-audit-worm -withLock

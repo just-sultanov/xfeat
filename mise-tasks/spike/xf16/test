@@ -22,19 +22,22 @@ projector_password="$(random_secret)"
 admin_password="$(random_secret)"
 
 cleanup() {
-  docker rm -f "$container" >/dev/null 2>&1 || true
+  docker rm -fv "$container" >/dev/null 2>&1 || true
 }
 
 wait_pg() {
   local attempt=0
   while [ "$attempt" -lt 60 ]; do
     attempt=$((attempt + 1))
-    if docker exec "$container" pg_isready -U xfeat -d xfeat >/dev/null 2>&1; then
+    # `pg_isready` can succeed against the temporary server started by the
+    # image entrypoint before POSTGRES_DB is created on the final server.
+    # Wait for an actual query against the `xfeat` database instead.
+    if docker exec "$container" psql -U xfeat -d xfeat -tAc 'SELECT 1' >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
-  echo "spike:xf16:test: PostgreSQL did not become ready" >&2
+  echo "spike:xf16:test: PostgreSQL did not accept SELECT 1 on database 'xfeat' within 60s" >&2
   docker logs "$container" >&2 || true
   return 1
 }
