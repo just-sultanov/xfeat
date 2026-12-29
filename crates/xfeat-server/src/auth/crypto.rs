@@ -65,7 +65,7 @@ pub fn pkce_challenge(code_verifier: &str) -> String {
     base64url_encode(Sha256::digest(code_verifier.as_bytes()).as_slice())
 }
 
-/// AES-256-GCM KEK for `bff_sessions.refresh_token_enc`; AAD is the current
+/// AES-256-GCM KEK for `bff_sessions.refresh_token_encrypted`; AAD is the current
 /// `session_id_sha256` so ciphertext cannot be moved to another session row.
 pub struct RefreshTokenCipher {
     key: [u8; 32],

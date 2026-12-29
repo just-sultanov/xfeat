@@ -110,7 +110,7 @@ fn validate_isolation_report(
 
 fn gvisor_config(
     rootfs: &Path,
-    hostdir: &Path,
+    host_directory: &Path,
     uid: u32,
     gid: u32,
     probe_args: &[&str],
@@ -118,9 +118,9 @@ fn gvisor_config(
     let rootfs = rootfs
         .to_str()
         .ok_or_else(|| test_error("non-UTF-8 rootfs"))?;
-    let hostdir = hostdir
+    let host_directory = host_directory
         .to_str()
-        .ok_or_else(|| test_error("non-UTF-8 hostdir"))?;
+        .ok_or_else(|| test_error("non-UTF-8 host directory"))?;
     let mut args = String::from("\"/xf5-probe\"");
     for arg in probe_args {
         args.push_str(&format!(", \"{arg}\""));
@@ -149,7 +149,7 @@ fn gvisor_config(
     {{ "destination": "/dev", "type": "tmpfs", "source": "tmpfs" }},
     {{ "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] }},
     {{ "destination": "/workspace", "type": "tmpfs", "source": "tmpfs", "options": ["rw", "nosuid", "nodev", "size=16m"] }},
-    {{ "destination": "/run/xf5-host", "type": "bind", "source": "{hostdir}", "options": ["rbind", "ro"] }}
+    {{ "destination": "/run/xf5-host", "type": "bind", "source": "{host_directory}", "options": ["rbind", "ro"] }}
   ],
   "linux": {{
     "namespaces": [
@@ -172,9 +172,9 @@ fn gvisor_config(
     ))
 }
 
-fn create_host_gateway(hostdir: &Path) -> Result<UnixListener, TestError> {
-    fs::create_dir_all(hostdir)?;
-    let socket = hostdir.join("host.sock");
+fn create_host_gateway(host_directory: &Path) -> Result<UnixListener, TestError> {
+    fs::create_dir_all(host_directory)?;
+    let socket = host_directory.join("host.sock");
     match fs::remove_file(&socket) {
         Ok(()) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -210,13 +210,13 @@ impl GvisorRunner<'_> {
     fn run(
         &self,
         bundle: &Path,
-        hostdir: &Path,
+        host_directory: &Path,
         probe_args: &[&str],
         open_host_uds: bool,
         container_id: &str,
     ) -> Result<Output, TestError> {
         fs::create_dir_all(bundle)?;
-        let config = gvisor_config(self.rootfs, hostdir, self.uid, self.gid, probe_args)?;
+        let config = gvisor_config(self.rootfs, host_directory, self.uid, self.gid, probe_args)?;
         fs::write(bundle.join("config.json"), config)?;
         let state = bundle.join("state");
         let _ = fs::remove_dir_all(&state);
@@ -246,7 +246,7 @@ impl GvisorRunner<'_> {
 }
 
 #[test]
-#[ignore = "requires runsc and the XF-5 rootfs built by mise run sandbox:linux-spike"]
+#[ignore = "requires runsc and the XF-5 rootfs built by mise run spike:xf5:test"]
 fn gvisor_blocks_network_and_uses_per_sandbox_host_unix_gateway() -> TestResult {
     let runsc = PathBuf::from(env_required("XFEAT_XF5_GVISOR_BIN")?);
     if !runsc.is_file() {
@@ -263,8 +263,8 @@ fn gvisor_blocks_network_and_uses_per_sandbox_host_unix_gateway() -> TestResult 
     let version = Command::new(&runsc).arg("--version").output()?;
     println!("xf5: {}", String::from_utf8_lossy(&version.stdout).trim());
 
-    let negative_hostdir = root.join("host-negative");
-    let negative_listener = create_host_gateway(&negative_hostdir)?;
+    let negative_host_directory = root.join("host-negative");
+    let negative_listener = create_host_gateway(&negative_host_directory)?;
     let runner = GvisorRunner {
         runsc: &runsc,
         rootfs: &rootfs,
@@ -273,7 +273,7 @@ fn gvisor_blocks_network_and_uses_per_sandbox_host_unix_gateway() -> TestResult 
     };
     let negative_output = runner.run(
         &root.join("bundle-negative"),
-        &negative_hostdir,
+        &negative_host_directory,
         &["unix:/run/xf5-host/host.sock"],
         false,
         "xf5-gvisor-negative",
@@ -305,18 +305,18 @@ fn gvisor_blocks_network_and_uses_per_sandbox_host_unix_gateway() -> TestResult 
     }
     println!("xf5: gvisor_default host_uds=none listener_accepts=0 unix=BLOCKED");
 
-    let hostdirs = [root.join("host-a"), root.join("host-b")];
+    let host_directories = [root.join("host-a"), root.join("host-b")];
     let listeners = [
-        create_host_gateway(&hostdirs[0])?,
-        create_host_gateway(&hostdirs[1])?,
+        create_host_gateway(&host_directories[0])?,
+        create_host_gateway(&host_directories[1])?,
     ];
     let mut children: Vec<Child> = Vec::new();
-    for (index, hostdir) in hostdirs.iter().enumerate() {
+    for (index, host_directory) in host_directories.iter().enumerate() {
         let bundle = root.join(format!("bundle-{index}"));
         fs::create_dir_all(&bundle)?;
         let config = gvisor_config(
             &rootfs,
-            hostdir,
+            host_directory,
             uid,
             gid,
             &["unix:/run/xf5-host/host.sock"],
@@ -621,7 +621,7 @@ fn validate_kata_report(report: &str) -> TestResult {
 }
 
 #[test]
-#[ignore = "requires the privileged Kata lab started by mise run sandbox:linux-spike"]
+#[ignore = "requires the privileged Kata lab started by mise run spike:xf5:test"]
 fn kata_microvm_isolated_and_parallel_vsock_listeners_reject_neighbors() -> TestResult {
     let rootfs = env_required("XFEAT_XF5_KATA_ROOTFS")?;
     let vsock_host = env_required("XFEAT_XF5_VSOCK_HOST")?;

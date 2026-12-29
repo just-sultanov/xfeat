@@ -317,7 +317,7 @@ async fn insert_project_rows(
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
     let port = kafka_port();
@@ -341,7 +341,7 @@ async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
         DateTime::parse_from_rfc3339("2026-12-27T12:34:56.789123Z")?.with_timezone(&Utc);
     let linked_project_id = Uuid::now_v7();
     let insert_sql = format!(
-        "INSERT INTO projects RECORDS {{ _id: UUID '{project_id}', organization_id: UUID '{organization_id}', slug: 'spike-project', display_name: 'Spike Project', status: 'active', retry_count: 42::BIGINT, created_at: TIMESTAMP '{}', tags: ['rust', 'xtdb'], allowed_project_ids: [UUID '{linked_project_id}'], numbers: [1::BIGINT, 2::BIGINT], payload_json: '{{\"k\":1,\"nested\":{{\"a\":true}}}}', meta: {{ owner: 'team-a', levels: [1, 2] }} }};",
+        "INSERT INTO projects RECORDS {{ _id: UUID '{project_id}', organization_id: UUID '{organization_id}', slug: 'spike-project', display_name: 'Spike Project', status: 'active', retry_count: 42::BIGINT, created_at: TIMESTAMP '{}', tags: ['rust', 'xtdb'], allowed_project_ids: [UUID '{linked_project_id}'], numbers: [1::BIGINT, 2::BIGINT], payload: '{{\"k\":1,\"nested\":{{\"a\":true}}}}', meta: {{ owner: 'team-a', levels: [1, 2] }} }};",
         created_at.to_rfc3339_opts(SecondsFormat::Micros, true)
     );
     client.batch_execute(&insert_sql).await?;
@@ -349,7 +349,7 @@ async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
     let project_id_text = project_id.to_string();
     let rows = client
         .query(
-            "SELECT _id, organization_id, retry_count, created_at, tags, allowed_project_ids, numbers, payload_json, CAST(meta AS VARCHAR) AS meta_text FROM projects WHERE _id = $1::UUID",
+            "SELECT _id, organization_id, retry_count, created_at, tags, allowed_project_ids, numbers, payload, CAST(meta AS VARCHAR) AS meta_text FROM projects WHERE _id = $1::UUID",
             &[&project_id_text],
         )
         .await
@@ -372,7 +372,7 @@ async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
     let tags: Vec<String> = row.try_get("tags")?;
     let allowed_project_ids: serde_json::Value = row.try_get("allowed_project_ids")?;
     let numbers: Vec<i64> = row.try_get("numbers")?;
-    let payload_json: String = row.try_get("payload_json")?;
+    let payload: String = row.try_get("payload")?;
     let meta_text: String = row.try_get("meta_text")?;
 
     assert_eq!(returned_id, project_id);
@@ -389,11 +389,8 @@ async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
         Some(linked_project_id.to_string())
     );
     assert_eq!(numbers, vec![1_i64, 2_i64]);
-    let payload: serde_json::Value = serde_json::from_str(&payload_json).map_err(|error| {
-        test_error(format!(
-            "payload_json parse failed: {error}; value={payload_json:?}"
-        ))
-    })?;
+    let payload: serde_json::Value = serde_json::from_str(&payload)
+        .map_err(|error| test_error(format!("payload parse failed: {error}; value={payload:?}")))?;
     assert_eq!(payload.get("k").and_then(|value| value.as_i64()), Some(1));
     assert_eq!(
         payload
@@ -403,7 +400,7 @@ async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
         Some(true)
     );
     // XTDB returns native RECORD values as an EDN-like string when cast to VARCHAR;
-    // application JSON payloads therefore stay in *_json VARCHAR columns.
+    // application JSON payloads therefore stay in JSON-encoded VARCHAR columns.
     assert!(
         meta_text.contains("team-a"),
         "unexpected native record text: {meta_text}"
@@ -517,7 +514,7 @@ async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
     let port = kafka_port();
@@ -625,7 +622,7 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn local_attach_detach_roundtrip() -> TestResult {
     let port = local_port();
@@ -672,7 +669,7 @@ async fn local_attach_detach_roundtrip() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
     let port = authz_port();
@@ -826,7 +823,7 @@ async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn failed_attach_poisons_primary_source_log() -> TestResult {
     let port = poison_port();

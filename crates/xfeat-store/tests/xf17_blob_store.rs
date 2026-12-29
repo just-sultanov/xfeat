@@ -1,7 +1,7 @@
 //! XF-17 integration test for `S3BlobStore`: tenant-prefixed SeaweedFS upload
 //! and two-phase `s3_blob_references` `pending -> pinned`.
 //!
-//! Run with `mise run xf17:test` against the pinned SeaweedFS 4.59 and
+//! Run with `mise run spike:xf17:test` against the pinned SeaweedFS 4.59 and
 //! PostgreSQL 19 images.
 
 use std::error::Error;
@@ -46,7 +46,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     output
 }
 
-#[ignore = "requires PostgreSQL/SeaweedFS XF-17 stack; run mise run xf17:test"]
+#[ignore = "requires PostgreSQL/SeaweedFS XF-17 stack; run mise run spike:xf17:test"]
 #[tokio::test]
 async fn two_phase_blob_references_are_tenant_isolated() -> TestResult {
     let owner = PgPoolOptions::new()

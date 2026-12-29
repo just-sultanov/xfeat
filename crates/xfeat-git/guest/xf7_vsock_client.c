@@ -13,20 +13,20 @@ static int connect_vsock(unsigned int port) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);
     deadline.tv_sec += 8;
     for (;;) {
-        int fd = socket(AF_VSOCK, SOCK_STREAM, 0);
-        if (fd < 0) {
+        int descriptor = socket(AF_VSOCK, SOCK_STREAM, 0);
+        if (descriptor < 0) {
             perror("xf7-vsock-client: socket");
             return -1;
         }
-        struct sockaddr_vm addr;
-        memset(&addr, 0, sizeof(addr));
-        addr.svm_family = AF_VSOCK;
-        addr.svm_port = port;
-        addr.svm_cid = VMADDR_CID_HOST;
-        if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-            return fd;
+        struct sockaddr_vm address;
+        memset(&address, 0, sizeof(address));
+        address.svm_family = AF_VSOCK;
+        address.svm_port = port;
+        address.svm_cid = VMADDR_CID_HOST;
+        if (connect(descriptor, (struct sockaddr *)&address, sizeof(address)) == 0) {
+            return descriptor;
         }
-        close(fd);
+        close(descriptor);
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         if (now.tv_sec > deadline.tv_sec ||
@@ -54,8 +54,8 @@ int main(int argc, char **argv) {
     }
     char buffer[4096];
     for (;;) {
-        ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
-        if (n < 0) {
+        ssize_t read_count = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (read_count < 0) {
             if (errno == EINTR) {
                 continue;
             }
@@ -63,12 +63,12 @@ int main(int argc, char **argv) {
             close(vsock);
             return 1;
         }
-        if (n == 0) {
+        if (read_count == 0) {
             break;
         }
         ssize_t offset = 0;
-        while (offset < n) {
-            ssize_t sent = send(vsock, buffer + offset, (size_t)(n - offset), 0);
+        while (offset < read_count) {
+            ssize_t sent = send(vsock, buffer + offset, (size_t)(read_count - offset), 0);
             if (sent < 0) {
                 if (errno == EINTR) {
                     continue;
@@ -82,8 +82,8 @@ int main(int argc, char **argv) {
     }
     shutdown(vsock, SHUT_WR);
     for (;;) {
-        ssize_t n = recv(vsock, buffer, sizeof(buffer), 0);
-        if (n < 0) {
+        ssize_t read_count = recv(vsock, buffer, sizeof(buffer), 0);
+        if (read_count < 0) {
             if (errno == EINTR) {
                 continue;
             }
@@ -91,12 +91,12 @@ int main(int argc, char **argv) {
             close(vsock);
             return 1;
         }
-        if (n == 0) {
+        if (read_count == 0) {
             break;
         }
         ssize_t offset = 0;
-        while (offset < n) {
-            ssize_t written = write(STDOUT_FILENO, buffer + offset, (size_t)(n - offset));
+        while (offset < read_count) {
+            ssize_t written = write(STDOUT_FILENO, buffer + offset, (size_t)(read_count - offset));
             if (written < 0) {
                 if (errno == EINTR) {
                     continue;

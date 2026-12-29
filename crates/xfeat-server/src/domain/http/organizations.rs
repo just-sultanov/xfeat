@@ -17,7 +17,7 @@ use xfeat_xtdb::{XtdbError, organization_database_name};
 
 use super::{
     begin_bootstrap_idempotency_for_tx, bootstrap_replay_response, map_sql_error, parse_json_body,
-    parse_org_uuid, validate_display_name, validate_slug,
+    parse_organization_uuid, validate_display_name, validate_slug,
 };
 use crate::auth::AuthError;
 use crate::auth::crypto::{random_bytes, sha256_hex};
@@ -63,8 +63,8 @@ fn organization_view_from_row(row: OrganizationRow) -> OrganizationView {
         provisioning_status: row.7,
         retention_days: row.8,
         active_embedding_model: row.9,
-        parent_policy_floor_json: row.10,
-        policy_json: row.11,
+        parent_policy_floor: row.10,
+        policy: row.11,
     }
 }
 
@@ -75,7 +75,7 @@ pub(super) async fn fetch_organization_view_admin(
     let row: OrganizationRow = sqlx::query_as(
         "SELECT id, parent_organization_id, slug, display_name, xtdb_isolation_mode, \
                 xtdb_cluster_id, xtdb_database_name, provisioning_status, retention_days, \
-                active_embedding_model, parent_policy_floor_json, policy_json \
+                active_embedding_model, parent_policy_floor, policy \
          FROM organizations WHERE id = $1::UUID",
     )
     .bind(organization_id)
@@ -96,8 +96,8 @@ pub(super) struct OrganizationListItem {
     pub(super) provisioning_status: String,
     pub(super) retention_days: i32,
     pub(super) active_embedding_model: String,
-    pub(super) parent_policy_floor_json: Value,
-    pub(super) policy_json: Value,
+    pub(super) parent_policy_floor: Value,
+    pub(super) policy: Value,
     pub(super) role: crate::auth_context::OrganizationRole,
 }
 
@@ -136,8 +136,8 @@ pub(super) async fn list_organizations(
             provisioning_status: summary.provisioning_status,
             retention_days: summary.retention_days,
             active_embedding_model: summary.active_embedding_model,
-            parent_policy_floor_json: summary.parent_policy_floor_json,
-            policy_json: summary.policy_json,
+            parent_policy_floor: summary.parent_policy_floor,
+            policy: summary.policy,
             role: entry.role,
         });
     }
@@ -150,7 +150,7 @@ pub(super) async fn get_organization(
     Path(organization_uuid): Path<Uuid>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organization_id = parse_org_uuid(organization_uuid)?;
+    let organization_id = parse_organization_uuid(organization_uuid)?;
     let mut tx = service
         .pools
         .begin_tenant_tx(
@@ -177,7 +177,7 @@ pub(super) struct BootstrapOrganizationRequest {
     #[serde(default)]
     retention_days: Option<i32>,
     #[serde(default)]
-    policy_json: Option<Value>,
+    policy: Option<Value>,
 }
 
 pub(super) async fn bootstrap_organization(
@@ -211,8 +211,8 @@ pub(super) async fn bootstrap_organization(
         xtdb_cluster_id: request.xtdb_cluster_id,
         xtdb_isolation_mode: request.xtdb_isolation_mode,
         retention_days: request.retention_days.unwrap_or(90),
-        policy_json: request.policy_json.unwrap_or_else(|| json!({})),
-        parent_policy_floor_json: json!({}),
+        policy: request.policy.unwrap_or_else(|| json!({})),
+        parent_policy_floor: json!({}),
     };
     provision_organization(
         &service,
@@ -236,8 +236,8 @@ pub(super) struct ProvisionOrganizationInput {
     xtdb_cluster_id: Option<String>,
     xtdb_isolation_mode: Option<String>,
     retention_days: i32,
-    policy_json: Value,
-    parent_policy_floor_json: Value,
+    policy: Value,
+    parent_policy_floor: Value,
 }
 
 pub(super) struct ClusterChoice {
@@ -311,14 +311,14 @@ pub(super) async fn provision_organization(
             "retention_days must be greater than 0",
         ));
     }
-    if !input.policy_json.is_object() {
-        return Err(AuthError::validation("policy_json must be a JSON object"));
+    if !input.policy.is_object() {
+        return Err(AuthError::validation("policy must be a JSON object"));
     }
-    if !input.parent_policy_floor_json.is_object()
-        || serde_json::from_value::<SandboxPolicy>(input.parent_policy_floor_json.clone()).is_err()
+    if !input.parent_policy_floor.is_object()
+        || serde_json::from_value::<SandboxPolicy>(input.parent_policy_floor.clone()).is_err()
     {
         return Err(AuthError::validation(
-            "policy_floor_json must be a valid SandboxPolicy object",
+            "parent_policy_floor must be a valid SandboxPolicy object",
         ));
     }
     let key = super::idempotency_key_header(headers)?;
@@ -430,7 +430,7 @@ pub(super) async fn provision_organization(
             "INSERT INTO organizations \
              (id, parent_organization_id, slug, display_name, xtdb_isolation_mode, \
               xtdb_cluster_id, xtdb_database_name, provisioning_status, retention_days, \
-              parent_policy_floor_json, policy_json) \
+              parent_policy_floor, policy) \
              VALUES ($1::UUID, $2, $3, $4, $5, $6, $7, 'provisioning', $8, $9, $10)",
         )
         .bind(organization_id)
@@ -441,8 +441,8 @@ pub(super) async fn provision_organization(
         .bind(&cluster_id)
         .bind(&database_name)
         .bind(input.retention_days)
-        .bind(sqlx::types::Json(&input.parent_policy_floor_json))
-        .bind(sqlx::types::Json(&input.policy_json))
+        .bind(sqlx::types::Json(&input.parent_policy_floor))
+        .bind(sqlx::types::Json(&input.policy))
         .execute(&mut *admin_tx)
         .await
         .map_err(map_sql_error)?;
@@ -540,7 +540,7 @@ pub(super) async fn provision_organization(
     let mut initialization_sql = organization_database_initialization_sql();
     initialization_sql.push(format!(
         "INSERT INTO organization_controls RECORDS {{ _id: {}, organization_id: {}, \
-         xtdb_storage_kms_key_ref: {}, worker_cache_kms_key_ref: NULL, cache_epoch: 0::BIGINT }};",
+         xtdb_storage_kms_key_reference: {}, worker_cache_kms_key_reference: NULL, cache_epoch: 0::BIGINT }};",
         super::sql_literal(&format!("organization:{organization_id}")),
         super::uuid_literal(organization_id),
         super::sql_literal(&format!("kms://xtdb/storage/{organization_id}")),
@@ -647,9 +647,9 @@ pub(super) struct CreateChildOrganizationRequest {
     #[serde(default)]
     retention_days: Option<i32>,
     #[serde(default)]
-    policy_json: Option<Value>,
+    policy: Option<Value>,
     #[serde(default)]
-    policy_floor_json: Option<Value>,
+    parent_policy_floor: Option<Value>,
 }
 
 pub(super) async fn create_child_organization(
@@ -659,7 +659,7 @@ pub(super) async fn create_child_organization(
     body: Bytes,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
-    let parent_organization_id = parse_org_uuid(parent_uuid)?;
+    let parent_organization_id = parse_organization_uuid(parent_uuid)?;
     let request: CreateChildOrganizationRequest = parse_json_body(&body)?;
     let slug = validate_slug(&request.slug)?;
     let display_name = validate_display_name(&request.display_name)?;
@@ -707,10 +707,10 @@ pub(super) async fn create_child_organization(
                 .as_deref()
                 .and_then(|email| email.split_once('@').map(|(local, _)| local.to_string()))
         });
-    let floor = request.policy_floor_json.unwrap_or_else(|| json!({}));
+    let floor = request.parent_policy_floor.unwrap_or_else(|| json!({}));
     if serde_json::from_value::<SandboxPolicy>(floor.clone()).is_err() {
         return Err(AuthError::validation(
-            "policy_floor_json must be a valid SandboxPolicy object",
+            "parent_policy_floor must be a valid SandboxPolicy object",
         ));
     }
     let input = ProvisionOrganizationInput {
@@ -723,8 +723,8 @@ pub(super) async fn create_child_organization(
         xtdb_cluster_id: request.xtdb_cluster_id,
         xtdb_isolation_mode: request.xtdb_isolation_mode,
         retention_days: request.retention_days.unwrap_or(90),
-        policy_json: request.policy_json.unwrap_or_else(|| json!({})),
-        parent_policy_floor_json: floor,
+        policy: request.policy.unwrap_or_else(|| json!({})),
+        parent_policy_floor: floor,
     };
     provision_organization(
         &service,
@@ -745,7 +745,7 @@ pub(super) struct ChildOrganizationView {
     slug: String,
     display_name: String,
     provisioning_status: String,
-    parent_policy_floor_json: Value,
+    parent_policy_floor: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -759,7 +759,7 @@ pub(super) async fn list_child_organizations(
     Path(parent_uuid): Path<Uuid>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let parent_organization_id = parse_org_uuid(parent_uuid)?;
+    let parent_organization_id = parse_organization_uuid(parent_uuid)?;
     let mut tx = service
         .pools
         .begin_tenant_tx(
@@ -770,7 +770,7 @@ pub(super) async fn list_child_organizations(
         .await?;
     let _ctx = load_context(&mut tx, identity.user_id, parent_organization_id).await?;
     let rows: Result<Vec<ChildOrganizationRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT id, slug, display_name, provisioning_status, parent_policy_floor_json \
+        "SELECT id, slug, display_name, provisioning_status, parent_policy_floor \
          FROM list_child_organizations() ORDER BY id",
     )
     .fetch_all(tx.connection())
@@ -793,14 +793,14 @@ pub(super) async fn list_child_organizations(
     let items = rows
         .into_iter()
         .map(
-            |(id, slug, display_name, provisioning_status, parent_policy_floor_json)| {
+            |(id, slug, display_name, provisioning_status, parent_policy_floor)| {
                 ChildOrganizationView {
                     id,
                     parent_organization_id: parent_uuid,
                     slug,
                     display_name,
                     provisioning_status,
-                    parent_policy_floor_json,
+                    parent_policy_floor,
                 }
             },
         )
@@ -815,7 +815,7 @@ pub(super) async fn list_child_organizations(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UpdatePolicyFloorRequest {
-    policy_floor_json: Value,
+    parent_policy_floor: Value,
     #[serde(default)]
     child_organization_id: Option<Uuid>,
 }
@@ -831,16 +831,18 @@ pub(super) async fn update_child_policy_floor(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: UpdatePolicyFloorRequest = parse_json_body(&body)?;
-    let proposed: SandboxPolicy = serde_json::from_value(request.policy_floor_json.clone())
+    let proposed: SandboxPolicy = serde_json::from_value(request.parent_policy_floor.clone())
         .map_err(|error| {
-            AuthError::validation(format!("policy_floor_json is not a SandboxPolicy: {error}"))
+            AuthError::validation(format!(
+                "parent_policy_floor is not a SandboxPolicy: {error}"
+            ))
         })?;
-    let proposed_json = serde_json::to_value(&proposed)?;
+    let proposed_policy = serde_json::to_value(&proposed)?;
 
     let (parent_organization_id, child_uuid) = if let Some(child_uuid) =
         request.child_organization_id
     {
-        let parent_id = parse_org_uuid(path_uuid)?;
+        let parent_id = parse_organization_uuid(path_uuid)?;
         let mut tx = service
             .pools
             .begin_tenant_tx(
@@ -852,7 +854,7 @@ pub(super) async fn update_child_policy_floor(
         let ctx = load_context(&mut tx, identity.user_id, parent_id).await?;
         ctx.require_organization_owner()?;
         let current_row: Option<(Uuid, Value)> = sqlx::query_as(
-            "SELECT id, parent_policy_floor_json FROM list_child_organizations() WHERE id = $1::UUID",
+            "SELECT id, parent_policy_floor FROM list_child_organizations() WHERE id = $1::UUID",
         )
         .bind(child_uuid)
         .fetch_optional(tx.connection())
@@ -876,7 +878,7 @@ pub(super) async fn update_child_policy_floor(
         let child_uuid = path_uuid;
         let entries =
             list_user_organizations(&service.pools, &service.signer, identity.user_id).await?;
-        let mut parent_org: Option<OrganizationId> = None;
+        let mut parent_organization: Option<OrganizationId> = None;
         for entry in entries {
             if !entry.role.is_owner() {
                 continue;
@@ -890,7 +892,7 @@ pub(super) async fn update_child_policy_floor(
                 )
                 .await?;
             let rows: Vec<(Uuid, Value)> = sqlx::query_as(
-                "SELECT id, parent_policy_floor_json FROM list_child_organizations() WHERE id = $1::UUID",
+                "SELECT id, parent_policy_floor FROM list_child_organizations() WHERE id = $1::UUID",
             )
             .bind(child_uuid)
             .fetch_all(tx.connection())
@@ -911,11 +913,11 @@ pub(super) async fn update_child_policy_floor(
                         error.message().to_string(),
                     )
                 })?;
-                parent_org = Some(entry.organization_id);
+                parent_organization = Some(entry.organization_id);
                 break;
             }
         }
-        let Some(parent_id) = parent_org else {
+        let Some(parent_id) = parent_organization else {
             return Err(AuthError::not_found(
                 "child organization not found under an organization owned by the caller",
             ));
@@ -940,7 +942,7 @@ pub(super) async fn update_child_policy_floor(
     let ctx = load_context(&mut tx, identity.user_id, parent_organization_id).await?;
     ctx.require_organization_owner()?;
     let current_row: Option<(Uuid, Value)> = sqlx::query_as(
-        "SELECT id, parent_policy_floor_json FROM list_child_organizations() WHERE id = $1::UUID",
+        "SELECT id, parent_policy_floor FROM list_child_organizations() WHERE id = $1::UUID",
     )
     .bind(child_uuid)
     .fetch_optional(tx.connection())
@@ -960,7 +962,7 @@ pub(super) async fn update_child_policy_floor(
     })?;
     sqlx::query("SELECT update_child_policy_floor($1::UUID, $2::JSONB)")
         .bind(child_uuid)
-        .bind(sqlx::types::Json(&proposed_json))
+        .bind(sqlx::types::Json(&proposed_policy))
         .execute(tx.connection())
         .await
         .map_err(map_sql_error)?;
@@ -968,7 +970,7 @@ pub(super) async fn update_child_policy_floor(
         status: 200,
         body: json!({
             "child_organization_id": child_uuid,
-            "parent_policy_floor_json": proposed_json,
+            "parent_policy_floor": proposed_policy,
         }),
     };
     finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
@@ -982,7 +984,7 @@ pub(super) struct InvitationView {
     organization_id: Uuid,
     invited_email: String,
     role: crate::auth_context::OrganizationRole,
-    initial_project_roles_json: Value,
+    initial_project_roles: Value,
     invited_by_user_id: Uuid,
     expires_at: DateTime<Utc>,
     accepted_at: Option<DateTime<Utc>>,
@@ -1016,7 +1018,7 @@ fn invitation_view(row: InvitationRow) -> Result<InvitationView, AuthError> {
         organization_id: row.1,
         invited_email: row.2,
         role,
-        initial_project_roles_json: row.4,
+        initial_project_roles: row.4,
         invited_by_user_id: row.5,
         expires_at: row.6,
         accepted_at: row.7,
@@ -1031,7 +1033,7 @@ pub(super) async fn list_invitations(
     Path(organization_uuid): Path<Uuid>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organization_id = parse_org_uuid(organization_uuid)?;
+    let organization_id = parse_organization_uuid(organization_uuid)?;
     let mut tx = service
         .pools
         .begin_tenant_tx(
@@ -1043,7 +1045,7 @@ pub(super) async fn list_invitations(
     let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
     ctx.require_organization_admin()?;
     let rows: Vec<InvitationRow> = sqlx::query_as(
-        "SELECT id, organization_id, invited_email, role, initial_project_roles_json, \
+        "SELECT id, organization_id, invited_email, role, initial_project_roles, \
                 invited_by_user_id, expires_at, accepted_at, accepted_by_user_id, created_at \
          FROM organization_invitations WHERE organization_id = $1::UUID \
          ORDER BY created_at DESC, id DESC",
@@ -1079,7 +1081,7 @@ pub(super) async fn delete_invitation(
     body: Bytes,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
-    let organization_id = parse_org_uuid(organization_uuid)?;
+    let organization_id = parse_organization_uuid(organization_uuid)?;
     let invitation_id = match query.invitation_id {
         Some(id) => id,
         None => {
@@ -1155,12 +1157,12 @@ fn initial_project_roles_for_acceptance(
     role: crate::auth_context::OrganizationRole,
     value: &Value,
 ) -> Result<Vec<AcceptedProjectRoleView>, AuthError> {
-    if role == crate::auth_context::OrganizationRole::Auditor {
+    if role == crate::auth_context::OrganizationRole::OrganizationAuditor {
         return Ok(Vec::new());
     }
     let entries = value
         .as_array()
-        .ok_or_else(|| AuthError::internal("stored initial_project_roles_json is not an array"))?;
+        .ok_or_else(|| AuthError::internal("stored initial_project_roles is not an array"))?;
     let mut roles = Vec::with_capacity(entries.len());
     for entry in entries {
         let project_id = entry
@@ -1168,14 +1170,14 @@ fn initial_project_roles_for_acceptance(
             .and_then(Value::as_str)
             .and_then(|value| Uuid::parse_str(value).ok())
             .ok_or_else(|| {
-                AuthError::validation("initial_project_roles_json contains an invalid project_id")
+                AuthError::validation("initial_project_roles contains an invalid project_id")
             })?;
         let project_role = entry
             .get("project_role")
             .and_then(Value::as_str)
             .and_then(crate::auth_context::ProjectRole::parse)
             .ok_or_else(|| {
-                AuthError::validation("initial_project_roles_json contains an invalid project_role")
+                AuthError::validation("initial_project_roles contains an invalid project_role")
             })?;
         roles.push(AcceptedProjectRoleView {
             project_id,
@@ -1209,7 +1211,7 @@ pub(super) async fn accept_invitation(
             "invalid or expired invitation token",
         ));
     };
-    let organization_id = parse_org_uuid(organization_uuid)?;
+    let organization_id = parse_organization_uuid(organization_uuid)?;
     let mut tx = service
         .pools
         .begin_tenant_tx(
@@ -1241,7 +1243,7 @@ pub(super) async fn accept_invitation(
         }
     };
     let invitation_row: Option<InvitationAcceptanceRow> = sqlx::query_as(
-        "SELECT invited_email, role, initial_project_roles_json, accepted_at, expires_at \
+        "SELECT invited_email, role, initial_project_roles, accepted_at, expires_at \
              FROM organization_invitations \
              WHERE id = $1::UUID AND token_sha256 = $2 AND organization_id = $3::UUID \
              FOR UPDATE",

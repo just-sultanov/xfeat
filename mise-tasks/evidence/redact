@@ -2,30 +2,30 @@
 #MISE description="Redact local repository, home and host paths from spike evidence logs"
 set -euo pipefail
 
-repo_root="$(git rev-parse --show-toplevel)"
-cd "$repo_root"
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
 
 escape_sed() {
   printf '%s' "$1" | sed 's/[][\\.^$*+?(){}#|]/\\&/g'
 }
 
-repo_root_escaped="$(escape_sed "$repo_root")"
-repo_name="${repo_root##*/}"
-repo_name_escaped="$(escape_sed "$repo_name")"
+repository_root_escaped="$(escape_sed "$repository_root")"
+repository_name="${repository_root##*/}"
+repository_name_escaped="$(escape_sed "$repository_name")"
 
 redact_args=(
   -E
-  -e "s#${repo_root_escaped}([^[:alnum:]_-]|$)#<repo>\\1#g"
-  -e "s#/(home|Users)/[^/[:space:]]+(/[^/[:space:]]+)*/${repo_name_escaped}([^[:alnum:]_-]|$)#<repo>\\3#g"
-  -e "s#~/[^/[:space:]]+(/[^/[:space:]]+)*/${repo_name_escaped}([^[:alnum:]_-]|$)#<repo>\\2#g"
+  -e "s#${repository_root_escaped}([^[:alnum:]_-]|$)#<repository>\\1#g"
+  -e "s#/(home|Users)/[^/[:space:]]+(/[^/[:space:]]+)*/${repository_name_escaped}([^[:alnum:]_-]|$)#<repository>\\3#g"
+  -e "s#~/[^/[:space:]]+(/[^/[:space:]]+)*/${repository_name_escaped}([^[:alnum:]_-]|$)#<repository>\\2#g"
   -e 's#/(home|Users)/[^/[:space:]]+#<home>#g'
 )
 
 home_dir="${HOME:-}"
-if [ -n "$home_dir" ] && [ "${repo_root#"$home_dir"/}" != "$repo_root" ]; then
-  repo_relative="${repo_root#"$home_dir"/}"
-  repo_relative_escaped="$(escape_sed "$repo_relative")"
-  redact_args+=(-e "s#~/${repo_relative_escaped}([^[:alnum:]_-]|$)#<repo>\\1#g")
+if [ -n "$home_dir" ] && [ "${repository_root#"$home_dir"/}" != "$repository_root" ]; then
+  repository_relative="${repository_root#"$home_dir"/}"
+  repository_relative_escaped="$(escape_sed "$repository_relative")"
+  redact_args+=(-e "s#~/${repository_relative_escaped}([^[:alnum:]_-]|$)#<repository>\\1#g")
 fi
 
 host_name="$(hostname 2>/dev/null || true)"

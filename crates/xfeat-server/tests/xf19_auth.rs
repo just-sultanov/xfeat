@@ -3,7 +3,7 @@
 //! brute-force/enumeration protection, JWKS rotation, JIT refusal, single-use
 //! WS tickets and Run-Scoped JWT keys.
 //!
-//! Run with `mise run xf19:test` against the pinned PostgreSQL 19 image.
+//! Run with `mise run spike:xf19:test` against the pinned PostgreSQL 19 image.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -311,7 +311,7 @@ fn session_from_reply(reply: &Reply) -> TestResult<Session> {
     })
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run xf19:test"]
+#[ignore = "requires PostgreSQL 19; run mise run spike:xf19:test"]
 #[tokio::test]
 async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     let owner = connect_owner().await?;
@@ -325,7 +325,7 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     let server = spawn_auth_server("127.0.0.1:0", service)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let base = format!("http://{}", server.addr());
+    let base = format!("http://{}", server.address());
     let client = http_client()?;
     let app_url = required_env("XFEAT_XF19_APP_URL")?;
 
@@ -478,17 +478,17 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
         csrf_hash.as_deref(),
         Some(sha256_hex(login_session.csrf_token.as_bytes()).as_str())
     );
-    let refresh_enc_empty: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM bff_sessions WHERE session_id_sha256 = $1 AND refresh_token_enc IS NULL",
+    let refresh_token_encrypted_empty: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM bff_sessions WHERE session_id_sha256 = $1 AND refresh_token_encrypted IS NULL",
     )
     .bind(&session_hash)
     .fetch_one(&owner)
     .await?;
-    assert_eq!(refresh_enc_empty, 1);
+    assert_eq!(refresh_token_encrypted_empty, 1);
 
     let dummy_before = service_handle
-        .password_stats()
-        .ok_or_else(|| test_error("missing local stats"))?
+        .password_statistics()
+        .ok_or_else(|| test_error("missing local statistics"))?
         .dummy_verifications;
     let wrong_password = local_login(&client, &base, "owner@example.com", "wrong-password").await?;
     let unknown_login =
@@ -501,8 +501,8 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
         Some("INVALID_CREDENTIALS")
     );
     let dummy_after = service_handle
-        .password_stats()
-        .ok_or_else(|| test_error("missing local stats"))?
+        .password_statistics()
+        .ok_or_else(|| test_error("missing local statistics"))?
         .dummy_verifications;
     assert!(dummy_after > dummy_before);
 
@@ -744,7 +744,7 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
         "INSERT INTO organizations \
          (id, slug, display_name, xtdb_isolation_mode, xtdb_cluster_id, xtdb_database_name, \
           provisioning_status) \
-         VALUES ($1, 'xf19-org', 'XF-19 Org', 'shared_cluster', 'xf19-shared', $2, 'active')",
+         VALUES ($1, 'xf19-organization', 'XF-19 Organization', 'shared_cluster', 'xf19-shared', $2, 'active')",
     )
     .bind(organization_uuid)
     .bind(&organization_database)
@@ -758,13 +758,13 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     let inviter_id = parse_uuid(&session_a.user_id.to_string())?;
     sqlx::query(
         "INSERT INTO organization_invitations \
-         (id, organization_id, invited_email, role, initial_project_roles_json, token_sha256, \
+         (id, organization_id, invited_email, role, initial_project_roles, token_sha256, \
           invited_by_user_id, expires_at) \
-         VALUES ($1, $2, 'Invitee@Example.COM', 'member', $3, $4, $5, now() + interval '1 hour')",
+         VALUES ($1, $2, 'Invitee@Example.COM', 'organization_member', $3, $4, $5, now() + interval '1 hour')",
     )
     .bind(invitation_id)
     .bind(organization_uuid)
-    .bind(json!([{ "project_id": project_id.to_string(), "project_role": "member" }]))
+    .bind(json!([{ "project_id": project_id.to_string(), "project_role": "project_member" }]))
     .bind(&invitation_hash)
     .bind(inviter_id)
     .execute(&superuser)
@@ -813,7 +813,7 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     .bind(invitee_id.as_uuid())
     .fetch_optional(&superuser)
     .await?;
-    assert_eq!(membership_role.as_deref(), Some("member"));
+    assert_eq!(membership_role.as_deref(), Some("organization_member"));
     let project_roles: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT project_id, project_role FROM organization_membership_projects \
          WHERE organization_id = $1 AND user_id = $2",
@@ -822,7 +822,10 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     .bind(invitee_id.as_uuid())
     .fetch_all(&superuser)
     .await?;
-    assert_eq!(project_roles, vec![(project_id, "member".to_string())]);
+    assert_eq!(
+        project_roles,
+        vec![(project_id, "project_member".to_string())]
+    );
     let invitation_state: (Option<DateTime<Utc>>, Option<Uuid>) = sqlx::query_as(
         "SELECT accepted_at, accepted_by_user_id FROM organization_invitations WHERE id = $1",
     )
@@ -850,9 +853,9 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     let hash2 = sha256_hex(token2.as_bytes());
     sqlx::query(
         "INSERT INTO organization_invitations \
-         (id, organization_id, invited_email, role, initial_project_roles_json, token_sha256, \
+         (id, organization_id, invited_email, role, initial_project_roles, token_sha256, \
           invited_by_user_id, expires_at) \
-         VALUES ($1, $2, 'race@example.com', 'member', '[]'::jsonb, $3, $4, now() + interval '1 hour')",
+         VALUES ($1, $2, 'race@example.com', 'organization_member', '[]'::jsonb, $3, $4, now() + interval '1 hour')",
     )
     .bind(invitation2)
     .bind(organization_uuid)
@@ -1146,7 +1149,7 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     let ip_server = spawn_auth_server("127.0.0.1:0", ip_service)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let ip_base = format!("http://{}", ip_server.addr());
+    let ip_base = format!("http://{}", ip_server.address());
     for attempt in 0..3 {
         let reply = local_login(
             &client,
@@ -1175,7 +1178,7 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     }
     for task in tasks {
         let hasher = task.await?;
-        assert!(hasher.stats().max_concurrent <= 1);
+        assert!(hasher.statistics().max_concurrent <= 1);
     }
 
     // 13. Disabled user is refused by every credential/session/token path.
@@ -1334,7 +1337,7 @@ impl MockIdp {
         self.lock().codes.insert(code.to_string(), value);
     }
 
-    fn stats(&self) -> (u64, u64, Option<String>) {
+    fn statistics(&self) -> (u64, u64, Option<String>) {
         let guard = self.lock();
         (
             guard.token_exchanges,
@@ -1520,7 +1523,7 @@ async fn token_handler(
     }
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run xf19:test"]
+#[ignore = "requires PostgreSQL 19; run mise run spike:xf19:test"]
 #[tokio::test]
 async fn oidc_bff_jwks_rotation_jit_and_run_scoped_jwt() -> TestResult {
     let owner = connect_owner().await?;
@@ -1533,8 +1536,8 @@ async fn oidc_bff_jwks_rotation_jit_and_run_scoped_jwt() -> TestResult {
         seed: [0x11; 32],
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let issuer = format!("http://{addr}");
+    let address = listener.local_addr()?;
+    let issuer = format!("http://{address}");
     let idp = MockIdp::new(
         issuer.clone(),
         "xfeat-web",
@@ -1582,7 +1585,7 @@ async fn oidc_bff_jwks_rotation_jit_and_run_scoped_jwt() -> TestResult {
     let server = spawn_auth_server("127.0.0.1:0", service)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let base = format!("http://{}", server.addr());
+    let base = format!("http://{}", server.address());
     let client = http_client()?;
 
     // Local endpoints are unavailable in oidc mode.
@@ -1661,7 +1664,7 @@ async fn oidc_bff_jwks_rotation_jit_and_run_scoped_jwt() -> TestResult {
             && cookie.contains("Secure")
             && cookie.contains("SameSite=Strict")
     ));
-    let (exchanges, _, verifier) = idp.stats();
+    let (exchanges, _, verifier) = idp.statistics();
     assert_eq!(exchanges, 1);
     let verifier = verifier.ok_or_else(|| test_error("missing recorded code_verifier"))?;
     assert_eq!(
@@ -1679,7 +1682,7 @@ async fn oidc_bff_jwks_rotation_jit_and_run_scoped_jwt() -> TestResult {
     // Refresh token is encrypted with KEK + session_id_sha256 AAD.
     let session_hash = sha256_hex(session.cookie_token.as_bytes());
     let encrypted_row: Option<EncryptedRefreshRow> = sqlx::query_as(
-        "SELECT refresh_token_enc, refresh_token_nonce FROM bff_sessions WHERE session_id_sha256 = $1",
+        "SELECT refresh_token_encrypted, refresh_token_nonce FROM bff_sessions WHERE session_id_sha256 = $1",
     )
     .bind(&session_hash)
     .fetch_optional(&owner)
@@ -1789,22 +1792,23 @@ async fn oidc_bff_jwks_rotation_jit_and_run_scoped_jwt() -> TestResult {
             .await?;
     assert_eq!(old_present, 0);
     let new_row: Option<RotatedRefreshRow> = sqlx::query_as(
-        "SELECT refresh_token_enc, refresh_token_nonce, expires_at \
+        "SELECT refresh_token_encrypted, refresh_token_nonce, expires_at \
          FROM bff_sessions WHERE session_id_sha256 = $1",
     )
     .bind(&new_hash)
     .fetch_optional(&owner)
     .await?;
-    let (new_enc, new_nonce, new_expiry) =
+    let (new_encrypted, new_nonce, new_expiry) =
         new_row.ok_or_else(|| test_error("missing rotated session row"))?;
     assert!(new_expiry > old_expiry + chrono::Duration::minutes(5));
-    let new_enc = new_enc.ok_or_else(|| test_error("missing new encrypted refresh token"))?;
+    let new_encrypted =
+        new_encrypted.ok_or_else(|| test_error("missing new encrypted refresh token"))?;
     let new_nonce = new_nonce.ok_or_else(|| test_error("missing new nonce"))?;
     let decrypted2 = cipher
-        .decrypt(&new_enc, &new_nonce, &new_hash)
+        .decrypt(&new_encrypted, &new_nonce, &new_hash)
         .map_err(|error| test_error(error.to_string()))?;
     assert_eq!(decrypted2, b"refresh-2");
-    assert_eq!(idp.stats().1, 1);
+    assert_eq!(idp.statistics().1, 1);
     let old_cookie_refresh = send_post_json(
         &client,
         &format!("{base}/v1/auth/refresh"),

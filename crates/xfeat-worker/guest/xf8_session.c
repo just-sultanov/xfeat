@@ -26,11 +26,11 @@
 #define SESSION_ROOT WORKSPACE_ROOT "/session"
 #define MAX_FRAME_SIZE (64 * 1024 * 1024)
 
-static int send_all(int fd, const void *buffer, size_t length) {
+static int send_all(int descriptor, const void *buffer, size_t length) {
   const char *bytes = (const char *)buffer;
   size_t offset = 0;
   while (offset < length) {
-    ssize_t sent = send(fd, bytes + offset, length - offset, 0);
+    ssize_t sent = send(descriptor, bytes + offset, length - offset, 0);
     if (sent < 0) {
       if (errno == EINTR) {
         continue;
@@ -42,11 +42,11 @@ static int send_all(int fd, const void *buffer, size_t length) {
   return 0;
 }
 
-static int write_all_fd(int fd, const void *buffer, size_t length) {
+static int write_all_descriptor(int descriptor, const void *buffer, size_t length) {
   const char *bytes = (const char *)buffer;
   size_t offset = 0;
   while (offset < length) {
-    ssize_t written = write(fd, bytes + offset, length - offset);
+    ssize_t written = write(descriptor, bytes + offset, length - offset);
     if (written < 0) {
       if (errno == EINTR) {
         continue;
@@ -58,7 +58,7 @@ static int write_all_fd(int fd, const void *buffer, size_t length) {
   return 0;
 }
 
-static int sendf(int fd, const char *format, ...) {
+static int sendf(int descriptor, const char *format, ...) {
   char buffer[8192];
   va_list args;
   va_start(args, format);
@@ -67,14 +67,14 @@ static int sendf(int fd, const char *format, ...) {
   if (length < 0 || (size_t)length >= sizeof(buffer)) {
     return -1;
   }
-  return send_all(fd, buffer, (size_t)length);
+  return send_all(descriptor, buffer, (size_t)length);
 }
 
-static int read_line(int fd, char *buffer, size_t capacity) {
+static int read_line(int descriptor, char *buffer, size_t capacity) {
   size_t length = 0;
   while (length + 1 < capacity) {
     char byte = 0;
-    ssize_t got = recv(fd, &byte, 1, 0);
+    ssize_t got = recv(descriptor, &byte, 1, 0);
     if (got < 0) {
       if (errno == EINTR) {
         continue;
@@ -95,11 +95,11 @@ static int read_line(int fd, char *buffer, size_t capacity) {
   return (int)length;
 }
 
-static int read_exact(int fd, void *buffer, size_t length) {
+static int read_exact(int descriptor, void *buffer, size_t length) {
   char *bytes = (char *)buffer;
   size_t offset = 0;
   while (offset < length) {
-    ssize_t got = recv(fd, bytes + offset, length - offset, 0);
+    ssize_t got = recv(descriptor, bytes + offset, length - offset, 0);
     if (got < 0) {
       if (errno == EINTR) {
         continue;
@@ -149,12 +149,12 @@ static int write_file(const char *path, const void *data, size_t length) {
   if (mkdir_p(parent) != 0) {
     return -1;
   }
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (fd < 0) {
+  int descriptor = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (descriptor < 0) {
     return -1;
   }
-  int result = write_all_fd(fd, data, length);
-  if (close(fd) != 0) {
+  int result = write_all_descriptor(descriptor, data, length);
+  if (close(descriptor) != 0) {
     return -1;
   }
   return result;
@@ -165,18 +165,18 @@ static int write_text(const char *path, const char *text) {
 }
 
 static int read_text(const char *path, char *buffer, size_t capacity) {
-  int fd = open(path, O_RDONLY);
-  if (fd < 0) {
+  int descriptor = open(path, O_RDONLY);
+  if (descriptor < 0) {
     return -1;
   }
   size_t offset = 0;
   while (offset + 1 < capacity) {
-    ssize_t got = read(fd, buffer + offset, capacity - 1 - offset);
+    ssize_t got = read(descriptor, buffer + offset, capacity - 1 - offset);
     if (got < 0) {
       if (errno == EINTR) {
         continue;
       }
-      close(fd);
+      close(descriptor);
       return -1;
     }
     if (got == 0) {
@@ -184,7 +184,7 @@ static int read_text(const char *path, char *buffer, size_t capacity) {
     }
     offset += (size_t)got;
   }
-  close(fd);
+  close(descriptor);
   buffer[offset] = 0;
   return 0;
 }
@@ -192,8 +192,8 @@ static int read_text(const char *path, char *buffer, size_t capacity) {
 static int append_transcript(int turn, const char *node, const char *text) {
   char path[512];
   snprintf(path, sizeof(path), "%s/transcript.jsonl", SESSION_ROOT);
-  int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-  if (fd < 0) {
+  int descriptor = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (descriptor < 0) {
     return -1;
   }
   char line[1024];
@@ -201,11 +201,11 @@ static int append_transcript(int turn, const char *node, const char *text) {
                         "{\"turn\":%d,\"node\":\"%s\",\"text\":\"%s\"}\n", turn,
                         node, text);
   if (length < 0 || (size_t)length >= sizeof(line)) {
-    close(fd);
+    close(descriptor);
     return -1;
   }
-  int result = write_all_fd(fd, line, (size_t)length);
-  if (close(fd) != 0) {
+  int result = write_all_descriptor(descriptor, line, (size_t)length);
+  if (close(descriptor) != 0) {
     return -1;
   }
   return result;
@@ -269,7 +269,7 @@ static int write_session_state(const char *session_id, const char *node,
   return write_file(path, content, (size_t)length);
 }
 
-static int export_directory(int fd, const char *root_relative,
+static int export_directory(int descriptor, const char *root_relative,
                             const char *real_path) {
   DIR *directory = opendir(real_path);
   if (!directory) {
@@ -292,13 +292,13 @@ static int export_directory(int fd, const char *root_relative,
       break;
     }
     if (S_ISDIR(metadata.st_mode)) {
-      if (export_directory(fd, child_relative, child_real) != 0) {
+      if (export_directory(descriptor, child_relative, child_real) != 0) {
         result = -1;
         break;
       }
     } else if (S_ISREG(metadata.st_mode)) {
       if (strstr(child_relative, "..") != NULL ||
-          sendf(fd, "FILE %s %lld\n", child_relative,
+          sendf(descriptor, "FILE %s %lld\n", child_relative,
                 (long long)metadata.st_size) != 0) {
         result = -1;
         break;
@@ -318,7 +318,7 @@ static int export_directory(int fd, const char *root_relative,
           result = -1;
           break;
         }
-        if (send_all(fd, buffer, (size_t)got) != 0) {
+        if (send_all(descriptor, buffer, (size_t)got) != 0) {
           result = -1;
           break;
         }
@@ -337,14 +337,14 @@ static int export_directory(int fd, const char *root_relative,
   return result;
 }
 
-static int export_snapshot(int fd) {
-  if (export_directory(fd, "rw", RW_ROOT) != 0) {
+static int export_snapshot(int descriptor) {
+  if (export_directory(descriptor, "rw", RW_ROOT) != 0) {
     return -1;
   }
-  if (export_directory(fd, "session", SESSION_ROOT) != 0) {
+  if (export_directory(descriptor, "session", SESSION_ROOT) != 0) {
     return -1;
   }
-  return send_all(fd, "END\n", 4);
+  return send_all(descriptor, "END\n", 4);
 }
 
 static int connect_guest_socket(const char *path) {
@@ -353,17 +353,17 @@ static int connect_guest_socket(const char *path) {
     return -1;
   }
   for (int attempt = 0; attempt < 200; attempt++) {
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) {
+    int descriptor = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (descriptor < 0) {
       return -1;
     }
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
     strcpy(address.sun_path, path);
-    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) == 0) {
-      return fd;
+    if (connect(descriptor, (struct sockaddr *)&address, sizeof(address)) == 0) {
+      return descriptor;
     }
-    close(fd);
+    close(descriptor);
     usleep(50 * 1000);
   }
   return -1;
@@ -371,14 +371,14 @@ static int connect_guest_socket(const char *path) {
 
 static int initialize_agent_session(const char *session_id, const char *node,
                                     int turns) {
-  if (mkdir_p(RW_ROOT "/agent") != 0 || mkdir_p(RW_ROOT "/repo/src") != 0 ||
+  if (mkdir_p(RW_ROOT "/agent") != 0 || mkdir_p(RW_ROOT "/repository/src") != 0 ||
       mkdir_p(SESSION_ROOT) != 0) {
     return -1;
   }
   char content[512];
   snprintf(content, sizeof(content), "main file for session %s on %s\n",
            session_id, node);
-  if (write_text(RW_ROOT "/repo/src/main.txt", content) != 0) {
+  if (write_text(RW_ROOT "/repository/src/main.txt", content) != 0) {
     return -1;
   }
   for (int turn = 1; turn <= turns; turn++) {
@@ -404,11 +404,11 @@ static int safe_restore_path(const char *path) {
   return strncmp(path, "rw/", 3) == 0 || strncmp(path, "session/", 8) == 0;
 }
 
-static int receive_restore(int fd, const char *expected_session,
+static int receive_restore(int descriptor, const char *expected_session,
                            int *turns_before) {
   for (;;) {
     char header[2048];
-    if (read_line(fd, header, sizeof(header)) < 0) {
+    if (read_line(descriptor, header, sizeof(header)) < 0) {
       return -1;
     }
     if (strcmp(header, "RESTORE_END") == 0) {
@@ -455,12 +455,12 @@ static int receive_restore(int fd, const char *expected_session,
         close(file);
         return -1;
       }
-      if (read_exact(fd, buffer, (size_t)size) != 0) {
+      if (read_exact(descriptor, buffer, (size_t)size) != 0) {
         free(buffer);
         close(file);
         return -1;
       }
-      if (write_all_fd(file, buffer, (size_t)size) != 0) {
+      if (write_all_descriptor(file, buffer, (size_t)size) != 0) {
         free(buffer);
         close(file);
         return -1;
@@ -485,60 +485,60 @@ static int receive_restore(int fd, const char *expected_session,
   return 0;
 }
 
-static int run_agent(int fd, const char *node, const char *session_id,
+static int run_agent(int descriptor, const char *node, const char *session_id,
                      int initial_turns) {
   if (initialize_agent_session(session_id, node, initial_turns) != 0) {
     return 1;
   }
-  if (sendf(fd, "READY role=agent session_id=%s turns=%d node=%s\n", session_id,
+  if (sendf(descriptor, "READY role=agent session_id=%s turns=%d node=%s\n", session_id,
             initial_turns, node) != 0) {
     return 1;
   }
   int quiesced_turns = initial_turns;
   for (;;) {
     char line[1024];
-    if (read_line(fd, line, sizeof(line)) < 0) {
+    if (read_line(descriptor, line, sizeof(line)) < 0) {
       return 1;
     }
     if (strcmp(line, "QUIESCE") == 0) {
       quiesced_turns = initial_turns;
-      if (sendf(fd, "QUIESCED session_id=%s turns=%d node=%s\n", session_id,
+      if (sendf(descriptor, "QUIESCED session_id=%s turns=%d node=%s\n", session_id,
                 quiesced_turns, node) != 0) {
         return 1;
       }
     } else if (strcmp(line, "EXPORT") == 0) {
-      if (export_snapshot(fd) != 0) {
+      if (export_snapshot(descriptor) != 0) {
         return 1;
       }
     } else if (strcmp(line, "STOP") == 0) {
-      send_all(fd, "STOPPED\n", 8);
+      send_all(descriptor, "STOPPED\n", 8);
       return 0;
     } else {
-      sendf(fd, "ERROR unknown-command\n");
+      sendf(descriptor, "ERROR unknown-command\n");
       return 1;
     }
   }
 }
 
-static int run_restore(int fd, const char *node, const char *session_id) {
-  if (sendf(fd, "READY role=restore session_id=%s turns=0 node=%s\n", session_id,
+static int run_restore(int descriptor, const char *node, const char *session_id) {
+  if (sendf(descriptor, "READY role=restore session_id=%s turns=0 node=%s\n", session_id,
             node) != 0) {
     return 1;
   }
   int current_turns = 0;
   for (;;) {
     char line[1024];
-    if (read_line(fd, line, sizeof(line)) < 0) {
+    if (read_line(descriptor, line, sizeof(line)) < 0) {
       return 1;
     }
     if (strncmp(line, "RESTORE_BEGIN ", 14) == 0) {
       int turns_before = 0;
-      if (receive_restore(fd, session_id, &turns_before) != 0) {
-        sendf(fd, "ERROR restore-failed\n");
+      if (receive_restore(descriptor, session_id, &turns_before) != 0) {
+        sendf(descriptor, "ERROR restore-failed\n");
         return 1;
       }
       current_turns = turns_before;
-      if (sendf(fd, "RESTORED session_id=%s turns_before=%d\n", session_id,
+      if (sendf(descriptor, "RESTORED session_id=%s turns_before=%d\n", session_id,
                 turns_before) != 0) {
         return 1;
       }
@@ -549,7 +549,7 @@ static int run_restore(int fd, const char *node, const char *session_id) {
       int last_turn = 0;
       if (parse_session_state(state_session, sizeof(state_session), state_node,
                               sizeof(state_node), &last_turn) != 0) {
-        sendf(fd, "ERROR state-unreadable\n");
+        sendf(descriptor, "ERROR state-unreadable\n");
         return 1;
       }
       int turns_after = last_turn + 1;
@@ -563,29 +563,29 @@ static int run_restore(int fd, const char *node, const char *session_id) {
           append_transcript(turns_after, target_node,
                             "explicit semantic restart") != 0 ||
           write_session_state(state_session, target_node, turns_after) != 0) {
-        sendf(fd, "ERROR resume-write-failed\n");
+        sendf(descriptor, "ERROR resume-write-failed\n");
         return 1;
       }
       current_turns = turns_after;
-      if (sendf(fd,
+      if (sendf(descriptor,
                 "RESUMED session_id=%s turns_before=%d turns_after=%d node=%s\n",
                 state_session, last_turn, turns_after, target_node) != 0) {
         return 1;
       }
     } else if (strcmp(line, "QUIESCE") == 0) {
-      if (sendf(fd, "QUIESCED session_id=%s turns=%d node=%s\n", session_id,
+      if (sendf(descriptor, "QUIESCED session_id=%s turns=%d node=%s\n", session_id,
                 current_turns, node) != 0) {
         return 1;
       }
     } else if (strcmp(line, "EXPORT") == 0) {
-      if (export_snapshot(fd) != 0) {
+      if (export_snapshot(descriptor) != 0) {
         return 1;
       }
     } else if (strcmp(line, "STOP") == 0) {
-      send_all(fd, "STOPPED\n", 8);
+      send_all(descriptor, "STOPPED\n", 8);
       return 0;
     } else {
-      sendf(fd, "ERROR unknown-command\n");
+      sendf(descriptor, "ERROR unknown-command\n");
       return 1;
     }
   }
@@ -603,20 +603,20 @@ int main(int argc, char **argv) {
   const char *node = argv[3];
   const char *session_id = argv[4];
   int turns = atoi(argv[5]);
-  int fd = connect_guest_socket(socket_path);
-  if (fd < 0) {
+  int descriptor = connect_guest_socket(socket_path);
+  if (descriptor < 0) {
     fprintf(stderr, "xf8-session: cannot connect to %s: %s\n", socket_path,
             strerror(errno));
     return 1;
   }
   int exit_code = 2;
   if (strcmp(role, "agent") == 0) {
-    exit_code = run_agent(fd, node, session_id, turns);
+    exit_code = run_agent(descriptor, node, session_id, turns);
   } else if (strcmp(role, "restore") == 0) {
-    exit_code = run_restore(fd, node, session_id);
+    exit_code = run_restore(descriptor, node, session_id);
   } else {
     fprintf(stderr, "xf8-session: unknown role %s\n", role);
   }
-  close(fd);
+  close(descriptor);
   return exit_code;
 }

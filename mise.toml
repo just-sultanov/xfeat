@@ -39,7 +39,7 @@ typos = "1.53.0"
 RUST_BACKTRACE = "1"
 
 [tasks.setup]
-description = "Install pinned tools, git hooks and APM skills"
+description = "Install pinned tools, git hooks and locked APM skills"
 run = ["mise install", "mise run hk:install", "mise run apm:sync"]
 
 [tasks."hk:validate"]
@@ -49,6 +49,10 @@ run = "hk validate"
 [tasks."hk:install"]
 description = "Install the git hooks"
 run = "hk install --mise"
+
+[tasks."hk:check"]
+description = "Run the hk check hook on unstaged files for immediate diagnostics"
+run = "hk check --unstaged"
 
 [tasks."mise:fmt"]
 description = "Format mise configuration"
@@ -71,11 +75,11 @@ description = "Lint Markdown"
 run = "markdownlint-cli2 '**/*.md'"
 
 [tasks."typos:lint"]
-description = "Check spelling"
-run = "git ls-files -z --cached --others --exclude-standard | xargs -0 typos --force-exclude"
+description = "Check spelling, canonical naming and forbidden domain abbreviations"
+run = "typos --force-exclude ."
 
 [tasks."shellcheck:lint"]
-description = "Lint shell scripts"
+description = "Lint shell scripts in mise-tasks"
 run = "git ls-files -z --cached --others --exclude-standard 'mise-tasks/**' | xargs -0 shellcheck"
 
 [tasks."betterleaks:scan"]
@@ -125,7 +129,7 @@ description = "Build the Rust workspace"
 run = "cargo build --locked --workspace"
 
 [tasks."rust:check"]
-description = "Check Rust formatting, lints and library unit tests"
+description = "Run Rust formatting check, Clippy and library unit tests"
 run = ["mise run rust:fmt:check", "mise run rust:clippy", "mise run rust:test"]
 
 [tasks.fmt]
@@ -137,11 +141,10 @@ run = [
 ]
 
 [tasks.lint]
-description = "Run every lint check"
+description = "Run every lint check, secret scan and APM audit"
 # The checks are independent, so `depends` may run them in parallel.
 depends = [
   "hk:validate",
-  "lint:naming",
   "mise:lint",
   "apm:audit",
   "taplo:lint",

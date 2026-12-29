@@ -18,7 +18,7 @@ use xfeat_secrets::{
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-const EXPECTED_BRANCH: &str = "refs/heads/agent/task-xf7/run-xf7/1/repo";
+const EXPECTED_BRANCH: &str = "refs/heads/agent/task-xf7/run-xf7/1/repository";
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
@@ -85,8 +85,8 @@ fn start_signing_server(
         expected_parents: Vec::new(),
         allowed_authors: vec![trusted.clone()],
         allowed_committers: vec![trusted],
-        changeset_id: "changeset-xf7".to_string(),
-        changeset_state: ChangeSetState::Open,
+        change_set_id: "change_set-xf7".to_string(),
+        change_set_state: ChangeSetState::Open,
     };
     let binding = SigningBinding {
         run_id: "run-xf7".to_string(),
@@ -151,13 +151,18 @@ fn unique_suffix() -> Result<u128, TestError> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())
 }
 
-fn gvisor_config(rootfs: &Path, hostdir: &Path, uid: u32, gid: u32) -> Result<String, TestError> {
+fn gvisor_config(
+    rootfs: &Path,
+    host_directory: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<String, TestError> {
     let rootfs = rootfs
         .to_str()
         .ok_or_else(|| test_error("non-UTF-8 rootfs"))?;
-    let hostdir = hostdir
+    let host_directory = host_directory
         .to_str()
-        .ok_or_else(|| test_error("non-UTF-8 hostdir"))?;
+        .ok_or_else(|| test_error("non-UTF-8 host directory"))?;
     Ok(format!(
         r#"{{
   "ociVersion": "1.0.0",
@@ -169,7 +174,7 @@ fn gvisor_config(rootfs: &Path, hostdir: &Path, uid: u32, gid: u32) -> Result<St
       "TERM=xterm",
       "HOME=/tmp",
       "TMPDIR=/tmp",
-      "XFEAT_TARGET_REF={EXPECTED_BRANCH}",
+      "XFEAT_TARGET_REFERENCE={EXPECTED_BRANCH}",
       "XFEAT_SSH_PROXY_SOCKET=/run/xf7-host/ssh.sock",
       "XFEAT_XF7_GATEWAY_HOOK=/xf7-git-gateway-hook"
     ],
@@ -189,7 +194,7 @@ fn gvisor_config(rootfs: &Path, hostdir: &Path, uid: u32, gid: u32) -> Result<St
     {{ "destination": "/proc", "type": "proc", "source": "proc" }},
     {{ "destination": "/workspace", "type": "tmpfs", "source": "tmpfs", "options": ["rw", "nosuid", "nodev", "size=128m"] }},
     {{ "destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["rw", "nosuid", "nodev", "size=32m"] }},
-    {{ "destination": "/run/xf7-host", "type": "bind", "source": "{hostdir}", "options": ["rbind", "ro"] }}
+    {{ "destination": "/run/xf7-host", "type": "bind", "source": "{host_directory}", "options": ["rbind", "ro"] }}
   ],
   "linux": {{
     "namespaces": [
@@ -225,18 +230,18 @@ fn work_root() -> Result<PathBuf, TestError> {
 }
 
 #[test]
-#[ignore = "run via mise run git:spike"]
+#[ignore = "run via mise run spike:xf7:test"]
 fn gvisor_sandbox_runs_git_signing_and_cargo_tests() -> TestResult {
     let runsc = PathBuf::from(env_required("XFEAT_XF7_GVISOR_BIN")?);
     let rootfs = fs::canonicalize(env_required("XFEAT_XF7_ROOTFS")?)?;
     let root = work_root()?.join(format!("gvisor-{}", unique_suffix()?));
     fs::create_dir_all(&root)?;
-    let hostdir = root.join("host");
-    fs::create_dir_all(&hostdir)?;
+    let host_directory = root.join("host");
+    fs::create_dir_all(&host_directory)?;
     let (uid, gid) = current_uid_gid()?;
 
     let server = start_signing_server(
-        &hostdir.join("ssh.sock"),
+        &host_directory.join("ssh.sock"),
         PeerIdentity::IsolatedGatewayToken("xf7-gvisor".to_string()),
     )?;
 
@@ -244,7 +249,7 @@ fn gvisor_sandbox_runs_git_signing_and_cargo_tests() -> TestResult {
     fs::create_dir_all(&bundle)?;
     fs::write(
         bundle.join("config.json"),
-        gvisor_config(&rootfs, &hostdir, uid, gid)?,
+        gvisor_config(&rootfs, &host_directory, uid, gid)?,
     )?;
     let state = bundle.join("state");
     fs::create_dir_all(&state)?;
@@ -454,7 +459,7 @@ fn wait_for_guest_cid(container_id: &str, timeout: Duration) -> Result<u32, Test
 }
 
 #[test]
-#[ignore = "run via mise run git:spike"]
+#[ignore = "run via mise run spike:xf7:test"]
 fn kata_sandbox_runs_git_signing_over_vsock_and_cargo_tests() -> TestResult {
     let rootfs = env_required("XFEAT_XF7_KATA_ROOTFS")?;
     let bridge = env_required("XFEAT_XF7_VSOCK_BRIDGE")?;
@@ -497,7 +502,7 @@ fn kata_sandbox_runs_git_signing_over_vsock_and_cargo_tests() -> TestResult {
             "--env",
             "PATH=/usr/bin:/bin",
             "--env",
-            &format!("XFEAT_TARGET_REF={EXPECTED_BRANCH}"),
+            &format!("XFEAT_TARGET_REFERENCE={EXPECTED_BRANCH}"),
             "--env",
             &format!("XFEAT_SSH_PROXY_VSOCK_PORT={port}"),
             "--env",

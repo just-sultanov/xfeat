@@ -259,7 +259,7 @@ fn validate_report(token: &str, report: &str) -> TestResult {
 }
 
 #[test]
-#[ignore = "requires krunkit and the XF-13 guest disk image built by mise run sandbox:spike"]
+#[ignore = "requires krunkit and the XF-13 guest disk image built by mise run spike:xf13:test"]
 fn krunkit_microvm_blocks_non_global_ips_and_cold_starts_within_budget() -> TestResult {
     let disk = disk_image()?;
     let root = work_root()?;
@@ -295,7 +295,7 @@ fn krunkit_microvm_blocks_non_global_ips_and_cold_starts_within_budget() -> Test
 }
 
 #[test]
-#[ignore = "requires krunkit and the XF-13 guest disk image built by mise run sandbox:spike"]
+#[ignore = "requires krunkit and the XF-13 guest disk image built by mise run spike:xf13:test"]
 fn two_microvms_have_isolated_vsock_channels() -> TestResult {
     let disk = disk_image()?;
     let root = work_root()?;

@@ -1,6 +1,6 @@
 -- Tenant fixtures for XF-16 isolation, trigger and purge tests.
 -- Run as the superuser fixture connection after base.sql and after creating
--- memory partitions for ORG A and ORG B via provision_organization_memory_partition().
+-- memory partitions for ORGANIZATION A and ORGANIZATION B via provision_organization_memory_partition().
 
 -- Profiles, memberships and lookups (global lookup tables are synchronized by triggers).
 INSERT INTO organization_user_profiles (organization_id, user_id, organization_member_id, email, display_name, pseudonym_salt, is_erased)
@@ -25,30 +25,30 @@ INSERT INTO organization_memberships (organization_id, user_id, role)
 VALUES
     ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000101', 'organization_owner'),
     ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000102', 'organization_admin'),
-    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000103', 'member'),
-    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000104', 'auditor'),
-    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000105', 'member'),
-    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000106', 'member'),
+    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000103', 'organization_member'),
+    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000104', 'organization_auditor'),
+    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000105', 'organization_member'),
+    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000106', 'organization_member'),
     ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000201', 'organization_owner'),
-    ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000202', 'member'),
-    ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000203', 'auditor'),
+    ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000202', 'organization_member'),
+    ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000203', 'organization_auditor'),
     ('01900000-0000-7000-8000-000000000003', '01900000-0000-7000-8000-000000000301', 'organization_owner'),
     ('01900000-0000-7000-8000-000000000005', '01900000-0000-7000-8000-000000000401', 'organization_owner');
 
 INSERT INTO organization_membership_projects (organization_id, user_id, project_id, project_role)
 VALUES
-    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000103', '01900000-0000-7000-8000-000000000301', 'member'),
-    ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000202', '01900000-0000-7000-8000-000000000302', 'member');
+    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000103', '01900000-0000-7000-8000-000000000301', 'project_member'),
+    ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000202', '01900000-0000-7000-8000-000000000302', 'project_member');
 
 INSERT INTO team_memberships (organization_id, team_id, user_id, team_role)
 VALUES
-    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000401', '01900000-0000-7000-8000-000000000103', 'lead'),
-    ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000402', '01900000-0000-7000-8000-000000000202', 'member');
+    ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000401', '01900000-0000-7000-8000-000000000103', 'team_lead'),
+    ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000402', '01900000-0000-7000-8000-000000000202', 'team_member');
 
 INSERT INTO organization_invitations (id, organization_id, invited_email, role, token_sha256, invited_by_user_id, expires_at)
 VALUES
-    ('01900000-0000-7000-8000-000000000971', '01900000-0000-7000-8000-000000000001', 'invite-a@example.test', 'member', 'invite-token-a', '01900000-0000-7000-8000-000000000101', now() + interval '1 day'),
-    ('01900000-0000-7000-8000-000000000972', '01900000-0000-7000-8000-000000000002', 'invite-b@example.test', 'member', 'invite-token-b', '01900000-0000-7000-8000-000000000201', now() + interval '1 day');
+    ('01900000-0000-7000-8000-000000000971', '01900000-0000-7000-8000-000000000001', 'invite-a@example.test', 'organization_member', 'invite-token-a', '01900000-0000-7000-8000-000000000101', now() + interval '1 day'),
+    ('01900000-0000-7000-8000-000000000972', '01900000-0000-7000-8000-000000000002', 'invite-b@example.test', 'organization_member', 'invite-token-b', '01900000-0000-7000-8000-000000000201', now() + interval '1 day');
 
 INSERT INTO node_join_tokens (id, organization_id, scope, token_sha256, created_by_user_id, expires_at)
 VALUES
@@ -92,7 +92,7 @@ INSERT INTO sync_watermarks (organization_id) VALUES
     ('01900000-0000-7000-8000-000000000001'),
     ('01900000-0000-7000-8000-000000000002');
 
-INSERT INTO projector_dead_letter (id, organization_id, source_tx_id, event_id, entity_type, entity_id, error_detail, payload_json)
+INSERT INTO projector_dead_letter (id, organization_id, source_tx_id, event_id, entity_type, entity_id, error_detail, payload)
 VALUES
     ('01900000-0000-7000-8000-000000000431', '01900000-0000-7000-8000-000000000001', 1, '01900000-0000-7000-8000-000000000441', 'task', '01900000-0000-7000-8000-000000000702', 'boom-a', '{}'::jsonb),
     ('01900000-0000-7000-8000-000000000432', '01900000-0000-7000-8000-000000000002', 1, '01900000-0000-7000-8000-000000000442', 'task', '01900000-0000-7000-8000-000000000703', 'boom-b', '{}'::jsonb);
@@ -122,7 +122,7 @@ VALUES
     ('01900000-0000-7000-8000-000000000901', '01900000-0000-7000-8000-000000000001', NULL, 'outbound', 'generic_xfeat', 'https://hooks.example.test/a', '01900000-0000-7000-8000-000000000602', '01900000-0000-7000-8000-000000000101'),
     ('01900000-0000-7000-8000-000000000902', '01900000-0000-7000-8000-000000000002', NULL, 'outbound', 'generic_xfeat', 'https://hooks.example.test/b', '01900000-0000-7000-8000-000000000604', '01900000-0000-7000-8000-000000000201');
 
-INSERT INTO webhook_deliveries (id, organization_id, webhook_id, event_id, payload_json, status, next_retry_at)
+INSERT INTO webhook_deliveries (id, organization_id, webhook_id, event_id, payload, status, next_retry_at)
 VALUES
     ('01900000-0000-7000-8000-000000000911', '01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000901', 'evt-a', '{}'::jsonb, 'pending', now() + interval '1 minute'),
     ('01900000-0000-7000-8000-000000000912', '01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000902', 'evt-b', '{}'::jsonb, 'pending', now() + interval '1 minute');
@@ -132,7 +132,7 @@ VALUES
     ('01900000-0000-7000-8000-000000000951', '01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000701', '01900000-0000-7000-8000-000000000961', 'context-sha-a', now() + interval '1 hour'),
     ('01900000-0000-7000-8000-000000000952', '01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000704', '01900000-0000-7000-8000-000000000962', 'context-sha-b', now() + interval '1 hour');
 
-INSERT INTO a2ui_action_dedup (organization_id, user_id, surface_id, action_id)
+INSERT INTO a2ui_action_deduplication (organization_id, user_id, surface_id, action_id)
 VALUES
     ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000103', '01900000-0000-7000-8000-000000000951', '01900000-0000-7000-8000-000000000961'),
     ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000202', '01900000-0000-7000-8000-000000000952', '01900000-0000-7000-8000-000000000962');
@@ -157,7 +157,7 @@ VALUES
     ('01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000113', decode('01', 'hex'), 1, false),
     ('01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000212', decode('01', 'hex'), 1, false);
 
-INSERT INTO projection_projects (id, organization_id, owner_team_id, slug, display_name, status, sandbox_policy_json, source_tx_id)
+INSERT INTO projection_projects (id, organization_id, owner_team_id, slug, display_name, status, sandbox_policy, source_tx_id)
 VALUES
     ('01900000-0000-7000-8000-000000000301', '01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000401', 'project-a', 'Project A', 'active', '{}'::jsonb, 0),
     ('01900000-0000-7000-8000-000000000302', '01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000402', 'project-b', 'Project B', 'active', '{}'::jsonb, 0);
@@ -172,15 +172,15 @@ VALUES
     ('01900000-0000-7000-8000-000000000701', '01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000301', '01900000-0000-7000-8000-000000000702', '01900000-0000-7000-8000-000000000811', '01900000-0000-7000-8000-000000000113', 'remote_team', 'queued', 1, 0, now() - interval '1 minute'),
     ('01900000-0000-7000-8000-000000000704', '01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000302', '01900000-0000-7000-8000-000000000703', '01900000-0000-7000-8000-000000000812', '01900000-0000-7000-8000-000000000212', 'remote_team', 'queued', 1, 0, now() - interval '1 minute');
 
-INSERT INTO projection_memory_entries (id, organization_id, project_id, task_id, run_id, scope, kind, status, acl_visibility, title, content_md, content_sha256, valid_from, system_from, source_tx_id, embedding_model, embedding)
+INSERT INTO projection_memory_entries (id, organization_id, project_id, task_id, run_id, scope, kind, status, acl_visibility, title, content, content_sha256, valid_from, system_from, source_tx_id, embedding_model, embedding)
 VALUES
     ('01900000-0000-7000-8000-000000000711', '01900000-0000-7000-8000-000000000001', '01900000-0000-7000-8000-000000000301', NULL, NULL, 'project', 'fact', 'active', 'project_members', 'Memory A', 'memory content a', 'sha-a', now() - interval '1 day', now() - interval '1 hour', 0, 'default-1536', (array_fill(0.01::real, ARRAY[1536]))::extensions.vector(1536)),
     ('01900000-0000-7000-8000-000000000712', '01900000-0000-7000-8000-000000000002', '01900000-0000-7000-8000-000000000302', NULL, NULL, 'project', 'fact', 'active', 'project_members', 'Memory B', 'memory content b', 'sha-b', now() - interval '1 day', now() - interval '1 hour', 0, 'default-1536', (array_fill(0.02::real, ARRAY[1536]))::extensions.vector(1536));
 
 INSERT INTO projection_repositories (id, organization_id, slug, git_url, owner_team_id, visibility, access_policy, source_tx_id)
 VALUES
-    ('01900000-0000-7000-8000-000000000841', '01900000-0000-7000-8000-000000000001', 'repo-a', 'https://git.example.test/a.git', '01900000-0000-7000-8000-000000000401', 'organization_public_ro', 'auto_ro', 0),
-    ('01900000-0000-7000-8000-000000000842', '01900000-0000-7000-8000-000000000002', 'repo-b', 'https://git.example.test/b.git', '01900000-0000-7000-8000-000000000402', 'organization_public_ro', 'auto_ro', 0);
+    ('01900000-0000-7000-8000-000000000841', '01900000-0000-7000-8000-000000000001', 'repository-a', 'https://git.example.test/a.git', '01900000-0000-7000-8000-000000000401', 'organization_public_ro', 'auto_ro', 0),
+    ('01900000-0000-7000-8000-000000000842', '01900000-0000-7000-8000-000000000002', 'repository-b', 'https://git.example.test/b.git', '01900000-0000-7000-8000-000000000402', 'organization_public_ro', 'auto_ro', 0);
 
 INSERT INTO projection_agent_profiles (id, organization_id, owner_team_id, name, agent_runtime_kind, delegation_policy, profile_version, is_active, source_tx_id)
 VALUES

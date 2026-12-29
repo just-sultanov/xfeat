@@ -84,14 +84,14 @@ pub fn api_router(auth: AuthService, iam: IamService) -> Router {
 }
 
 pub struct ApiServerHandle {
-    addr: SocketAddr,
+    address: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl ApiServerHandle {
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn address(&self) -> SocketAddr {
+        self.address
     }
 
     pub async fn shutdown(self) {
@@ -108,7 +108,7 @@ pub async fn spawn_api_server(
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|error| AuthError::unavailable(error.to_string()))?;
-    let addr = listener
+    let address = listener
         .local_addr()
         .map_err(|error| AuthError::unavailable(error.to_string()))?;
     let router = api_router(auth, iam);
@@ -126,7 +126,7 @@ pub async fn spawn_api_server(
             .await;
     });
     Ok(ApiServerHandle {
-        addr,
+        address,
         shutdown_tx,
         task,
     })
@@ -247,13 +247,13 @@ pub(crate) async fn load_context(
 
 fn require_membership_reader(ctx: &AuthContext) -> Result<(), AuthError> {
     if ctx.organization_role.is_admin_or_owner()
-        || ctx.organization_role == OrganizationRole::Auditor
+        || ctx.organization_role == OrganizationRole::OrganizationAuditor
     {
         Ok(())
     } else {
         Err(AuthError::forbidden(
             "ORGANIZATION_ADMIN_REQUIRED",
-            "organization_admin, organization_owner or auditor role is required to list memberships",
+            "organization_admin, organization_owner or organization_auditor role is required to list memberships",
         ))
     }
 }
@@ -270,8 +270,8 @@ pub(crate) struct OrganizationView {
     pub(crate) provisioning_status: String,
     pub(crate) retention_days: i32,
     pub(crate) active_embedding_model: String,
-    pub(crate) parent_policy_floor_json: Value,
-    pub(crate) policy_json: Value,
+    pub(crate) parent_policy_floor: Value,
+    pub(crate) policy: Value,
 }
 
 type OrganizationRow = (
@@ -295,7 +295,7 @@ pub(crate) async fn fetch_organization_summary(
     let row: OrganizationRow = sqlx::query_as(
         "SELECT id, parent_organization_id, slug, display_name, xtdb_isolation_mode, \
          xtdb_cluster_id, xtdb_database_name, provisioning_status, retention_days, \
-         active_embedding_model, parent_policy_floor_json, policy_json \
+         active_embedding_model, parent_policy_floor, policy \
          FROM get_organization_summary()",
     )
     .fetch_one(connection)
@@ -311,8 +311,8 @@ pub(crate) async fn fetch_organization_summary(
         provisioning_status: row.7,
         retention_days: row.8,
         active_embedding_model: row.9,
-        parent_policy_floor_json: row.10,
-        policy_json: row.11,
+        parent_policy_floor: row.10,
+        policy: row.11,
     })
 }
 
@@ -322,7 +322,7 @@ struct UpdateOrganizationRequest {
     #[serde(default)]
     display_name: Option<String>,
     #[serde(default)]
-    policy_json: Option<Value>,
+    policy: Option<Value>,
     #[serde(default)]
     internal_egress_allowlist: Option<Value>,
     #[serde(default)]
@@ -367,10 +367,10 @@ pub(crate) async fn update_organization(
             "retention_days must be greater than 0",
         ));
     }
-    let mut policy_json = match request.policy_json {
+    let mut policy = match request.policy {
         Some(value) => {
             if !value.is_object() {
-                return Err(AuthError::validation("policy_json must be a JSON object"));
+                return Err(AuthError::validation("policy must be a JSON object"));
             }
             Some(value)
         }
@@ -382,20 +382,20 @@ pub(crate) async fn update_organization(
                 "internal_egress_allowlist must be a JSON array",
             ));
         }
-        let entry = policy_json.get_or_insert_with(|| json!({}));
+        let entry = policy.get_or_insert_with(|| json!({}));
         let object = entry
             .as_object_mut()
-            .ok_or_else(|| AuthError::validation("policy_json must be a JSON object"))?;
+            .ok_or_else(|| AuthError::validation("policy must be a JSON object"))?;
         object.insert("internal_egress_allowlist".to_string(), allowlist);
     }
-    if let Some(sandbox_policy) = policy_json
+    if let Some(sandbox_policy) = policy
         .as_ref()
         .and_then(|policy| policy.get("sandbox_policy"))
     {
         let proposed: xfeat_core::SandboxPolicy = serde_json::from_value(sandbox_policy.clone())
             .map_err(|error| AuthError::validation(format!("invalid sandbox_policy: {error}")))?;
         let floor: xfeat_core::SandboxPolicy = serde_json::from_value(
-            current_summary.parent_policy_floor_json.clone(),
+            current_summary.parent_policy_floor.clone(),
         )
         .map_err(|error| AuthError::validation(format!("invalid parent policy floor: {error}")))?;
         floor.merge_floor(&proposed).map_err(|error| {
@@ -406,13 +406,13 @@ pub(crate) async fn update_organization(
             )
         })?;
     }
-    if let Some(policy) = policy_json.as_ref()
+    if let Some(policy) = policy.as_ref()
         && let Some(new_value) = policy.get("allow_self_approval")
     {
         let existing_value = ctx.allow_self_approval;
-        let new_value = new_value.as_bool().ok_or_else(|| {
-            AuthError::validation("policy_json.allow_self_approval must be a boolean")
-        })?;
+        let new_value = new_value
+            .as_bool()
+            .ok_or_else(|| AuthError::validation("policy.allow_self_approval must be a boolean"))?;
         if new_value != existing_value && !ctx.organization_role.is_owner() {
             return Err(AuthError::forbidden(
                 "ALLOW_SELF_APPROVAL_OWNER_ONLY",
@@ -422,7 +422,7 @@ pub(crate) async fn update_organization(
     }
     sqlx::query("SELECT update_organization_settings($1::TEXT, $2::JSONB, $3::INT)")
         .bind(request.display_name.as_deref())
-        .bind(policy_json.as_ref())
+        .bind(policy.as_ref())
         .bind(request.retention_days)
         .execute(tx.connection())
         .await
@@ -620,9 +620,9 @@ async fn create_organization_membership(
         ));
     }
     ctx.require_can_manage_membership_role(None, request.role)?;
-    if request.role == OrganizationRole::Auditor && !request.project_roles.is_empty() {
+    if request.role == OrganizationRole::OrganizationAuditor && !request.project_roles.is_empty() {
         return Err(AuthError::validation(
-            "auditor role cannot hold project roles",
+            "organization_auditor role cannot hold project roles",
         ));
     }
     let profile_exists: bool = sqlx::query_scalar(
@@ -1486,7 +1486,7 @@ async fn query_agent_grants_for_context(
     connection: &mut PgConnection,
     ctx: &AuthContext,
 ) -> Result<Vec<AgentGrantView>, AuthError> {
-    if ctx.organization_role == OrganizationRole::Auditor
+    if ctx.organization_role == OrganizationRole::OrganizationAuditor
         || ctx.organization_role.is_admin_or_owner()
     {
         let rows: Vec<AgentGrantRow> = sqlx::query_as(
@@ -1650,7 +1650,7 @@ struct CreateInvitationRequest {
     invited_email: String,
     role: OrganizationRole,
     #[serde(default)]
-    initial_project_roles_json: Option<Value>,
+    initial_project_roles: Option<Value>,
     #[serde(default)]
     expires_at: Option<DateTime<Utc>>,
 }
@@ -1661,7 +1661,7 @@ struct InvitationCreatedView {
     organization_id: Uuid,
     invited_email: String,
     role: OrganizationRole,
-    initial_project_roles_json: Value,
+    initial_project_roles: Value,
     token: String,
     expires_at: DateTime<Utc>,
 }
@@ -1673,10 +1673,10 @@ fn validate_initial_project_roles(
     let value = value.unwrap_or_else(|| json!([]));
     let entries = value
         .as_array()
-        .ok_or_else(|| AuthError::validation("initial_project_roles_json must be an array"))?;
-    if role == OrganizationRole::Auditor && !entries.is_empty() {
+        .ok_or_else(|| AuthError::validation("initial_project_roles must be an array"))?;
+    if role == OrganizationRole::OrganizationAuditor && !entries.is_empty() {
         return Err(AuthError::validation(
-            "auditor role cannot be invited with project roles",
+            "organization_auditor role cannot be invited with project roles",
         ));
     }
     for entry in entries {
@@ -1685,18 +1685,18 @@ fn validate_initial_project_roles(
             .and_then(Value::as_str)
             .and_then(|value| Uuid::parse_str(value).ok())
             .ok_or_else(|| {
-                AuthError::validation("initial_project_roles_json contains an invalid project_id")
+                AuthError::validation("initial_project_roles contains an invalid project_id")
             })?;
         let _ = project_id;
         let project_role = entry
             .get("project_role")
             .and_then(Value::as_str)
             .ok_or_else(|| {
-                AuthError::validation("initial_project_roles_json contains an invalid project_role")
+                AuthError::validation("initial_project_roles contains an invalid project_role")
             })?;
         if ProjectRole::parse(project_role).is_none() {
             return Err(AuthError::validation(
-                "initial_project_roles_json contains an invalid project_role",
+                "initial_project_roles contains an invalid project_role",
             ));
         }
     }
@@ -1719,7 +1719,7 @@ pub(crate) async fn create_invitation(
         ));
     }
     let initial_project_roles =
-        validate_initial_project_roles(request.role, request.initial_project_roles_json)?;
+        validate_initial_project_roles(request.role, request.initial_project_roles)?;
     let expires_at = request
         .expires_at
         .unwrap_or_else(|| Utc::now() + chrono::Duration::days(7));
@@ -1747,7 +1747,7 @@ pub(crate) async fn create_invitation(
     let invitation_id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO organization_invitations \
-         (id, organization_id, invited_email, role, initial_project_roles_json, \
+         (id, organization_id, invited_email, role, initial_project_roles, \
           token_sha256, invited_by_user_id, expires_at) \
          VALUES ($1::UUID, $2::UUID, $3, $4, $5::JSONB, $6, $7::UUID, $8)",
     )
@@ -1769,7 +1769,7 @@ pub(crate) async fn create_invitation(
             organization_id: organization_id.as_uuid(),
             invited_email: email,
             role: request.role,
-            initial_project_roles_json: initial_project_roles,
+            initial_project_roles,
             token,
             expires_at,
         })?,

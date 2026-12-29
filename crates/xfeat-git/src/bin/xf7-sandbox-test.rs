@@ -56,13 +56,13 @@ fn run() -> TestResult {
     }
     let version_text = String::from_utf8_lossy(&version.stdout).trim().to_string();
 
-    let repository = Path::new("/workspace/xf7-sandbox-repo");
+    let repository = Path::new("/workspace/xf7-sandbox-repository");
     if repository.exists() {
         fs::remove_dir_all(repository)?;
     }
     fs::create_dir_all(repository)?;
-    let branch = "agent/task-xf7/run-xf7/1/repo";
-    let target_ref = format!("refs/heads/{branch}");
+    let branch = "agent/task-xf7/run-xf7/1/repository";
+    let target_reference = format!("refs/heads/{branch}");
     require_git(repository, &["init", "-q", "-b", branch])?;
     require_git(repository, &["config", "user.name", "XFeat Bot"])?;
     require_git(repository, &["config", "user.email", "bot@xfeat.invalid"])?;
@@ -82,7 +82,7 @@ fn run() -> TestResult {
         .args(["commit", "-q", "-S", "-m", "sandbox signed commit"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("XFEAT_TARGET_REF", &target_ref)
+        .env("XFEAT_TARGET_REFERENCE", &target_reference)
         .output()?;
     if !commit.status.success() {
         return Err(test_error(format!(
@@ -111,7 +111,7 @@ fn run() -> TestResult {
         .args(["tag", "-s", "v7", "-m", "tag attempt"])
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("XFEAT_TARGET_REF", &target_ref)
+        .env("XFEAT_TARGET_REFERENCE", &target_reference)
         .stdin(Stdio::null())
         .output()?;
     let tag_lookup = run_git(repository, &["rev-parse", "--verify", "refs/tags/v7"]);

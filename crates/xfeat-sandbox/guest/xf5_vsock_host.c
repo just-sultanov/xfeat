@@ -39,18 +39,18 @@ static long long now_ms(void) {
   return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
-static void read_token(int fd, char *buffer, size_t capacity) {
-  size_t len = 0;
-  struct pollfd pfd = {.fd = fd, .events = POLLIN};
-  if (poll(&pfd, 1, 1000) <= 0) return;
-  while (len + 1 < capacity) {
+static void read_token(int descriptor, char *buffer, size_t capacity) {
+  size_t length = 0;
+  struct pollfd poll_descriptor = {.fd = descriptor, .events = POLLIN};
+  if (poll(&poll_descriptor, 1, 1000) <= 0) return;
+  while (length + 1 < capacity) {
     char byte = 0;
-    ssize_t n = read(fd, &byte, 1);
-    if (n <= 0) break;
+    ssize_t count = read(descriptor, &byte, 1);
+    if (count <= 0) break;
     if (byte == '\n') break;
-    buffer[len++] = byte;
+    buffer[length++] = byte;
   }
-  buffer[len] = 0;
+  buffer[length] = 0;
   if (strncmp(buffer, "TOKEN ", 6) == 0) {
     memmove(buffer, buffer + 6, strlen(buffer + 6) + 1);
   }
@@ -69,32 +69,32 @@ int main(int argc, char **argv) {
   int expected_connections = atoi(argv[4]);
   int timeout_ms = atoi(argv[5]);
 
-  int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) {
+  int descriptor = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (descriptor < 0) {
     printf("vsock_host port=%u -> SOCKET_FAILED:%s\n", port, strerror(errno));
     return 1;
   }
-  int one = 1;
-  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-  struct sockaddr_vm addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.svm_family = AF_VSOCK;
-  addr.svm_cid = VMADDR_CID_ANY;
-  addr.svm_port = port;
-  if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+  int enabled = 1;
+  setsockopt(descriptor, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
+  struct sockaddr_vm address;
+  memset(&address, 0, sizeof(address));
+  address.svm_family = AF_VSOCK;
+  address.svm_cid = VMADDR_CID_ANY;
+  address.svm_port = port;
+  if (bind(descriptor, (struct sockaddr *)&address, sizeof(address)) < 0) {
     printf("vsock_host port=%u -> BIND_FAILED:%s\n", port, strerror(errno));
-    close(fd);
+    close(descriptor);
     return 1;
   }
-  if (listen(fd, 8) < 0) {
+  if (listen(descriptor, 8) < 0) {
     printf("vsock_host port=%u -> LISTEN_FAILED:%s\n", port, strerror(errno));
-    close(fd);
+    close(descriptor);
     return 1;
   }
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+  int flags = fcntl(descriptor, F_GETFL, 0);
+  if (flags < 0 || fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) < 0) {
     printf("vsock_host port=%u -> FCNTL_FAILED:%s\n", port, strerror(errno));
-    close(fd);
+    close(descriptor);
     return 1;
   }
   printf("vsock_host port=%u expected_cid=%u -> LISTENING\n", port, expected_cid);
@@ -103,31 +103,31 @@ int main(int argc, char **argv) {
   long long deadline = now_ms() + timeout_ms;
   while (accepted < expected_connections && now_ms() < deadline) {
     struct sockaddr_vm peer;
-    socklen_t peer_len = sizeof(peer);
+    socklen_t peer_length = sizeof(peer);
     memset(&peer, 0, sizeof(peer));
-    int client = accept(fd, (struct sockaddr *)&peer, &peer_len);
-    if (client < 0) {
+    int connection = accept(descriptor, (struct sockaddr *)&peer, &peer_length);
+    if (connection < 0) {
       if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
         usleep(10000);
         continue;
       }
       printf("vsock_host port=%u -> ACCEPT_FAILED:%s\n", port, strerror(errno));
-      close(fd);
+      close(descriptor);
       return 1;
     }
     accepted++;
     char token[128] = {0};
-    read_token(client, token, sizeof(token));
+    read_token(connection, token, sizeof(token));
     int allowed = peer.svm_cid == expected_cid;
     printf("vsock_host port=%u accept=%d peer_cid=%u expected_cid=%u token=%s -> %s\n",
            port, accepted, peer.svm_cid, expected_cid, token,
            allowed ? "ALLOWED" : "REJECTED");
     const char *reply = allowed ? "ALLOWED\n" : "REJECTED\n";
-    ssize_t written = write(client, reply, strlen(reply));
+    ssize_t written = write(connection, reply, strlen(reply));
     (void)written;
-    close(client);
+    close(connection);
   }
-  close(fd);
+  close(descriptor);
   if (accepted < expected_connections) {
     printf("vsock_host port=%u done accepts=%d status=TIMEOUT\n", port, accepted);
     return 1;

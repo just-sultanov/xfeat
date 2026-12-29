@@ -14,7 +14,7 @@ use xfeat_pg::{PgPools, TenantPrincipal, TenantSigner, TenantTx};
 use super::config::AuthMode;
 use super::crypto::{random_token, sha256_hex};
 use super::error::AuthError;
-use super::password::{PasswordHasher, PasswordStatsSnapshot};
+use super::password::{PasswordHasher, PasswordStatisticsSnapshot};
 use super::provider::{
     AuthFuture, AuthMethod, AuthProvider, AuthenticatedIdentity, BffCallbackRequest, BffLoginStart,
     ProviderRefresh, ProviderSession,
@@ -96,8 +96,8 @@ impl LocalAuthProvider {
         })
     }
 
-    pub fn password_stats(&self) -> PasswordStatsSnapshot {
-        self.password.stats()
+    pub fn password_statistics(&self) -> PasswordStatisticsSnapshot {
+        self.password.statistics()
     }
 
     pub fn password_hasher(&self) -> &Arc<PasswordHasher> {

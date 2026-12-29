@@ -3,7 +3,7 @@
 //! rotation, Object Lock upload into `xfeat-audit-worm`, signature/chain
 //! verification and idempotency on exporter restart.
 //!
-//! Run with `mise run xf17:test` against the pinned XTDB 2.2.1, PostgreSQL 19
+//! Run with `mise run spike:xf17:test` against the pinned XTDB 2.2.1, PostgreSQL 19
 //! and SeaweedFS 4.59 images.
 
 use std::collections::BTreeMap;
@@ -69,7 +69,7 @@ async fn audit_object_snapshot(
     Ok(snapshot)
 }
 
-#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-17 stack; run mise run xf17:test"]
+#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-17 stack; run mise run spike:xf17:test"]
 #[tokio::test]
 async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResult {
     let owner = PgPoolOptions::new()
@@ -132,7 +132,7 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
             "xf17-shared",
             &[
                 "CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, \
-                action, resource_type, resource_id, decision, client_ip_hmac, metadata_json);"
+                action, resource_type, resource_id, decision, client_ip_hmac, metadata);"
                     .to_string(),
             ],
         )
@@ -156,13 +156,13 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
            action: 'task.update', resource_type: 'task', resource_id: UUID '{resource_id}', \
            decision: 'allow', client_ip_hmac: 'hmac-sha256:xf17-audit', \
-           metadata_json: '{{\"order\":2}}' \
+           metadata: '{{\"order\":2}}' \
          }}, {{ \
            _id: UUID '{event_one}', organization_id: UUID '{organization_id}', \
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
            action: 'task.create', resource_type: 'task', resource_id: UUID '{resource_id}', \
            decision: 'allow', client_ip_hmac: 'hmac-sha256:xf17-audit', \
-           metadata_json: '{{\"order\":1}}' \
+           metadata: '{{\"order\":1}}' \
          }}; \
          COMMIT;"
     ))
@@ -174,7 +174,7 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
            action: 'task.complete', resource_type: 'task', resource_id: UUID '{resource_id}', \
            decision: 'allow', client_ip_hmac: 'hmac-sha256:xf17-audit', \
-           metadata_json: '{{\"order\":3}}' \
+           metadata: '{{\"order\":3}}' \
          }}; \
          COMMIT;"
     ))
@@ -292,7 +292,7 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
            action: 'task.archive', resource_type: 'task', resource_id: UUID '{resource_id}', \
            decision: 'allow', client_ip_hmac: 'hmac-sha256:xf17-audit', \
-           metadata_json: '{{\"order\":4}}' \
+           metadata: '{{\"order\":4}}' \
          }}; \
          COMMIT;"
     ))

@@ -15,7 +15,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use xfeat_core::WorkerNodeScope;
 
-use super::{map_policy_error, parse_json_body, parse_org_uuid};
+use super::{map_policy_error, parse_json_body, parse_organization_uuid};
 use crate::auth::AuthError;
 use crate::auth_context::{AuthContext, list_user_organizations};
 use crate::iam::IamService;
@@ -319,7 +319,7 @@ pub(super) async fn create_node_join_token(
     Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
-async fn fetch_nodes_for_org(
+async fn fetch_nodes_for_organization(
     service: &IamService,
     ctx: &AuthContext,
 ) -> Result<Vec<WorkerNodeView>, AuthError> {
@@ -368,9 +368,9 @@ pub(super) async fn list_nodes(
     let identity = service.auth.authenticate_any(&headers).await?;
     let mut items = Vec::new();
     if let Some(organization_uuid) = query.organization_id {
-        let organization_id = parse_org_uuid(organization_uuid)?;
+        let organization_id = parse_organization_uuid(organization_uuid)?;
         let ctx = super::load_context_snapshot(&service, identity.user_id, organization_id).await?;
-        items.extend(fetch_nodes_for_org(&service, &ctx).await?);
+        items.extend(fetch_nodes_for_organization(&service, &ctx).await?);
     } else {
         for entry in
             list_user_organizations(&service.pools, &service.signer, identity.user_id).await?
@@ -379,7 +379,7 @@ pub(super) async fn list_nodes(
                 super::load_context_snapshot(&service, identity.user_id, entry.organization_id)
                     .await
             {
-                items.extend(fetch_nodes_for_org(&service, &ctx).await?);
+                items.extend(fetch_nodes_for_organization(&service, &ctx).await?);
             }
         }
     }

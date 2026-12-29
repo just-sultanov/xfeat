@@ -207,7 +207,7 @@ pub async fn pause_run_for_human_xtdb(
 ) -> Result<PauseCommitted, ControlPlaneError> {
     let journal_id = format!("{}:{}", request.run_id, request.transition_id);
     let journal_sql = format!(
-        "SELECT CAST(response_json AS VARCHAR) AS response_json FROM run_transitions WHERE _id = {}",
+        "SELECT CAST(response AS VARCHAR) AS response FROM run_transitions WHERE _id = {}",
         sql_literal(&journal_id)
     );
     let journal_rows = xtdb
@@ -215,7 +215,7 @@ pub async fn pause_run_for_human_xtdb(
         .await
         .map_err(|error| xtdb_error(false, error))?;
     if let Some(row) = journal_rows.first() {
-        let text = string_column(row, "response_json")?;
+        let text = string_column(row, "response")?;
         let value: serde_json::Value = serde_json::from_str(&text)
             .map_err(|error| xtdb_error(false, format!("invalid transition journal: {error}")))?;
         let outcome = value
@@ -284,7 +284,7 @@ pub async fn pause_run_for_human_xtdb(
 
     let request_id = Uuid::now_v7();
     let batch_id = Uuid::now_v7();
-    let response_json = json!({
+    let response = json!({
         "status": outcome.wire(),
         "fencing_token": new_token,
         "outcome": outcome.wire(),
@@ -292,7 +292,7 @@ pub async fn pause_run_for_human_xtdb(
     .to_string();
     let event_id = Uuid::now_v7();
     let audit_id = Uuid::now_v7();
-    let payload_json = json!({
+    let payload = json!({
         "transition_id": request.transition_id.to_string(),
         "outcome": outcome.wire(),
         "workspace_snapshot_s3_key": request.snapshot.s3_key,
@@ -345,33 +345,33 @@ pub async fn pause_run_for_human_xtdb(
         ));
     }
     body.push_str(&format!(
-        "INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'running', to_status: '{}', resulting_fencing_token: {}::BIGINT, response_json: {} }}; ",
+        "INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'running', to_status: '{}', resulting_fencing_token: {}::BIGINT, response: {} }}; ",
         sql_literal(&journal_id),
         uuid_literal(request.organization_id),
         uuid_literal(request.run_id),
         uuid_literal(request.transition_id),
         outcome.wire(),
         new_token,
-        sql_literal(&response_json)
+        sql_literal(&response)
     ));
     body.push_str(&format!(
-        "INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: '{}', actor_type: 'organization_member', actor_id: {}, payload_json: {}, event_batch_id: {} }}; ",
+        "INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: '{}', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}; ",
         uuid_literal(event_id),
         uuid_literal(request.organization_id),
         uuid_literal(request.run_id),
         outcome.domain_event_type(),
         uuid_literal(request.actor_organization_member_id),
-        sql_literal(&payload_json),
+        sql_literal(&payload),
         uuid_literal(batch_id)
     ));
     body.push_str(&format!(
-        "INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: '{}', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata_json: {} }};",
+        "INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: '{}', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }};",
         uuid_literal(audit_id),
         uuid_literal(request.organization_id),
         uuid_literal(request.actor_organization_member_id),
         outcome.audit_action(),
         uuid_literal(request.run_id),
-        sql_literal(&payload_json)
+        sql_literal(&payload)
     ));
     let tx_id = commit_xtdb(xtdb, request_id, batch_id, &body).await?;
     Ok(PauseCommitted {
@@ -460,12 +460,12 @@ pub async fn decide_approval_approve(
     let new_token = current_token + 1;
     let request_id = Uuid::now_v7();
     let batch_id = Uuid::now_v7();
-    let response_json = json!({
+    let response = json!({
         "status": "queued",
         "fencing_token": new_token,
     })
     .to_string();
-    let payload_json = json!({
+    let payload = json!({
         "transition_id": request.transition_id.to_string(),
         "approval_id": request.approval_id.to_string(),
         "resume_count_incremented": true,
@@ -483,9 +483,9 @@ pub async fn decide_approval_approve(
          ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'waiting_human' AND fencing_token = {}::BIGINT), 'run fencing mismatch'; \
          UPDATE approvals SET status = 'approved', decided_by_organization_member_id = {} WHERE _id = {}; \
          UPDATE runs SET status = 'queued', fencing_token = {}::BIGINT WHERE _id = {}; \
-         INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'queued', resulting_fencing_token: {}::BIGINT, response_json: {} }}; \
-         INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'approval', entity_id: {}, event_type: 'approval.approved', actor_type: 'organization_member', actor_id: {}, payload_json: {}, event_batch_id: {} }}, {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: 'run.resumed', actor_type: 'organization_member', actor_id: {}, payload_json: {}, event_batch_id: {} }}; \
-         INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'approval.decide', resource_type: 'approval', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata_json: {} }}, {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.resume', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata_json: {} }};",
+         INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'queued', resulting_fencing_token: {}::BIGINT, response: {} }}; \
+         INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'approval', entity_id: {}, event_type: 'approval.approved', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}, {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: 'run.resumed', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}; \
+         INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'approval.decide', resource_type: 'approval', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }}, {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.resume', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }};",
         uuid_literal(request.approval_id),
         uuid_literal(request.run_id),
         uuid_literal(request.run_id),
@@ -501,29 +501,29 @@ pub async fn decide_approval_approve(
         uuid_literal(request.run_id),
         uuid_literal(request.transition_id),
         new_token,
-        sql_literal(&response_json),
+        sql_literal(&response),
         uuid_literal(approval_event_id),
         uuid_literal(request.organization_id),
         uuid_literal(request.approval_id),
         uuid_literal(request.actor_organization_member_id),
-        sql_literal(&payload_json),
+        sql_literal(&payload),
         uuid_literal(batch_id),
         uuid_literal(run_event_id),
         uuid_literal(request.organization_id),
         uuid_literal(request.run_id),
         uuid_literal(request.actor_organization_member_id),
-        sql_literal(&payload_json),
+        sql_literal(&payload),
         uuid_literal(batch_id),
         uuid_literal(approval_audit_id),
         uuid_literal(request.organization_id),
         uuid_literal(request.actor_organization_member_id),
         uuid_literal(request.approval_id),
-        sql_literal(&payload_json),
+        sql_literal(&payload),
         uuid_literal(run_audit_id),
         uuid_literal(request.organization_id),
         uuid_literal(request.actor_organization_member_id),
         uuid_literal(request.run_id),
-        sql_literal(&payload_json)
+        sql_literal(&payload)
     );
     let tx_id = commit_xtdb(xtdb, request_id, batch_id, &body).await?;
 
@@ -615,7 +615,7 @@ pub async fn claim_run(
     let batch_id = Uuid::now_v7();
     let event_id = Uuid::now_v7();
     let audit_id = Uuid::now_v7();
-    let payload_json = json!({
+    let payload = json!({
         "node_id": request.node_id.to_string(),
         "selected_sandbox_runtime": request.selected_sandbox_runtime,
         "fencing_token": new_token,
@@ -624,8 +624,8 @@ pub async fn claim_run(
     let body = format!(
         "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'queued' AND fencing_token = {}::BIGINT), 'claim fencing mismatch'; \
          UPDATE runs SET status = 'leased', assigned_node_id = {}, selected_sandbox_runtime = {}, fencing_token = {}::BIGINT WHERE _id = {}; \
-         INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: 'run.leased', actor_type: 'organization_member', actor_id: {}, payload_json: {}, event_batch_id: {} }}; \
-         INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.lease', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata_json: {} }};",
+         INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: 'run.leased', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}; \
+         INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.lease', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }};",
         uuid_literal(request.run_id),
         previous_token,
         uuid_literal(request.node_id),
@@ -636,13 +636,13 @@ pub async fn claim_run(
         uuid_literal(request.organization_id),
         uuid_literal(request.run_id),
         uuid_literal(request.actor_organization_member_id),
-        sql_literal(&payload_json),
+        sql_literal(&payload),
         uuid_literal(batch_id),
         uuid_literal(audit_id),
         uuid_literal(request.organization_id),
         uuid_literal(request.actor_organization_member_id),
         uuid_literal(request.run_id),
-        sql_literal(&payload_json)
+        sql_literal(&payload)
     );
     let tx_id = commit_xtdb(xtdb, request_id, batch_id, &body).await?;
 
@@ -776,7 +776,7 @@ pub async fn prepare_run_context(
         let audit_id = Uuid::now_v7();
         let request_id = Uuid::now_v7();
         let batch_id = Uuid::now_v7();
-        let payload_json = json!({
+        let payload = json!({
             "from_node_id": manifest_node.to_string(),
             "to_node_id": current_node_id.to_string(),
             "from_sandbox_runtime": manifest_runtime,
@@ -785,20 +785,20 @@ pub async fn prepare_run_context(
         .to_string();
         let body = format!(
             "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'leased' AND fencing_token = {}::BIGINT), 'prepare fencing mismatch'; \
-             INSERT INTO context_manifest_events RECORDS {{ _id: {}, organization_id: {}, run_id: {}, context_manifest_id: {}, event_kind: 'run_node_reassigned', payload_json: {} }}; \
-             INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.node_reassigned', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata_json: {} }};",
+             INSERT INTO context_manifest_events RECORDS {{ _id: {}, organization_id: {}, run_id: {}, context_manifest_id: {}, event_kind: 'run_node_reassigned', payload: {} }}; \
+             INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.node_reassigned', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }};",
             uuid_literal(run_id),
             fencing_token,
             uuid_literal(new_event_id),
             uuid_literal(organization_id),
             uuid_literal(run_id),
             uuid_literal(manifest_id),
-            sql_literal(&payload_json),
+            sql_literal(&payload),
             uuid_literal(audit_id),
             uuid_literal(organization_id),
             uuid_literal(manifest_node),
             uuid_literal(run_id),
-            sql_literal(&payload_json)
+            sql_literal(&payload)
         );
         commit_xtdb(xtdb, request_id, batch_id, &body).await?;
         event_id = Some(new_event_id);

@@ -92,16 +92,16 @@ impl GvisorGuestSandbox {
         let _ = fs::remove_dir_all(&sandbox_dir);
         let bundle = sandbox_dir.join("bundle");
         let state = sandbox_dir.join("state");
-        let hostdir = sandbox_dir.join("host");
+        let host_directory = sandbox_dir.join("host");
         let log_dir = sandbox_dir.join("logs");
         fs::create_dir_all(&bundle)?;
         fs::create_dir_all(&state)?;
-        fs::create_dir_all(&hostdir)?;
+        fs::create_dir_all(&host_directory)?;
         fs::create_dir_all(&log_dir)?;
 
         let rootfs = fs::canonicalize(rootfs)?;
-        let hostdir = fs::canonicalize(&hostdir)?;
-        let socket_path = hostdir.join("host.sock");
+        let host_directory = fs::canonicalize(&host_directory)?;
+        let socket_path = host_directory.join("host.sock");
         let listener = UnixListener::bind(&socket_path)?;
 
         let args = match role {
@@ -145,7 +145,7 @@ impl GvisorGuestSandbox {
                 { "destination": "/dev", "type": "tmpfs", "source": "tmpfs" },
                 { "destination": "/sys", "type": "sysfs", "source": "sysfs", "options": ["nosuid", "noexec", "nodev", "ro"] },
                 { "destination": "/workspace", "type": "tmpfs", "source": "tmpfs", "options": ["rw", "nosuid", "nodev", "size=64m"] },
-                { "destination": "/run/xf8-host", "type": "bind", "source": hostdir.to_string_lossy(), "options": ["rbind", "ro"] }
+                { "destination": "/run/xf8-host", "type": "bind", "source": host_directory.to_string_lossy(), "options": ["rbind", "ro"] }
             ],
             "linux": {
                 "namespaces": [

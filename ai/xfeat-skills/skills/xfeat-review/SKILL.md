@@ -30,9 +30,17 @@ Run this checklist on the diff and its related docs; report concrete files/lines
    - A2UI production pin `0.9.1`; `1.0` RC isolated behind adapter. Claude subscription login uses official unmodified binary without token interception.
 
 4. **Naming and data model**
-   - Check full canonical names (`organization_id`, `projection_*`, `repository_id`, `change_sets`, `owner_team_id`, `secret_id`) and absence of forbidden abbreviations (`org_id`, `proj_*`, `repo_id`, `changesets`, `repo.`, etc.).
+   - Check full canonical names (`organization_id`, `projection_*`, `repository_id`, `change_sets`, `owner_team_id`, `secret_id`) and absence of forbidden abbreviations (short forms of `organization`, `repository`, `project` and `change_set`; rules live in `_typos.toml` and the canonical task `mise run typos:lint`). `typos` tokenizes words, so `projection_*` is unaffected by tokenization, not by an exclusion; machine-enforced rules include the `c`+`x` shorthand -> `ctx`, British-to-American spelling corrections (including British spellings of the canonical `-ization` nouns and `catalog`/`license`/`fulfillment`/`analog`/`artifact`; see `_typos.toml` for the exact list), and identity entries `rto`/`rpo`/`edn`. The glossary's standard technical-abbreviation allowlist is review-only and is not encoded in `_typos.toml` except those identity entries.
+   - Review-only rules `typos` cannot enforce: no `_md`/`_json` field suffixes; use `reference`/`references` instead of `ref`/`refs` in identifiers (Git wire `refs/...`, `refname`, `refspec` and `oid` exempt); tokens spanning `/` (path-like strings such as `repo/src` or `org/user`) are skipped by `typos` and remain review rules.
+   - Role values are domain-prefixed (`organization_*`, `project_*`, `team_lead`/`team_member`) and never bare `owner`/`admin`/`member`/`auditor`/`viewer`/`lead` in contracts or docs; local short Rust names are allowed only for `ctx`, `dir`, `env` and `arg` (`args`) — other local names are full words and public APIs and DB/JSON/Protobuf fields use full names (`context`, `directory`, `environment`, `argument`). The `c`+`x` shorthand is machine-enforced to `ctx`, not part of the review-only allowlist.
    - Check `UserId` vs `OrganizationMemberId` boundaries, UUIDv7, `agent_runtime_kind`, and `runs.status ↔ run_queue.status` mapping.
 
 5. **Verification / honesty**
    - Confirm docs distinguish verified facts, spike-required vendor behavior, and unimplemented plans. No `[REQUIRES VERIFICATION]` item may be described as proven.
    - If relevant tests or `mise` tasks exist, run the narrowest relevant checks and report exact commands/results; if they do not exist, state that verification was manual.
+
+6. **Delivery metadata**
+   - Check issue titles follow `[XF-<N>] <sentence-case noun-phrase summary>` with the issue's own number, no trailing period/emoji or extra type prefix, and canonical glossary names; rules live in `docs/process/issue-workflow.md` (`## Issue, commit and pull request naming`).
+   - Check PR titles use a Conventional Commit header describing the merged result, without a `[XF-<N>]` prefix or manual `(#<N>)`/`(XF-<N>)` suffix.
+   - Check PR bodies contain Summary, Evidence, and Merge Danger in order (Controls optional) with linkage `Closes #<N>`, `Refs #<N>`, or `No linked issue.`; closing PRs must not use `Closes: #<N>` or close the issue manually before merge.
+   - Check commit headers conform to the allowed types, scopes, lowercase imperative summary, and header prefix/suffix rules. Domain terms in issue/PR metadata and commit messages follow `docs/glossary.md` §5.1 and `_typos.toml` as a review-only rule because `typos` does not scan GitHub metadata or commit messages.

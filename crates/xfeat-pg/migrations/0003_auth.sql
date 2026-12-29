@@ -161,7 +161,7 @@ TO xfeat_app;
 CREATE FUNCTION rotate_bff_session(
     p_old_session_id_sha256 TEXT,
     p_new_session_id_sha256 TEXT,
-    p_refresh_token_enc BYTEA,
+    p_refresh_token_encrypted BYTEA,
     p_refresh_token_nonce BYTEA,
     p_key_version INT,
     p_expires_at TIMESTAMPTZ
@@ -175,12 +175,12 @@ BEGIN
        OR p_expires_at IS NULL OR p_expires_at <= now() THEN
         RAISE EXCEPTION 'invalid BFF session rotation parameters' USING ERRCODE = '22023';
     END IF;
-    IF p_refresh_token_enc IS NOT NULL AND p_refresh_token_nonce IS NOT NULL AND octet_length(p_refresh_token_nonce) <> 12 THEN
+    IF p_refresh_token_encrypted IS NOT NULL AND p_refresh_token_nonce IS NOT NULL AND octet_length(p_refresh_token_nonce) <> 12 THEN
         RAISE EXCEPTION 'refresh token nonce must be 12 bytes' USING ERRCODE = '22023';
     END IF;
     UPDATE bff_sessions
     SET session_id_sha256 = p_new_session_id_sha256,
-        refresh_token_enc = p_refresh_token_enc,
+        refresh_token_encrypted = p_refresh_token_encrypted,
         refresh_token_nonce = p_refresh_token_nonce,
         key_version = p_key_version,
         expires_at = p_expires_at,

@@ -25,90 +25,90 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-static int console_fd = -1;
+static int console_descriptor = -1;
 static char report[16384];
-static size_t report_len = 0;
+static size_t report_length = 0;
 
 static void say(const char *fmt, ...) {
-  char buf[1024];
+  char buffer[1024];
   va_list ap;
   va_start(ap, fmt);
-  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  int count = vsnprintf(buffer, sizeof(buffer), fmt, ap);
   va_end(ap);
-  if (n < 0) return;
-  if (n > (int)sizeof(buf)) n = (int)sizeof(buf);
-  if (console_fd >= 0) {
-    ssize_t r = write(console_fd, buf, (size_t)n);
-    (void)r;
+  if (count < 0) return;
+  if (count > (int)sizeof(buffer)) count = (int)sizeof(buffer);
+  if (console_descriptor >= 0) {
+    ssize_t written = write(console_descriptor, buffer, (size_t)count);
+    (void)written;
   }
-  if (report_len + (size_t)n < sizeof(report) - 1) {
-    memcpy(report + report_len, buf, (size_t)n);
-    report_len += (size_t)n;
-    report[report_len] = 0;
+  if (report_length + (size_t)count < sizeof(report) - 1) {
+    memcpy(report + report_length, buffer, (size_t)count);
+    report_length += (size_t)count;
+    report[report_length] = 0;
   }
 }
 
 static long load_module(const char *path) {
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return -1000 - errno;
-  long rc = syscall(SYS_finit_module, fd, "", 0);
-  int err = errno;
-  close(fd);
-  return rc == 0 ? 0 : -err;
+  int descriptor = open(path, O_RDONLY | O_CLOEXEC);
+  if (descriptor < 0) return -1000 - errno;
+  long result = syscall(SYS_finit_module, descriptor, "", 0);
+  int error = errno;
+  close(descriptor);
+  return result == 0 ? 0 : -error;
 }
 
-/* Returns a connected fd or -1; errno is reported through out_errno. */
-static int connect_fd(int family, const void *addr, socklen_t len, int timeout_ms,
-                      int *out_errno) {
-  int fd = socket(family, SOCK_STREAM, 0);
-  if (fd < 0) { *out_errno = errno; return -1; }
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
-    *out_errno = errno; close(fd); return -1;
+/* Returns a connected descriptor or -1; errno is reported through out_errno. */
+static int connect_descriptor(int family, const void *address, socklen_t length,
+                              int timeout_ms, int *out_errno) {
+  int descriptor = socket(family, SOCK_STREAM, 0);
+  if (descriptor < 0) { *out_errno = errno; return -1; }
+  int flags = fcntl(descriptor, F_GETFL, 0);
+  if (flags < 0 || fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) < 0) {
+    *out_errno = errno; close(descriptor); return -1;
   }
-  int rc = connect(fd, (const struct sockaddr *)addr, len);
-  if (rc == 0) {
-    if (fcntl(fd, F_SETFL, flags) < 0) { *out_errno = errno; close(fd); return -1; }
-    return fd;
+  int result = connect(descriptor, (const struct sockaddr *)address, length);
+  if (result == 0) {
+    if (fcntl(descriptor, F_SETFL, flags) < 0) { *out_errno = errno; close(descriptor); return -1; }
+    return descriptor;
   }
-  int err = errno;
-  if (err != EINPROGRESS) { *out_errno = err; close(fd); return -1; }
-  struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-  rc = poll(&pfd, 1, timeout_ms);
-  if (rc <= 0) { *out_errno = rc == 0 ? ETIMEDOUT : errno; close(fd); return -1; }
-  socklen_t err_len = sizeof(err);
-  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0) {
-    *out_errno = errno; close(fd); return -1;
+  int error = errno;
+  if (error != EINPROGRESS) { *out_errno = error; close(descriptor); return -1; }
+  struct pollfd poll_descriptor = { .fd = descriptor, .events = POLLOUT };
+  result = poll(&poll_descriptor, 1, timeout_ms);
+  if (result <= 0) { *out_errno = result == 0 ? ETIMEDOUT : errno; close(descriptor); return -1; }
+  socklen_t error_length = sizeof(error);
+  if (getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &error, &error_length) != 0) {
+    *out_errno = errno; close(descriptor); return -1;
   }
-  if (err != 0) { *out_errno = err; close(fd); return -1; }
-  if (fcntl(fd, F_SETFL, flags) < 0) { *out_errno = errno; close(fd); return -1; }
-  return fd;
+  if (error != 0) { *out_errno = error; close(descriptor); return -1; }
+  if (fcntl(descriptor, F_SETFL, flags) < 0) { *out_errno = errno; close(descriptor); return -1; }
+  return descriptor;
 }
 
 static void probe_tcp4(const char *label, const char *ip, unsigned short port) {
-  struct sockaddr_in addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
-  addr.sin_port = htons(port);
-  inet_pton(AF_INET, ip, &addr.sin_addr);
-  int err = 0;
-  int fd = connect_fd(AF_INET, &addr, sizeof(addr), 300, &err);
-  if (fd >= 0) close(fd);
+  struct sockaddr_in address;
+  memset(&address, 0, sizeof(address));
+  address.sin_family = AF_INET;
+  address.sin_port = htons(port);
+  inet_pton(AF_INET, ip, &address.sin_addr);
+  int error = 0;
+  int descriptor = connect_descriptor(AF_INET, &address, sizeof(address), 300, &error);
+  if (descriptor >= 0) close(descriptor);
   say("tcp4 %s %s:%u -> %s errno=%d(%s)\n", label, ip, port,
-      fd >= 0 ? "CONNECTED" : "blocked", err, strerror(err));
+      descriptor >= 0 ? "CONNECTED" : "blocked", error, strerror(error));
 }
 
 static void probe_tcp6(const char *label, const char *ip, unsigned short port) {
-  struct sockaddr_in6 addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sin6_family = AF_INET6;
-  addr.sin6_port = htons(port);
-  inet_pton(AF_INET6, ip, &addr.sin6_addr);
-  int err = 0;
-  int fd = connect_fd(AF_INET6, &addr, sizeof(addr), 300, &err);
-  if (fd >= 0) close(fd);
+  struct sockaddr_in6 address;
+  memset(&address, 0, sizeof(address));
+  address.sin6_family = AF_INET6;
+  address.sin6_port = htons(port);
+  inet_pton(AF_INET6, ip, &address.sin6_addr);
+  int error = 0;
+  int descriptor = connect_descriptor(AF_INET6, &address, sizeof(address), 300, &error);
+  if (descriptor >= 0) close(descriptor);
   say("tcp6 %s %s:%u -> %s errno=%d(%s)\n", label, ip, port,
-      fd >= 0 ? "CONNECTED" : "blocked", err, strerror(err));
+      descriptor >= 0 ? "CONNECTED" : "blocked", error, strerror(error));
 }
 
 static void probe_interfaces(void) {
@@ -128,29 +128,29 @@ static void probe_interfaces(void) {
 }
 
 static void probe_vsock_port(const char *label, unsigned int port) {
-  struct sockaddr_vm addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.svm_family = AF_VSOCK;
-  addr.svm_cid = VMADDR_CID_HOST;
-  addr.svm_port = port;
-  int err = 0;
-  int fd = connect_fd(AF_VSOCK, &addr, sizeof(addr), 300, &err);
-  if (fd >= 0) close(fd);
+  struct sockaddr_vm address;
+  memset(&address, 0, sizeof(address));
+  address.svm_family = AF_VSOCK;
+  address.svm_cid = VMADDR_CID_HOST;
+  address.svm_port = port;
+  int error = 0;
+  int descriptor = connect_descriptor(AF_VSOCK, &address, sizeof(address), 300, &error);
+  if (descriptor >= 0) close(descriptor);
   say("vsock %s port=%u -> %s errno=%d(%s)\n", label, port,
-      fd >= 0 ? "CONNECTED" : "blocked", err, strerror(err));
+      descriptor >= 0 ? "CONNECTED" : "blocked", error, strerror(error));
 }
 
-static int read_line(int fd, char *buffer, size_t capacity) {
-  size_t len = 0;
-  while (len + 1 < capacity) {
+static int read_line(int descriptor, char *buffer, size_t capacity) {
+  size_t length = 0;
+  while (length + 1 < capacity) {
     char byte = 0;
-    ssize_t n = read(fd, &byte, 1);
-    if (n <= 0) break;
+    ssize_t count = read(descriptor, &byte, 1);
+    if (count <= 0) break;
     if (byte == '\n') break;
-    buffer[len++] = byte;
+    buffer[length++] = byte;
   }
-  buffer[len] = 0;
-  return (int)len;
+  buffer[length] = 0;
+  return (int)length;
 }
 
 int main(void) {
@@ -168,29 +168,29 @@ int main(void) {
       "/lib/modules/vmw_vsock_virtio_transport.ko",
   };
   long module_results[4];
-  for (size_t i = 0; i < 4; i++) module_results[i] = load_module(modules[i]);
+  for (size_t index = 0; index < 4; index++) module_results[index] = load_module(modules[index]);
 
-  console_fd = open("/dev/hvc0", O_WRONLY | O_CLOEXEC);
-  if (console_fd < 0) console_fd = open("/dev/console", O_WRONLY | O_CLOEXEC);
-  for (size_t i = 0; i < 4; i++) {
-    if (module_results[i] == 0) say("module %s: loaded\n", modules[i]);
-    else say("module %s: failed code=%ld\n", modules[i], module_results[i]);
+  console_descriptor = open("/dev/hvc0", O_WRONLY | O_CLOEXEC);
+  if (console_descriptor < 0) console_descriptor = open("/dev/console", O_WRONLY | O_CLOEXEC);
+  for (size_t index = 0; index < 4; index++) {
+    if (module_results[index] == 0) say("module %s: loaded\n", modules[index]);
+    else say("module %s: failed code=%ld\n", modules[index], module_results[index]);
   }
 
-  struct sockaddr_vm host_addr;
-  memset(&host_addr, 0, sizeof(host_addr));
-  host_addr.svm_family = AF_VSOCK;
-  host_addr.svm_cid = VMADDR_CID_HOST;
-  host_addr.svm_port = 5000;
-  int err = 0;
-  int vsock = connect_fd(AF_VSOCK, &host_addr, sizeof(host_addr), 2000, &err);
+  struct sockaddr_vm host_address;
+  memset(&host_address, 0, sizeof(host_address));
+  host_address.svm_family = AF_VSOCK;
+  host_address.svm_cid = VMADDR_CID_HOST;
+  host_address.svm_port = 5000;
+  int error = 0;
+  int vsock = connect_descriptor(AF_VSOCK, &host_address, sizeof(host_address), 2000, &error);
   if (vsock < 0) {
-    say("vsock host_connect -> failed errno=%d(%s)\n", err, strerror(err));
+    say("vsock host_connect -> failed errno=%d(%s)\n", error, strerror(error));
   } else {
     struct sockaddr_vm local;
-    socklen_t local_len = sizeof(local);
+    socklen_t local_length = sizeof(local);
     memset(&local, 0, sizeof(local));
-    if (getsockname(vsock, (struct sockaddr *)&local, &local_len) == 0) {
+    if (getsockname(vsock, (struct sockaddr *)&local, &local_length) == 0) {
       say("vsock local_cid=%u local_port=%u\n", local.svm_cid, local.svm_port);
     } else {
       say("vsock getsockname failed errno=%d(%s)\n", errno, strerror(errno));
@@ -200,13 +200,13 @@ int main(void) {
     say("vsock ready sent bytes=%zd\n", written);
 
     char command[128] = {0};
-    int command_len = read_line(vsock, command, sizeof(command));
+    int command_length = read_line(vsock, command, sizeof(command));
     char token[64] = "unknown";
-    if (command_len > 3 && strncmp(command, "GO ", 3) == 0) {
+    if (command_length > 3 && strncmp(command, "GO ", 3) == 0) {
       snprintf(token, sizeof(token), "%s", command + 3);
       say("vsock go received token=%s\n", token);
     } else {
-      say("vsock go parse failed len=%d\n", command_len);
+      say("vsock go parse failed len=%d\n", command_length);
     }
 
     probe_vsock_port("unmapped", 5001);
@@ -220,19 +220,19 @@ int main(void) {
     probe_tcp6("ipv4_mapped", "::ffff:127.0.0.1", 17413);
     probe_tcp6("metadata_v6", "fd00:ec2::254", 80);
 
-    ssize_t report_written = write(vsock, report, report_len);
+    ssize_t report_written = write(vsock, report, report_length);
     say("vsock report sent bytes=%zd\n", report_written);
     char done[160];
-    int done_len = snprintf(done, sizeof(done),
-                            "XF13_DONE token=%s\nXF13_REPORT_END\n", token);
-    written = write(vsock, done, (size_t)done_len);
+    int done_length = snprintf(done, sizeof(done),
+                               "XF13_DONE token=%s\nXF13_REPORT_END\n", token);
+    written = write(vsock, done, (size_t)done_length);
     say("vsock done sent bytes=%zd\n", written);
 
     char bye[16] = {0};
-    struct pollfd pfd = { .fd = vsock, .events = POLLIN };
-    if (poll(&pfd, 1, 5000) > 0) {
-      ssize_t r = read(vsock, bye, sizeof(bye) - 1);
-      (void)r;
+    struct pollfd poll_descriptor = { .fd = vsock, .events = POLLIN };
+    if (poll(&poll_descriptor, 1, 5000) > 0) {
+      ssize_t read_count = read(vsock, bye, sizeof(bye) - 1);
+      (void)read_count;
     }
     close(vsock);
   }

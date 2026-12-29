@@ -289,7 +289,7 @@ async fn insert_organization_fixture(
     .await?;
     for (user_id, role) in [
         (owner_user_id, "organization_owner"),
-        (member_user_id, "member"),
+        (member_user_id, "organization_member"),
     ] {
         pg.execute(
             "INSERT INTO users (id, oidc_issuer, oidc_subject) VALUES ($1, 'spike', $2)",
@@ -327,8 +327,8 @@ async fn insert_organization_fixture(
 fn xtdb_kafka_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     SecondaryDatabaseConfig::KafkaS3(KafkaS3Config {
         cluster_alias: "kafkaCluster".to_string(),
-        topic: format!("xtdb-org-{organization_id}"),
-        replica_topic: format!("xtdb-org-{organization_id}-replica"),
+        topic: format!("xtdb-organization-{organization_id}"),
+        replica_topic: format!("xtdb-organization-{organization_id}-replica"),
         auto_create_topic: true,
         bucket: "xfeat-xtdb".to_string(),
         prefix: organization_storage_prefix(organization_id),
@@ -339,7 +339,7 @@ fn xtdb_kafka_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     })
 }
 
-async fn attach_org_database(
+async fn attach_organization_database(
     admin: &Client,
     organization_id: Uuid,
 ) -> Result<(String, Client), TestError> {
@@ -421,9 +421,9 @@ fn utility_image() -> String {
     )
 }
 
-fn repo_root() -> String {
+fn repository_root() -> String {
     env_or(
-        "XFEAT_STORE_SPIKE_REPO_ROOT",
+        "XFEAT_STORE_SPIKE_REPOSITORY_ROOT",
         concat!(env!("CARGO_MANIFEST_DIR"), "/../.."),
     )
 }
@@ -748,7 +748,7 @@ fn start_xtdb_container() -> Result<(), TestError> {
     let network = network_name();
     let fixture = format!(
         "{}/crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml",
-        repo_root()
+        repository_root()
     );
     let access_key = env_or("XFEAT_STORE_SPIKE_S3_ACCESS_KEY", "xfeat-dev-s3-access-key");
     let secret_key = env_or("XFEAT_STORE_SPIKE_S3_SECRET_KEY", "xfeat-dev-s3-secret-key");
@@ -821,7 +821,7 @@ async fn wait_compaction_confirmation(
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run store:spike"]
+#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn worm_object_lock_and_signed_segments() -> TestResult {
     let s3 = worm_s3()?;
     let lock = s3.get_bucket_object_lock(WORM_BUCKET).await?;
@@ -1060,7 +1060,7 @@ async fn worm_object_lock_and_signed_segments() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run store:spike"]
+#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn organization_purge_and_async_detach() -> TestResult {
     let mut pg = pg_connect().await?;
     seed_tenant_keyring(&pg).await?;
@@ -1073,65 +1073,65 @@ async fn organization_purge_and_async_detach() -> TestResult {
     .await?;
 
     let admin = xtdb_connect("xtdb").await?;
-    let org_a = Uuid::now_v7();
-    let org_b = Uuid::now_v7();
+    let organization_a = Uuid::now_v7();
+    let organization_b = Uuid::now_v7();
     let owner_a = Uuid::now_v7();
     let member_a = Uuid::now_v7();
     let member_id_a = Uuid::now_v7();
     let owner_b = Uuid::now_v7();
     let member_b = Uuid::now_v7();
     let member_id_b = Uuid::now_v7();
-    insert_organization_fixture(&pg, org_a, owner_a, member_a, member_id_a).await?;
-    insert_organization_fixture(&pg, org_b, owner_b, member_b, member_id_b).await?;
+    insert_organization_fixture(&pg, organization_a, owner_a, member_a, member_id_a).await?;
+    insert_organization_fixture(&pg, organization_b, owner_b, member_b, member_id_b).await?;
 
-    let (database_a, xtdb_a) = attach_org_database(&admin, org_a).await?;
-    let (database_b, xtdb_b) = attach_org_database(&admin, org_b).await?;
-    let marker_a = format!("org-purge-secret-{org_a}");
-    let marker_b = format!("org-keep-secret-{org_b}");
+    let (database_a, xtdb_a) = attach_organization_database(&admin, organization_a).await?;
+    let (database_b, xtdb_b) = attach_organization_database(&admin, organization_b).await?;
+    let marker_a = format!("organization-purge-secret-{organization_a}");
+    let marker_b = format!("organization-keep-secret-{organization_b}");
     let task_a = Uuid::now_v7();
     let task_b = Uuid::now_v7();
-    let key_ref_a = format!("kms://xtdb/storage/{org_a}");
-    let key_ref_b = format!("kms://xtdb/storage/{org_b}");
-    for (client, org, member_id, task_id, marker, key_ref) in [
+    let key_reference_a = format!("kms://xtdb/storage/{organization_a}");
+    let key_reference_b = format!("kms://xtdb/storage/{organization_b}");
+    for (client, organization, member_id, task_id, marker, key_reference) in [
         (
             &xtdb_a,
-            org_a,
+            organization_a,
             member_id_a,
             task_a,
             marker_a.as_str(),
-            key_ref_a.as_str(),
+            key_reference_a.as_str(),
         ),
         (
             &xtdb_b,
-            org_b,
+            organization_b,
             member_id_b,
             task_b,
             marker_b.as_str(),
-            key_ref_b.as_str(),
+            key_reference_b.as_str(),
         ),
     ] {
         client
             .batch_execute(
                 "CREATE TABLE tasks (_id, organization_id, title, created_by_organization_member_id); \
-                 CREATE TABLE organization_controls (_id, organization_id, xtdb_storage_kms_key_ref, worker_cache_kms_key_ref, cache_epoch);",
+                 CREATE TABLE organization_controls (_id, organization_id, xtdb_storage_kms_key_reference, worker_cache_kms_key_reference, cache_epoch);",
             )
             .await?;
         client
             .batch_execute(&format!(
-                "INSERT INTO tasks RECORDS {{ _id: UUID '{task_id}', organization_id: UUID '{org}', title: {}, created_by_organization_member_id: UUID '{member_id}' }}; \
-                 INSERT INTO organization_controls RECORDS {{ _id: {}, organization_id: UUID '{org}', xtdb_storage_kms_key_ref: {}, worker_cache_kms_key_ref: NULL, cache_epoch: 0::BIGINT }};",
+                "INSERT INTO tasks RECORDS {{ _id: UUID '{task_id}', organization_id: UUID '{organization}', title: {}, created_by_organization_member_id: UUID '{member_id}' }}; \
+                 INSERT INTO organization_controls RECORDS {{ _id: {}, organization_id: UUID '{organization}', xtdb_storage_kms_key_reference: {}, worker_cache_kms_key_reference: NULL, cache_epoch: 0::BIGINT }};",
                 sql_literal(marker),
-                sql_literal(&format!("organization:{org}")),
-                sql_literal(key_ref),
+                sql_literal(&format!("organization:{organization}")),
+                sql_literal(key_reference),
             ))
             .await?;
     }
 
     let blobs = data_s3("xfeat-blobs")?;
     let xtdb_store = data_s3("xfeat-xtdb")?;
-    let blob_key_a = format!("organizations/{org_a}/pty/recording.enc");
-    let staging_key_a = format!("organizations/{org_a}/staging/pending.bin");
-    let blob_key_b = format!("organizations/{org_b}/pty/recording.enc");
+    let blob_key_a = format!("organizations/{organization_a}/pty/recording.enc");
+    let staging_key_a = format!("organizations/{organization_a}/staging/pending.bin");
+    let blob_key_b = format!("organizations/{organization_b}/pty/recording.enc");
     blobs
         .put_object(&blob_key_a, marker_a.as_bytes(), &[])
         .await?;
@@ -1142,20 +1142,20 @@ async fn organization_purge_and_async_detach() -> TestResult {
         .put_object(&blob_key_b, marker_b.as_bytes(), &[])
         .await?;
 
-    for (org, member_id, blob_key) in [
-        (org_a, member_id_a, blob_key_a.as_str()),
-        (org_b, member_id_b, blob_key_b.as_str()),
+    for (organization, member_id, blob_key) in [
+        (organization_a, member_id_a, blob_key_a.as_str()),
+        (organization_b, member_id_b, blob_key_b.as_str()),
     ] {
         pg.execute(
             "INSERT INTO subject_s3_keys (organization_id, organization_member_id, dek_encrypted, key_version, is_destroyed) \
              VALUES ($1, $2, $3, 1, false)",
-            &[&org, &member_id, &vec![0x77_u8; 48]],
+            &[&organization, &member_id, &vec![0x77_u8; 48]],
         )
         .await?;
         pg.execute(
             "INSERT INTO s3_blob_references (organization_id, s3_key, entity_type, entity_id, state, pinned_until) \
              VALUES ($1, $2, 'pty_recording', $3, 'pinned', now() + interval '30 days')",
-            &[&org, &blob_key, &Uuid::now_v7()],
+            &[&organization, &blob_key, &Uuid::now_v7()],
         )
         .await?;
     }
@@ -1199,7 +1199,11 @@ async fn organization_purge_and_async_detach() -> TestResult {
         signer
             .set_context(
                 &tx,
-                &TenantContext::interactive_user(org_a, owner_a, Uuid::now_v7().to_string()),
+                &TenantContext::interactive_user(
+                    organization_a,
+                    owner_a,
+                    Uuid::now_v7().to_string(),
+                ),
             )
             .await?;
         let row = tx
@@ -1214,7 +1218,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         schema_version: 1,
         event_id: LedgerEventPayload::deterministic_event_id(request_id, LedgerStage::Requested),
         erasure_request_id: request_id,
-        organization_id: org_a,
+        organization_id: organization_a,
         stage: LedgerStage::Requested,
         subject_kind: "organization_purge".to_string(),
         target_ids: Vec::new(),
@@ -1225,7 +1229,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let (_, requested_receipt) = ledger.append_event(&requested_payload).await?;
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "requested",
@@ -1235,20 +1239,20 @@ async fn organization_purge_and_async_detach() -> TestResult {
     .await?;
     let requested_event_prefix: String = requested_payload.event_id.chars().take(12).collect();
     println!(
-        "org purge requested: request_id={request_id} ledger_event_prefix={requested_event_prefix} receipt_sha256_present=true"
+        "organization purge requested: request_id={request_id} ledger_event_prefix={requested_event_prefix} receipt_sha256_present=true"
     );
 
     // Capture the opaque XTDB storage key reference BEFORE ERASE.
-    let key_ref_row = xtdb_a
+    let key_reference_row = xtdb_a
         .query_one(
             &format!(
-                "SELECT xtdb_storage_kms_key_ref FROM organization_controls WHERE organization_id = UUID '{org_a}'"
+                "SELECT xtdb_storage_kms_key_reference FROM organization_controls WHERE organization_id = UUID '{organization_a}'"
             ),
             &[],
         )
         .await?;
-    let captured_key_ref: String = key_ref_row.get(0);
-    if captured_key_ref != key_ref_a {
+    let captured_key_reference: String = key_reference_row.get(0);
+    if captured_key_reference != key_reference_a {
         return Err(test_error("captured the wrong XTDB storage key reference"));
     }
     {
@@ -1257,12 +1261,16 @@ async fn organization_purge_and_async_detach() -> TestResult {
         signer
             .set_context(
                 &tx,
-                &TenantContext::service(org_a, "organization_purge", Uuid::now_v7().to_string()),
+                &TenantContext::service(
+                    organization_a,
+                    "organization_purge",
+                    Uuid::now_v7().to_string(),
+                ),
             )
             .await?;
         tx.query(
-            "SELECT record_organization_xtdb_storage_key_ref($1::UUID, $2::TEXT)",
-            &[&request_id, &captured_key_ref],
+            "SELECT record_organization_xtdb_storage_kms_key_reference($1::UUID, $2::TEXT)",
+            &[&request_id, &captured_key_reference],
         )
         .await?;
         tx.commit().await?;
@@ -1273,8 +1281,8 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let erase_epoch = epoch_seconds();
     xtdb_a
         .batch_execute(&format!(
-            "ERASE FROM tasks WHERE organization_id = UUID '{org_a}'; \
-             ERASE FROM organization_controls WHERE organization_id = UUID '{org_a}';"
+            "ERASE FROM tasks WHERE organization_id = UUID '{organization_a}'; \
+             ERASE FROM organization_controls WHERE organization_id = UUID '{organization_a}';"
         ))
         .await?;
     let tx_row = xtdb_a
@@ -1287,7 +1295,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let history_rows = xtdb_a
         .query(
             &format!(
-                "SELECT COUNT(*) AS count FROM tasks FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE organization_id = UUID '{org_a}'"
+                "SELECT COUNT(*) AS count FROM tasks FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE organization_id = UUID '{organization_a}'"
             ),
             &[],
         )
@@ -1296,7 +1304,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let as_of_rows = xtdb_a
         .query(
             &format!(
-                "SELECT COUNT(*) AS count FROM tasks FOR SYSTEM_TIME AS OF $1::TIMESTAMPTZ FOR ALL VALID_TIME WHERE organization_id = UUID '{org_a}'"
+                "SELECT COUNT(*) AS count FROM tasks FOR SYSTEM_TIME AS OF $1::TIMESTAMPTZ FOR ALL VALID_TIME WHERE organization_id = UUID '{organization_a}'"
             ),
             &[&as_of_before],
         )
@@ -1304,7 +1312,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let as_of_a: i64 = as_of_rows[0].try_get("count")?;
     let current_rows = xtdb_a
         .query(
-            &format!("SELECT COUNT(*) AS count FROM tasks WHERE organization_id = UUID '{org_a}'"),
+            &format!("SELECT COUNT(*) AS count FROM tasks WHERE organization_id = UUID '{organization_a}'"),
             &[],
         )
         .await?;
@@ -1316,7 +1324,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     }
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "xtdb_erased",
@@ -1325,14 +1333,15 @@ async fn organization_purge_and_async_detach() -> TestResult {
     )
     .await?;
     println!(
-        "org purge xtdb_erased: tx_id={erasure_tx_id} current={current_a} history={history_a} as_of={as_of_a}"
+        "organization purge xtdb_erased: tx_id={erasure_tx_id} current={current_a} history={history_a} as_of={as_of_a}"
     );
 
     // Step 4: delete all xfeat-blobs objects for organization A (including
     // staging) and destroy the subject DEKs; organization B must survive.
-    let deleted_blobs = delete_s3_prefix(&blobs, &format!("organizations/{org_a}/")).await?;
+    let deleted_blobs =
+        delete_s3_prefix(&blobs, &format!("organizations/{organization_a}/")).await?;
     let remaining_a = blobs
-        .list_objects(&format!("organizations/{org_a}/"))
+        .list_objects(&format!("organizations/{organization_a}/"))
         .await?;
     if !remaining_a.keys.is_empty() || deleted_blobs < 2 {
         return Err(test_error(format!(
@@ -1341,7 +1350,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         )));
     }
     let kept_b = blobs
-        .list_objects(&format!("organizations/{org_b}/"))
+        .list_objects(&format!("organizations/{organization_b}/"))
         .await?;
     if kept_b.keys.len() != 1 {
         return Err(test_error(format!(
@@ -1352,18 +1361,18 @@ async fn organization_purge_and_async_detach() -> TestResult {
     pg.execute(
         "UPDATE subject_s3_keys SET is_destroyed = true, dek_encrypted = NULL, destroyed_at = now() \
          WHERE organization_id = $1",
-        &[&org_a],
+        &[&organization_a],
     )
     .await?;
     pg.execute(
         "DELETE FROM s3_blob_references WHERE organization_id = $1",
-        &[&org_a],
+        &[&organization_a],
     )
     .await?;
     let destroyed_keys: bool = pg
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM subject_s3_keys WHERE organization_id = $1 AND is_destroyed AND dek_encrypted IS NULL) AS present",
-            &[&org_a],
+            &[&organization_a],
         )
         .await?
         .get("present");
@@ -1372,7 +1381,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     }
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "s3_cleaned",
@@ -1382,7 +1391,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     .await?;
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "worker_cache_not_provisioned",
@@ -1391,7 +1400,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     )
     .await?;
     println!(
-        "org purge s3_cleaned: deleted_blobs={deleted_blobs} org_b_blobs_preserved={} subject_keys_destroyed=true",
+        "organization purge s3_cleaned: deleted_blobs={deleted_blobs} organization_b_blobs_preserved={} subject_keys_destroyed=true",
         kept_b.keys.len()
     );
 
@@ -1400,7 +1409,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         wait_compaction_confirmation(&database_a, erase_epoch, baseline_compactor_jobs).await?;
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "xtdb_compacted",
@@ -1409,7 +1418,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     )
     .await?;
     println!(
-        "org purge xtdb_compacted: erase_epoch={erase_epoch:.6} block_upload={upload_epoch:.6} compactor_jobs={baseline_compactor_jobs}->{jobs_count} available={jobs_available}"
+        "organization purge xtdb_compacted: erase_epoch={erase_epoch:.6} block_upload={upload_epoch:.6} compactor_jobs={baseline_compactor_jobs}->{jobs_count} available={jobs_available}"
     );
 
     // Step 6: asynchronous DETACH; storage_detached is recorded only after the
@@ -1419,8 +1428,8 @@ async fn organization_purge_and_async_detach() -> TestResult {
         .batch_execute(&format!("DETACH DATABASE {database_a};"))
         .await?;
     let detach_command_elapsed = detach_started.elapsed();
-    let prefix_a = format!("{}/", organization_storage_prefix(org_a));
-    let prefix_b = format!("{}/", organization_storage_prefix(org_b));
+    let prefix_a = format!("{}/", organization_storage_prefix(organization_a));
+    let prefix_b = format!("{}/", organization_storage_prefix(organization_b));
     let prefix_a_objects_before_cleanup = xtdb_store.list_objects(&prefix_a).await?;
     if prefix_a_objects_before_cleanup.keys.is_empty() {
         return Err(test_error(
@@ -1430,7 +1439,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let (probe_attempts, teardown_elapsed) = wait_for_detached(&admin, &database_a).await?;
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "storage_detached",
@@ -1439,7 +1448,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     )
     .await?;
     println!(
-        "org purge detach: command_ms={} teardown_probe_attempts={probe_attempts} teardown_ms={} prefix_objects_after_detach={}",
+        "organization purge detach: command_ms={} teardown_probe_attempts={probe_attempts} teardown_ms={} prefix_objects_after_detach={}",
         detach_command_elapsed.as_millis(),
         teardown_elapsed.as_millis(),
         prefix_a_objects_before_cleanup.keys.len()
@@ -1463,7 +1472,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     }
     let kafka_container = env_or("XFEAT_STORE_SPIKE_KAFKA_CONTAINER", "xfeat-xf9-kafka");
     for suffix in ["", "-replica"] {
-        let topic = format!("xtdb-org-{org_a}{suffix}");
+        let topic = format!("xtdb-organization-{organization_a}{suffix}");
         docker(&[
             "exec",
             &kafka_container,
@@ -1483,17 +1492,18 @@ async fn organization_purge_and_async_detach() -> TestResult {
         "127.0.0.1:9092",
         "--list",
     ])?;
-    if topics
-        .lines()
-        .any(|topic| topic.trim().starts_with(&format!("xtdb-org-{org_a}")))
-    {
+    if topics.lines().any(|topic| {
+        topic
+            .trim()
+            .starts_with(&format!("xtdb-organization-{organization_a}"))
+    }) {
         return Err(test_error(
             "organization A Kafka log topics still exist after purge",
         ));
     }
     if !topics
         .lines()
-        .any(|topic| topic.trim() == format!("xtdb-org-{org_b}"))
+        .any(|topic| topic.trim() == format!("xtdb-organization-{organization_b}"))
     {
         return Err(test_error(
             "organization B Kafka log topic was affected by purge",
@@ -1552,7 +1562,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     }
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "xtdb_storage_key_destroyed",
@@ -1564,7 +1574,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let xtdb_b = xtdb_connect(&database_b).await?;
     let b_rows = xtdb_b
         .query(
-            &format!("SELECT COUNT(*) AS count FROM tasks WHERE organization_id = UUID '{org_b}'"),
+            &format!("SELECT COUNT(*) AS count FROM tasks WHERE organization_id = UUID '{organization_b}'"),
             &[],
         )
         .await?;
@@ -1595,13 +1605,13 @@ async fn organization_purge_and_async_detach() -> TestResult {
         ));
     }
     println!(
-        "org purge storage cleanup: xtdb_prefix_objects_deleted={deleted_xtdb_objects} org_b_xtdb_objects={} kafka_topics_deleted=true cache_marker_before={cache_had_marker} cache_marker_after=false org_b_task_count={b_count}",
+        "organization purge storage cleanup: xtdb_prefix_objects_deleted={deleted_xtdb_objects} organization_b_xtdb_objects={} kafka_topics_deleted=true cache_marker_before={cache_had_marker} cache_marker_after=false organization_b_task_count={b_count}",
         kept_xtdb_b.keys.len()
     );
 
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "telemetry_purged",
@@ -1613,7 +1623,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         schema_version: 1,
         event_id: LedgerEventPayload::deterministic_event_id(request_id, LedgerStage::Completed),
         erasure_request_id: request_id,
-        organization_id: org_a,
+        organization_id: organization_a,
         stage: LedgerStage::Completed,
         subject_kind: "organization_purge".to_string(),
         target_ids: Vec::new(),
@@ -1624,7 +1634,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let (_, completed_receipt) = ledger.append_event(&completed_payload).await?;
     advance_erasure(
         &mut pg,
-        org_a,
+        organization_a,
         "organization_purge",
         request_id,
         "completed",
@@ -1635,7 +1645,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let request_row = pg
         .query_one(
             "SELECT status, storage_detached_at IS NOT NULL AS detached, \
-                    xtdb_storage_kms_key_ref, xtdb_storage_key_destroyed_at IS NOT NULL AS key_destroyed, \
+                    xtdb_storage_kms_key_reference, xtdb_storage_key_destroyed_at IS NOT NULL AS key_destroyed, \
                     worker_cache_state, ledger_completed_at IS NOT NULL AS ledger_completed \
              FROM erasure_requests WHERE id = $1",
             &[&request_id],
@@ -1643,7 +1653,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         .await?;
     let status: String = request_row.get("status");
     let detached: bool = request_row.get("detached");
-    let stored_key_ref: Option<String> = request_row.get("xtdb_storage_kms_key_ref");
+    let stored_key_reference: Option<String> = request_row.get("xtdb_storage_kms_key_reference");
     let key_destroyed: bool = request_row.get("key_destroyed");
     let worker_cache_state: String = request_row.get("worker_cache_state");
     let ledger_completed: bool = request_row.get("ledger_completed");
@@ -1651,7 +1661,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         || !detached
         || !key_destroyed
         || !ledger_completed
-        || stored_key_ref.as_deref() != Some(key_ref_a.as_str())
+        || stored_key_reference.as_deref() != Some(key_reference_a.as_str())
         || worker_cache_state != "not_provisioned"
     {
         return Err(test_error(format!(
@@ -1659,7 +1669,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         )));
     }
     println!(
-        "org purge completed: status={status} ledger_completed=true storage_key_ref_captured=true storage_key_destroyed=true"
+        "organization purge completed: status={status} ledger_completed=true storage_key_reference_captured=true storage_key_destroyed=true"
     );
 
     // Step 9: purge_organization cascades the erasure bookkeeping only now.
@@ -1669,52 +1679,62 @@ async fn organization_purge_and_async_detach() -> TestResult {
         signer
             .set_context(
                 &tx,
-                &TenantContext::service(org_a, "organization_purge", Uuid::now_v7().to_string()),
+                &TenantContext::service(
+                    organization_a,
+                    "organization_purge",
+                    Uuid::now_v7().to_string(),
+                ),
             )
             .await?;
-        tx.query("SELECT purge_organization($1::UUID)", &[&org_a])
+        tx.query("SELECT purge_organization($1::UUID)", &[&organization_a])
             .await?;
         tx.commit().await?;
     }
-    let org_a_exists: bool = pg
+    let organization_a_exists: bool = pg
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM organizations WHERE id = $1) AS present",
-            &[&org_a],
+            &[&organization_a],
         )
         .await?
         .get("present");
-    let org_b_exists: bool = pg
+    let organization_b_exists: bool = pg
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM organizations WHERE id = $1) AS present",
-            &[&org_b],
+            &[&organization_b],
         )
         .await?
         .get("present");
-    let org_a_request_exists: bool = pg
+    let organization_a_request_exists: bool = pg
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM erasure_requests WHERE id = $1) AS present",
             &[&request_id],
         )
         .await?
         .get("present");
-    let org_b_key_exists: bool = pg
+    let organization_b_key_exists: bool = pg
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM subject_s3_keys WHERE organization_id = $1) AS present",
-            &[&org_b],
+            &[&organization_b],
         )
         .await?
         .get("present");
-    if org_a_exists || !org_b_exists || org_a_request_exists || !org_b_key_exists {
+    if organization_a_exists
+        || !organization_b_exists
+        || organization_a_request_exists
+        || !organization_b_key_exists
+    {
         return Err(test_error(format!(
-            "purge_organization cascade failed: org_a_exists={org_a_exists} org_b_exists={org_b_exists} org_a_request_exists={org_a_request_exists} org_b_key_exists={org_b_key_exists}"
+            "purge_organization cascade failed: organization_a_exists={organization_a_exists} organization_b_exists={organization_b_exists} organization_a_request_exists={organization_a_request_exists} organization_b_key_exists={organization_b_key_exists}"
         )));
     }
-    println!("org purge finalized: organization_a_deleted=true organization_b_preserved=true");
+    println!(
+        "organization purge finalized: organization_a_deleted=true organization_b_preserved=true"
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run store:spike"]
+#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let mut pg = pg_connect().await?;
     seed_tenant_keyring(&pg).await?;
@@ -1726,20 +1746,21 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     )
     .await?;
 
-    let org = Uuid::now_v7();
+    let organization = Uuid::now_v7();
     let owner_user = Uuid::now_v7();
     let subject_user = Uuid::now_v7();
     let subject_member = Uuid::now_v7();
-    insert_organization_fixture(&pg, org, owner_user, subject_user, subject_member).await?;
-    let subject_marker = format!("subject-pii-marker-{org}");
-    let keep_marker = format!("keep-shared-marker-{org}");
+    insert_organization_fixture(&pg, organization, owner_user, subject_user, subject_member)
+        .await?;
+    let subject_marker = format!("subject-pii-marker-{organization}");
+    let keep_marker = format!("keep-shared-marker-{organization}");
     pg.execute(
         "UPDATE organization_user_profiles SET email = $1, display_name = $2 \
          WHERE organization_id = $3 AND user_id = $4",
         &[
             &format!("{subject_marker}@spike.invalid"),
             &format!("Subject {subject_marker}"),
-            &org,
+            &organization,
             &subject_user,
         ],
     )
@@ -1751,14 +1772,14 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let owner_team_id = Uuid::now_v7();
     pg.execute(
         "INSERT INTO projection_projects \
-         (id, organization_id, owner_team_id, slug, display_name, status, require_attested_sandbox, sandbox_policy_json, source_tx_id) \
+         (id, organization_id, owner_team_id, slug, display_name, status, require_attested_sandbox, sandbox_policy, source_tx_id) \
          VALUES ($1, $2, $3, $4, $5, 'active', true, '{}'::jsonb, 0)",
         &[
             &project_id,
-            &org,
+            &organization,
             &owner_team_id,
-            &format!("spike-project-{org}"),
-            &format!("Project {org}"),
+            &format!("spike-project-{organization}"),
+            &format!("Project {organization}"),
         ],
     )
     .await?;
@@ -1770,7 +1791,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
             "INSERT INTO projection_tasks \
              (id, organization_id, project_id, parent_task_id, title, status, priority, assigned_agent_id, retry_on_agent_error, source_tx_id, source_system_from) \
              VALUES ($1, $2, $3, NULL, $4, 'ready', 20, NULL, false, 0, now())",
-            &[&task_id, &org, &project_id, &title],
+            &[&task_id, &organization, &project_id, &title],
         )
         .await?;
     }
@@ -1778,19 +1799,19 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let kek = [0x33_u8; 32];
     let key_version = 1_i32;
     let old_dek = generate_subject_dek()?;
-    let wrapped_dek = wrap_subject_dek(&kek, org, subject_member, key_version, &old_dek)?;
+    let wrapped_dek = wrap_subject_dek(&kek, organization, subject_member, key_version, &old_dek)?;
     pg.execute(
         "INSERT INTO subject_s3_keys (organization_id, organization_member_id, dek_encrypted, key_version, is_destroyed) \
          VALUES ($1, $2, $3, $4, false)",
-        &[&org, &subject_member, &wrapped_dek, &key_version],
+        &[&organization, &subject_member, &wrapped_dek, &key_version],
     )
     .await?;
-    let subject_blob_key = format!("organizations/{org}/pty/{subject_member}.record");
+    let subject_blob_key = format!("organizations/{organization}/pty/{subject_member}.record");
     let subject_blob_aad = format!("s3:{subject_blob_key}");
     let subject_plaintext = format!("{subject_marker}:encrypted-pty-bytes").into_bytes();
     let subject_ciphertext =
         encrypt_blob(&old_dek, &subject_plaintext, subject_blob_aad.as_bytes())?;
-    let keep_blob_key = format!("organizations/{org}/shared/keep.bin");
+    let keep_blob_key = format!("organizations/{organization}/shared/keep.bin");
     let blobs = data_s3("xfeat-blobs")?;
     blobs
         .put_object(&subject_blob_key, &subject_ciphertext, &[])
@@ -1801,33 +1822,34 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     pg.execute(
         "INSERT INTO s3_blob_references (organization_id, s3_key, entity_type, entity_id, state, pinned_until) \
          VALUES ($1, $2, 'pty_recording', $3, 'pinned', now() + interval '30 days')",
-        &[&org, &subject_blob_key, &Uuid::now_v7()],
+        &[&organization, &subject_blob_key, &Uuid::now_v7()],
     )
     .await?;
 
     let admin = xtdb_connect("xtdb").await?;
-    let (database_name, xtdb_org) = attach_org_database(&admin, org).await?;
+    let (database_name, xtdb_organization) =
+        attach_organization_database(&admin, organization).await?;
     let target_entity = Uuid::now_v7();
     let keep_entity = Uuid::now_v7();
     let keep_member = Uuid::now_v7();
-    let storage_key_ref = format!("kms://xtdb/storage/{org}");
-    xtdb_org
+    let storage_key_reference = format!("kms://xtdb/storage/{organization}");
+    xtdb_organization
         .batch_execute(
             "CREATE TABLE tasks (_id, organization_id, title, created_by_organization_member_id); \
-             CREATE TABLE organization_controls (_id, organization_id, xtdb_storage_kms_key_ref, worker_cache_kms_key_ref, cache_epoch);",
+             CREATE TABLE organization_controls (_id, organization_id, xtdb_storage_kms_key_reference, worker_cache_kms_key_reference, cache_epoch);",
         )
         .await?;
-    xtdb_org
+    xtdb_organization
         .batch_execute(&format!(
             "INSERT INTO tasks RECORDS \
-             {{ _id: UUID '{target_entity}', organization_id: UUID '{org}', title: {}, created_by_organization_member_id: UUID '{subject_member}' }}, \
-             {{ _id: UUID '{keep_entity}', organization_id: UUID '{org}', title: {}, created_by_organization_member_id: UUID '{keep_member}' }}; \
+             {{ _id: UUID '{target_entity}', organization_id: UUID '{organization}', title: {}, created_by_organization_member_id: UUID '{subject_member}' }}, \
+             {{ _id: UUID '{keep_entity}', organization_id: UUID '{organization}', title: {}, created_by_organization_member_id: UUID '{keep_member}' }}; \
              INSERT INTO organization_controls RECORDS \
-             {{ _id: {}, organization_id: UUID '{org}', xtdb_storage_kms_key_ref: {}, worker_cache_kms_key_ref: NULL, cache_epoch: 0::BIGINT }};",
+             {{ _id: {}, organization_id: UUID '{organization}', xtdb_storage_kms_key_reference: {}, worker_cache_kms_key_reference: NULL, cache_epoch: 0::BIGINT }};",
             sql_literal(&subject_marker),
             sql_literal(&keep_marker),
-            sql_literal(&format!("organization:{org}")),
-            sql_literal(&storage_key_ref),
+            sql_literal(&format!("organization:{organization}")),
+            sql_literal(&storage_key_reference),
         ))
         .await?;
 
@@ -1920,7 +1942,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let xtdb_container = xtdb_container_name();
     let kafka_container = kafka_container_name();
     let s3_container = s3_data_container_name();
-    drop(xtdb_org);
+    drop(xtdb_organization);
     drop(admin);
     docker(&["stop", &xtdb_container, &kafka_container, &s3_container])?;
     snapshot_volume(&kafka_volume_name(), "kafka-data.tar.gz")?;
@@ -1931,14 +1953,14 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     start_xtdb_container()?;
     wait_xtdb_health().await?;
     let admin = xtdb_connect("xtdb").await?;
-    let xtdb_org = xtdb_connect(&database_name).await?;
+    let xtdb_organization = xtdb_connect(&database_name).await?;
     let baseline_compactor_jobs = metric_value(
         &fetch_xtdb_metrics().await?,
         "compactor_job_timer_seconds_count",
         None,
     )
     .unwrap_or(0.0);
-    let pre_erase_count: i64 = xtdb_org
+    let pre_erase_count: i64 = xtdb_organization
         .query_one(
             &format!("SELECT COUNT(*) AS count FROM tasks WHERE _id = UUID '{target_entity}'"),
             &[],
@@ -1963,7 +1985,11 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         signer
             .set_context(
                 &tx,
-                &TenantContext::interactive_user(org, owner_user, Uuid::now_v7().to_string()),
+                &TenantContext::interactive_user(
+                    organization,
+                    owner_user,
+                    Uuid::now_v7().to_string(),
+                ),
             )
             .await?;
         tx.query(
@@ -1980,7 +2006,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         schema_version: 1,
         event_id: LedgerEventPayload::deterministic_event_id(request_id, LedgerStage::Requested),
         erasure_request_id: request_id,
-        organization_id: org,
+        organization_id: organization,
         stage: LedgerStage::Requested,
         subject_kind: "user_pii".to_string(),
         target_ids: vec![subject_user],
@@ -1991,7 +2017,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let (_, requested_receipt) = ledger.append_event(&requested_payload).await?;
     advance_erasure(
         &mut pg,
-        org,
+        organization,
         "gdpr_projector",
         request_id,
         "requested",
@@ -2002,19 +2028,19 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
 
     let as_of_before_erase = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true);
     let erase_epoch = epoch_seconds();
-    xtdb_org
+    xtdb_organization
         .batch_execute(&format!(
             "ERASE FROM tasks WHERE created_by_organization_member_id = UUID '{subject_member}';"
         ))
         .await?;
-    let erasure_tx_id: i64 = xtdb_org
+    let erasure_tx_id: i64 = xtdb_organization
         .query_one(
             "SELECT CAST(_id AS BIGINT) AS tx_id FROM xt.txs ORDER BY _id DESC LIMIT 1",
             &[],
         )
         .await?
         .get("tx_id");
-    let history_rows = xtdb_org
+    let history_rows = xtdb_organization
         .query(
             &format!(
                 "SELECT COUNT(*) AS count FROM tasks FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE _id = UUID '{target_entity}'"
@@ -2023,14 +2049,14 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         )
         .await?;
     let history: i64 = history_rows[0].get("count");
-    let as_of_rows = xtdb_org
+    let as_of_rows = xtdb_organization
         .query(
             "SELECT COUNT(*) AS count FROM tasks FOR SYSTEM_TIME AS OF $1::TIMESTAMPTZ FOR ALL VALID_TIME WHERE _id = $2::UUID",
             &[&as_of_before_erase, &target_entity.to_string()],
         )
         .await?;
     let as_of: i64 = as_of_rows[0].get("count");
-    let keep_rows = xtdb_org
+    let keep_rows = xtdb_organization
         .query(
             &format!("SELECT COUNT(*) AS count FROM tasks WHERE _id = UUID '{keep_entity}'"),
             &[],
@@ -2044,7 +2070,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     }
     advance_erasure(
         &mut pg,
-        org,
+        organization,
         "gdpr_projector",
         request_id,
         "xtdb_erased",
@@ -2057,39 +2083,39 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         "UPDATE organization_user_profiles \
          SET email = NULL, display_name = NULL, organization_member_id = NULL, pseudonym_salt = NULL, is_erased = true \
          WHERE organization_id = $1 AND user_id = $2",
-        &[&org, &subject_user],
+        &[&organization, &subject_user],
     )
     .await?;
     pg.execute(
         "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
-        &[&org, &subject_user],
+        &[&organization, &subject_user],
     )
     .await?;
     pg.execute(
         "DELETE FROM projection_tasks WHERE organization_id = $1 AND id = $2",
-        &[&org, &target_task],
+        &[&organization, &target_task],
     )
     .await?;
     pg.execute(
         "UPDATE subject_s3_keys SET is_destroyed = true, dek_encrypted = NULL, destroyed_at = now() \
          WHERE organization_id = $1 AND organization_member_id = $2",
-        &[&org, &subject_member],
+        &[&organization, &subject_member],
     )
     .await?;
     pg.execute(
         "DELETE FROM s3_blob_references WHERE organization_id = $1 AND s3_key = $2",
-        &[&org, &subject_blob_key],
+        &[&organization, &subject_blob_key],
     )
     .await?;
     pg.execute(
         "INSERT INTO erasure_tombstones (organization_id, entity_type, entity_id, erasure_tx_id) \
          VALUES ($1, 'task', $2, $3) ON CONFLICT (organization_id, entity_type, entity_id) DO UPDATE SET erasure_tx_id = EXCLUDED.erasure_tx_id",
-        &[&org, &target_entity, &erasure_tx_id],
+        &[&organization, &target_entity, &erasure_tx_id],
     )
     .await?;
     advance_erasure(
         &mut pg,
-        org,
+        organization,
         "gdpr_projector",
         request_id,
         "pg_cleaned",
@@ -2103,7 +2129,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     }
     advance_erasure(
         &mut pg,
-        org,
+        organization,
         "gdpr_projector",
         request_id,
         "s3_cleaned",
@@ -2113,7 +2139,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     .await?;
     advance_erasure(
         &mut pg,
-        org,
+        organization,
         "gdpr_projector",
         request_id,
         "worker_cache_purged",
@@ -2123,7 +2149,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     .await?;
     advance_erasure(
         &mut pg,
-        org,
+        organization,
         "gdpr_projector",
         request_id,
         "telemetry_purged",
@@ -2135,7 +2161,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         wait_compaction_confirmation(&database_name, erase_epoch, baseline_compactor_jobs).await?;
     advance_erasure(
         &mut pg,
-        org,
+        organization,
         "gdpr_projector",
         request_id,
         "xtdb_compacted",
@@ -2147,7 +2173,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         schema_version: 1,
         event_id: LedgerEventPayload::deterministic_event_id(request_id, LedgerStage::Completed),
         erasure_request_id: request_id,
-        organization_id: org,
+        organization_id: organization,
         stage: LedgerStage::Completed,
         subject_kind: "user_pii".to_string(),
         target_ids: vec![subject_user],
@@ -2158,7 +2184,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let (_, completed_receipt) = ledger.append_event(&completed_payload).await?;
     advance_erasure(
         &mut pg,
-        org,
+        organization,
         "gdpr_projector",
         request_id,
         "completed",
@@ -2187,7 +2213,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
 
     // Simulate loss of PG + Kafka + SeaweedFS + XTDB and restore only the
     // pre-ERASE backup perimeter. The WORM SeaweedFS instance is untouched.
-    drop(xtdb_org);
+    drop(xtdb_organization);
     drop(admin);
     drop(pg);
     let pg_container = pg_container_name();
@@ -2266,7 +2292,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     wait_xtdb_health().await?;
 
     let mut pg = pg_connect().await?;
-    let xtdb_org = xtdb_connect(&database_name).await?;
+    let xtdb_organization = xtdb_connect(&database_name).await?;
 
     // Baseline check: without ledger replay the restored backup resurrects the
     // erased data (PG profile, key, XTDB row, S3 blob and projection row).
@@ -2283,7 +2309,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         .query_one(
             "SELECT email, display_name, organization_member_id, pseudonym_salt, is_erased \
              FROM organization_user_profiles WHERE organization_id = $1 AND user_id = $2",
-            &[&org, &subject_user],
+            &[&organization, &subject_user],
         )
         .await?;
     let email: Option<String> = profile_row.get("email");
@@ -2292,7 +2318,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         .query_one(
             "SELECT is_destroyed, dek_encrypted FROM subject_s3_keys \
              WHERE organization_id = $1 AND organization_member_id = $2",
-            &[&org, &subject_member],
+            &[&organization, &subject_member],
         )
         .await?;
     let key_destroyed_restored: bool = restored_key.get("is_destroyed");
@@ -2300,11 +2326,11 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let restored_projection: i64 = pg
         .query_one(
             "SELECT COUNT(*) AS count FROM projection_tasks WHERE organization_id = $1 AND id = $2",
-            &[&org, &target_task],
+            &[&organization, &target_task],
         )
         .await?
         .get("count");
-    let restored_xtdb: i64 = xtdb_org
+    let restored_xtdb: i64 = xtdb_organization
         .query_one(
             &format!("SELECT COUNT(*) AS count FROM tasks WHERE _id = UUID '{target_entity}'"),
             &[],
@@ -2335,7 +2361,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
 
     // Read and verify the external WORM ledger (outside the restored set).
     let all_events = ledger
-        .load_verified_events(&format!("organizations/{org}/"))
+        .load_verified_events(&format!("organizations/{organization}/"))
         .await?;
     let requested_events: Vec<_> = all_events
         .iter()
@@ -2360,7 +2386,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     }
     let completed_event = &completed_events[0].0.payload;
     let completed_receipt = &completed_events[0].1;
-    if completed_event.organization_id != org
+    if completed_event.organization_id != organization
         || completed_event.organization_member_ids != vec![subject_member]
         || completed_event.target_ids != vec![subject_user]
     {
@@ -2378,20 +2404,20 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     )
     .unwrap_or(0.0);
     for member_id in &completed_event.organization_member_ids {
-        xtdb_org
+        xtdb_organization
             .batch_execute(&format!(
                 "ERASE FROM tasks WHERE created_by_organization_member_id = UUID '{member_id}';"
             ))
             .await?;
     }
-    let replay_tx_id: i64 = xtdb_org
+    let replay_tx_id: i64 = xtdb_organization
         .query_one(
             "SELECT CAST(_id AS BIGINT) AS tx_id FROM xt.txs ORDER BY _id DESC LIMIT 1",
             &[],
         )
         .await?
         .get("tx_id");
-    let replay_history: i64 = xtdb_org
+    let replay_history: i64 = xtdb_organization
         .query_one(
             &format!(
                 "SELECT COUNT(*) AS count FROM tasks FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE _id = UUID '{target_entity}'"
@@ -2400,14 +2426,14 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         )
         .await?
         .get("count");
-    let replay_as_of: i64 = xtdb_org
+    let replay_as_of: i64 = xtdb_organization
         .query_one(
             "SELECT COUNT(*) AS count FROM tasks FOR SYSTEM_TIME AS OF $1::TIMESTAMPTZ FOR ALL VALID_TIME WHERE _id = $2::UUID",
             &[&replay_as_of_before, &target_entity.to_string()],
         )
         .await?
         .get("count");
-    let replay_keep: i64 = xtdb_org
+    let replay_keep: i64 = xtdb_organization
         .query_one(
             &format!("SELECT COUNT(*) AS count FROM tasks WHERE _id = UUID '{keep_entity}'"),
             &[],
@@ -2431,34 +2457,34 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         "UPDATE organization_user_profiles \
          SET email = NULL, display_name = NULL, organization_member_id = NULL, pseudonym_salt = NULL, is_erased = true \
          WHERE organization_id = $1 AND user_id = $2",
-        &[&org, &subject_user],
+        &[&organization, &subject_user],
     )
     .await?;
     tx.execute(
         "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
-        &[&org, &subject_user],
+        &[&organization, &subject_user],
     )
     .await?;
     tx.execute(
         "DELETE FROM projection_tasks WHERE organization_id = $1 AND id = $2",
-        &[&org, &target_task],
+        &[&organization, &target_task],
     )
     .await?;
     tx.execute(
         "UPDATE subject_s3_keys SET is_destroyed = true, dek_encrypted = NULL, destroyed_at = now() \
          WHERE organization_id = $1 AND organization_member_id = $2",
-        &[&org, &subject_member],
+        &[&organization, &subject_member],
     )
     .await?;
     tx.execute(
         "DELETE FROM s3_blob_references WHERE organization_id = $1 AND s3_key = $2",
-        &[&org, &subject_blob_key],
+        &[&organization, &subject_blob_key],
     )
     .await?;
     tx.execute(
         "INSERT INTO erasure_tombstones (organization_id, entity_type, entity_id, erasure_tx_id) \
          VALUES ($1, 'task', $2, $3) ON CONFLICT (organization_id, entity_type, entity_id) DO UPDATE SET erasure_tx_id = EXCLUDED.erasure_tx_id",
-        &[&org, &target_entity, &replay_tx_id],
+        &[&organization, &target_entity, &replay_tx_id],
     )
     .await?;
     let stage_receipts: serde_json::Value = serde_json::from_str(&format!(
@@ -2471,14 +2497,14 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
             "INSERT INTO erasure_requests \
              (id, organization_id, requested_by_user_id, subject_kind, target_ids, erasure_tx_id, status, \
               ledger_requested_at, pg_cleaned_at, worker_cache_purged_at, telemetry_purged_at, s3_cleaned_at, \
-              xtdb_compacted_at, ledger_completed_at, completed_at, stage_receipts_json) \
+              xtdb_compacted_at, ledger_completed_at, completed_at, stage_receipts) \
              VALUES ($1, $2, $3, 'user_pii', ARRAY['{subject_user}']::UUID[], $4, 'completed', \
               now(), now(), now(), now(), now(), now(), now(), now(), $5::jsonb) \
              ON CONFLICT (id) DO NOTHING"
         ),
         &[
             &request_id,
-            &org,
+            &organization,
             &owner_user,
             &replay_tx_id,
             &stage_receipts,
@@ -2498,7 +2524,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         .query_one(
             "SELECT email, display_name, organization_member_id, pseudonym_salt, is_erased \
              FROM organization_user_profiles WHERE organization_id = $1 AND user_id = $2",
-            &[&org, &subject_user],
+            &[&organization, &subject_user],
         )
         .await?;
     let post_email: Option<String> = post_profile.get("email");
@@ -2509,7 +2535,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let post_membership: i64 = pg
         .query_one(
             "SELECT COUNT(*) AS count FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
-            &[&org, &subject_user],
+            &[&organization, &subject_user],
         )
         .await?
         .get("count");
@@ -2517,54 +2543,54 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         .query_one(
             "SELECT is_destroyed, dek_encrypted FROM subject_s3_keys \
              WHERE organization_id = $1 AND organization_member_id = $2",
-            &[&org, &subject_member],
+            &[&organization, &subject_member],
         )
         .await?;
     let post_key_destroyed: bool = post_key.get("is_destroyed");
     let post_dek: Option<Vec<u8>> = post_key.get("dek_encrypted");
-    let post_blob_refs: i64 = pg
+    let post_blob_references: i64 = pg
         .query_one(
             "SELECT COUNT(*) AS count FROM s3_blob_references WHERE organization_id = $1 AND s3_key = $2",
-            &[&org, &subject_blob_key],
+            &[&organization, &subject_blob_key],
         )
         .await?
         .get("count");
     let post_tombstone: i64 = pg
         .query_one(
             "SELECT COUNT(*) AS count FROM erasure_tombstones WHERE organization_id = $1 AND entity_id = $2",
-            &[&org, &target_entity],
+            &[&organization, &target_entity],
         )
         .await?
         .get("count");
     let post_projection_target: i64 = pg
         .query_one(
             "SELECT COUNT(*) AS count FROM projection_tasks WHERE organization_id = $1 AND id = $2",
-            &[&org, &target_task],
+            &[&organization, &target_task],
         )
         .await?
         .get("count");
     let post_projection_keep: i64 = pg
         .query_one(
             "SELECT COUNT(*) AS count FROM projection_tasks WHERE organization_id = $1 AND id = $2",
-            &[&org, &keep_task],
+            &[&organization, &keep_task],
         )
         .await?
         .get("count");
     let post_request_status: String = pg
         .query_one(
             "SELECT status FROM erasure_requests WHERE id = $1 AND organization_id = $2",
-            &[&request_id, &org],
+            &[&request_id, &organization],
         )
         .await?
         .get("status");
-    let post_xtdb_current: i64 = xtdb_org
+    let post_xtdb_current: i64 = xtdb_organization
         .query_one(
             &format!("SELECT COUNT(*) AS count FROM tasks WHERE _id = UUID '{target_entity}'"),
             &[],
         )
         .await?
         .get("count");
-    let post_xtdb_history: i64 = xtdb_org
+    let post_xtdb_history: i64 = xtdb_organization
         .query_one(
             &format!(
                 "SELECT COUNT(*) AS count FROM tasks FOR ALL VALID_TIME FOR ALL SYSTEM_TIME WHERE _id = UUID '{target_entity}'"
@@ -2573,7 +2599,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         )
         .await?
         .get("count");
-    let post_xtdb_keep: i64 = xtdb_org
+    let post_xtdb_keep: i64 = xtdb_organization
         .query_one(
             &format!("SELECT COUNT(*) AS count FROM tasks WHERE _id = UUID '{keep_entity}'"),
             &[],
@@ -2590,7 +2616,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         || post_membership != 0
         || !post_key_destroyed
         || post_dek.is_some()
-        || post_blob_refs != 0
+        || post_blob_references != 0
         || post_tombstone != 1
         || post_projection_target != 0
         || post_projection_keep != 1
@@ -2602,7 +2628,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         || post_keep_blob.body != keep_marker.as_bytes()
     {
         return Err(test_error(format!(
-            "post-replay verification failed: profile erased={post_erased} email={} membership={post_membership} key_destroyed={post_key_destroyed} dek_present={} blob_refs={post_blob_refs} tombstone={post_tombstone} projection_target={post_projection_target} projection_keep={post_projection_keep} request={post_request_status} xtdb_current={post_xtdb_current} xtdb_history={post_xtdb_history} xtdb_keep={post_xtdb_keep} blob_present={} keep_blob_ok={}",
+            "post-replay verification failed: profile erased={post_erased} email={} membership={post_membership} key_destroyed={post_key_destroyed} dek_present={} blob_references={post_blob_references} tombstone={post_tombstone} projection_target={post_projection_target} projection_keep={post_projection_keep} request={post_request_status} xtdb_current={post_xtdb_current} xtdb_history={post_xtdb_history} xtdb_keep={post_xtdb_keep} blob_present={} keep_blob_ok={}",
             post_email.is_some(),
             post_dek.is_some(),
             post_blob_present.is_ok(),
@@ -2615,13 +2641,20 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     if fresh_dek == old_dek {
         return Err(test_error("fresh subject DEK unexpectedly equals old DEK"));
     }
-    let wrapped_after_destroy = wrap_subject_dek(&kek, org, subject_member, 2, &fresh_dek)?;
-    let unwrap_new = unwrap_subject_dek(&kek, org, subject_member, 2, &wrapped_after_destroy)?;
+    let wrapped_after_destroy =
+        wrap_subject_dek(&kek, organization, subject_member, 2, &fresh_dek)?;
+    let unwrap_new = unwrap_subject_dek(
+        &kek,
+        organization,
+        subject_member,
+        2,
+        &wrapped_after_destroy,
+    )?;
     if unwrap_new != fresh_dek {
         return Err(test_error("fresh subject DEK roundtrip failed"));
     }
     let ledger_after = ledger
-        .load_verified_events(&format!("organizations/{org}/"))
+        .load_verified_events(&format!("organizations/{organization}/"))
         .await?;
     if ledger_after.len() < all_events.len()
         || !ledger_after.iter().any(|(event, _)| {

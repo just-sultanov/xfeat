@@ -38,14 +38,14 @@ CREATE TABLE organizations (
                              CHECK (provisioning_status IN ('provisioning', 'active', 'provisioning_failed', 'purging')),
     retention_days           INT  NOT NULL DEFAULT 90 CHECK (retention_days > 0), -- [provisional: Q5]
     active_embedding_model   TEXT NOT NULL DEFAULT 'default-1536', -- [provisional: Q2] active model for reading projection_memory_entries
-    parent_policy_floor_json JSONB NOT NULL DEFAULT '{}'::jsonb, -- upper bounds of the parent organization (modified only by the parent's organization_owner)
-    policy_json              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    parent_policy_floor JSONB NOT NULL DEFAULT '{}'::jsonb, -- upper bounds of the parent organization (modified only by the parent's organization_owner)
+    policy              JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
     FOREIGN KEY (xtdb_cluster_id, xtdb_isolation_mode) REFERENCES xtdb_clusters(id, isolation_mode),
     CHECK (parent_organization_id IS NULL OR parent_organization_id <> id)
     -- Acyclicity of the organization tree (forbidding cycles A -> B -> C -> A) is enforced by a BEFORE INSERT OR UPDATE trigger
 );
-CREATE INDEX idx_organizations_parent ON organizations (parent_organization_id);
+CREATE INDEX index_organizations_parent ON organizations (parent_organization_id);
 
 -- Global link of an account without direct profile identifiers; oidc_issuer/oidc_subject are stable identity claims and may be pseudonymous PII (for OIDC: oidc_issuer = provider URL; for built-in local login:
 -- oidc_issuer = 'local', oidc_subject = unique login). oidc_issuer and oidc_subject are nullable so that when a
@@ -57,7 +57,7 @@ CREATE TABLE users (
     is_disabled     BOOLEAN NOT NULL DEFAULT false,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX idx_users_oidc_active ON users (oidc_issuer, oidc_subject) WHERE oidc_subject IS NOT NULL;
+CREATE UNIQUE INDEX index_users_oidc_active ON users (oidc_issuer, oidc_subject) WHERE oidc_subject IS NOT NULL;
 
 -- Signed transaction-scoped tenant context: PostgreSQL custom GUCs are user-settable and MUST NOT
 -- be trusted by RLS or SECURITY DEFINER functions on their own.
@@ -69,14 +69,14 @@ CREATE TABLE tenant_context_keyring (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (octet_length(key_material) >= 32)
 );
-CREATE UNIQUE INDEX idx_tenant_context_one_active_key ON tenant_context_keyring (is_active) WHERE is_active;
+CREATE UNIQUE INDEX index_tenant_context_one_active_key ON tenant_context_keyring (is_active) WHERE is_active;
 REVOKE ALL ON tenant_context_keyring FROM PUBLIC, xfeat_app, xfeat_projector, xfeat_admin;
 
 -- The API/worker service computes HMAC using a secret injected by KMS; the matching verifier key
--- is readable only inside this SECURITY DEFINER function. Signature binds org/user(or service principal),
+-- is readable only inside this SECURITY DEFINER function. Signature binds organization/user(or service principal),
 -- key_id, backend PID, current transaction ID and a fresh nonce. Replaying a signature in another
--- transaction/connection or with a different org/user MUST fail. Invalid context returns NULL.
--- Exact byte encoding, constant-time comparison and key rotation are fixed in T1-2 tests. TenantTx::begin MUST run inside an explicit transaction: (1) set org/user/principal/key_id/nonce with transaction-local set_config; (2) read pg_backend_pid() and txid_current() from this same connection/transaction; (3) produce HMAC via the trusted KMS-backed signer over the versioned canonical JSONB-array bytes; (4) set context_signature transaction-locally; (5) execute tenant queries only after app.tenant_context_is_valid() succeeds. The app pool cannot access tenant_context_keyring or signer material. Pool reset/rollback MUST clear the whole context; a new transaction always gets a fresh nonce and signature. Golden vectors compare Rust and PostgreSQL serialization byte-for-byte.
+-- transaction/connection or with a different organization/user MUST fail. Invalid context returns NULL.
+-- Exact byte encoding, constant-time comparison and key rotation are fixed in T1-2 tests. TenantTx::begin MUST run inside an explicit transaction: (1) set organization/user/principal/key_id/nonce with transaction-local set_config; (2) read pg_backend_pid() and txid_current() from this same connection/transaction; (3) produce HMAC via the trusted KMS-backed signer over the versioned canonical JSONB-array bytes; (4) set context_signature transaction-locally; (5) execute tenant queries only after app.tenant_context_is_valid() succeeds. The app pool cannot access tenant_context_keyring or signer material. Pool reset/rollback MUST clear the whole context; a new transaction always gets a fresh nonce and signature. Golden vectors compare Rust and PostgreSQL serialization byte-for-byte.
 CREATE FUNCTION app.constant_time_bytea_equal(p_left BYTEA, p_right BYTEA) RETURNS BOOLEAN
 LANGUAGE plpgsql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
 DECLARE
@@ -176,7 +176,7 @@ CREATE TABLE local_bootstrap_tokens (
     consumed_at     TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_local_bootstrap_tokens_expiry ON local_bootstrap_tokens (expires_at);
+CREATE INDEX index_local_bootstrap_tokens_expiry ON local_bootstrap_tokens (expires_at);
 
 -- Credentials for built-in local login (used only when auth_mode = 'local' for single servers without an OIDC IdP;
 -- direct access for xfeat_app is closed; operation strictly through SECURITY DEFINER)
@@ -198,9 +198,9 @@ CREATE TABLE user_device_tokens (
     revoked_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_user_device_tokens_user ON user_device_tokens (user_id);
-CREATE INDEX idx_user_device_tokens_expiry ON user_device_tokens (expires_at) WHERE expires_at IS NOT NULL;
-CREATE INDEX idx_user_device_tokens_revoked ON user_device_tokens (revoked_at) WHERE revoked_at IS NOT NULL;
+CREATE INDEX index_user_device_tokens_user ON user_device_tokens (user_id);
+CREATE INDEX index_user_device_tokens_expiry ON user_device_tokens (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX index_user_device_tokens_revoked ON user_device_tokens (revoked_at) WHERE revoked_at IS NOT NULL;
 
 -- Minimal global lookup tables for bootstrap endpoints (before a signed TenantTx context is established):
 -- direct SELECT/INSERT/UPDATE/DELETE for xfeat_app is closed;
@@ -225,7 +225,7 @@ CREATE TABLE webhook_inbound_lookup (
 CREATE TABLE user_organization_lookup (
     user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    role            TEXT NOT NULL CHECK (role IN ('organization_owner', 'organization_admin', 'member', 'auditor')),
+    role            TEXT NOT NULL CHECK (role IN ('organization_owner', 'organization_admin', 'organization_member', 'organization_auditor')),
     PRIMARY KEY (user_id, organization_id)
 );
 
@@ -243,22 +243,22 @@ CREATE TABLE bootstrap_idempotency_keys (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (principal_id, method, path, idempotency_key)
 );
-CREATE INDEX idx_bootstrap_idempotency_expiry ON bootstrap_idempotency_keys (expires_at);
+CREATE INDEX index_bootstrap_idempotency_expiry ON bootstrap_idempotency_keys (expires_at);
 
 -- Server-side Web BFF sessions (HttpOnly; Secure; SameSite=Strict cookie + CSRF token)
 CREATE TABLE bff_sessions (
     session_id_sha256     TEXT PRIMARY KEY,
     user_id               UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     csrf_token_sha256     TEXT NOT NULL,
-    refresh_token_enc     BYTEA, -- encrypted with KEK (AES-256-GCM with AAD session_id_sha256)
+    refresh_token_encrypted     BYTEA, -- encrypted with KEK (AES-256-GCM with AAD session_id_sha256)
     refresh_token_nonce   BYTEA,
     key_version           INT NOT NULL DEFAULT 1,
     expires_at            TIMESTAMPTZ NOT NULL,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_bff_sessions_expiry ON bff_sessions (expires_at);
-CREATE INDEX idx_bff_sessions_user ON bff_sessions (user_id);
+CREATE INDEX index_bff_sessions_expiry ON bff_sessions (expires_at);
+CREATE INDEX index_bff_sessions_user ON bff_sessions (user_id);
 
 -- Global invitation lookup for the bootstrap endpoint POST /v1/invitations/{token}/accept
 CREATE TABLE invitation_token_lookup (
@@ -312,25 +312,25 @@ CREATE TABLE organization_user_profiles (
     PRIMARY KEY (organization_id, user_id),
     CHECK (is_erased OR (organization_member_id IS NOT NULL AND email IS NOT NULL AND display_name IS NOT NULL))
 );
-CREATE UNIQUE INDEX uq_organization_user_profiles_member
+CREATE UNIQUE INDEX unique_organization_user_profiles_member
     ON organization_user_profiles (organization_id, organization_member_id)
     WHERE organization_member_id IS NOT NULL;
 
--- Organization-level role: viewer is moved strictly to the project level (organization_membership_projects)
+-- Organization-level role: project_viewer is moved strictly to the project level (organization_membership_projects)
 CREATE TABLE organization_memberships (
     organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    role            TEXT NOT NULL CHECK (role IN ('organization_owner', 'organization_admin', 'member', 'auditor')),
+    role            TEXT NOT NULL CHECK (role IN ('organization_owner', 'organization_admin', 'organization_member', 'organization_auditor')),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (organization_id, user_id)
 );
 
--- Project roles (for an organization member, absence of records = default-deny, no access to any project)
+-- Project roles (for an organization_member, absence of records = default-deny, no access to any project)
 CREATE TABLE organization_membership_projects (
     organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     project_id      UUID NOT NULL,
-    project_role    TEXT NOT NULL CHECK (project_role IN ('project_admin', 'member', 'viewer')),
+    project_role    TEXT NOT NULL CHECK (project_role IN ('project_admin', 'project_member', 'project_viewer')),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (organization_id, user_id, project_id),
     FOREIGN KEY (organization_id, user_id) REFERENCES organization_memberships(organization_id, user_id) ON DELETE CASCADE
@@ -341,8 +341,8 @@ CREATE TABLE organization_invitations (
     id                          UUID PRIMARY KEY,
     organization_id             UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     invited_email               TEXT NOT NULL,
-    role                        TEXT NOT NULL CHECK (role IN ('organization_owner', 'organization_admin', 'member', 'auditor')),
-    initial_project_roles_json  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    role                        TEXT NOT NULL CHECK (role IN ('organization_owner', 'organization_admin', 'organization_member', 'organization_auditor')),
+    initial_project_roles  JSONB NOT NULL DEFAULT '[]'::jsonb,
     token_sha256                TEXT NOT NULL UNIQUE,
     invited_by_user_id          UUID NOT NULL REFERENCES users(id),
     expires_at                  TIMESTAMPTZ NOT NULL,
@@ -350,21 +350,21 @@ CREATE TABLE organization_invitations (
     accepted_by_user_id         UUID REFERENCES users(id),
     created_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_organization_invitations_expiry ON organization_invitations (organization_id, expires_at) WHERE accepted_at IS NULL;
+CREATE INDEX index_organization_invitations_expiry ON organization_invitations (organization_id, expires_at) WHERE accepted_at IS NULL;
 
--- User membership in teams (SSoT for allowed_team_ids, visibility = 'team_scoped' and team_role = 'lead' in approvals).
+-- User membership in teams (SSoT for allowed_team_ids, visibility = 'team_scoped' and team_role = 'team_lead' in approvals).
 -- IMPORTANT: ACL checks read strictly direct team_memberships rows WITHOUT traversing team_closure (permissions are NOT inherited along the team tree).
 CREATE TABLE team_memberships (
     organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     team_id         UUID NOT NULL,
     user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    team_role       TEXT NOT NULL CHECK (team_role IN ('lead', 'member')),
+    team_role       TEXT NOT NULL CHECK (team_role IN ('team_lead', 'team_member')),
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (organization_id, team_id, user_id),
     FOREIGN KEY (organization_id, user_id) REFERENCES organization_memberships(organization_id, user_id) ON DELETE CASCADE
 );
-CREATE INDEX idx_team_memberships_user ON team_memberships (organization_id, user_id);
-CREATE INDEX idx_team_memberships_leads ON team_memberships (organization_id, team_id) WHERE team_role = 'lead';
+CREATE INDEX index_team_memberships_user ON team_memberships (organization_id, user_id);
+CREATE INDEX index_team_memberships_leads ON team_memberships (organization_id, team_id) WHERE team_role = 'team_lead';
 
 CREATE TABLE node_join_tokens (
     id                  UUID PRIMARY KEY,
@@ -427,7 +427,7 @@ CREATE TABLE worker_nodes (
     -- The server computes supported_isolation_tiers from sandbox_runtimes using a fixed matrix (os, runtime) -> tier:
     -- kata/libkrun/docker_sandbox/podman_microvm/windows_whp -> microvm; gvisor -> userspace_kernel.
 );
-CREATE INDEX idx_worker_nodes_match ON worker_nodes (organization_id, scope, project_id, status);
+CREATE INDEX index_worker_nodes_match ON worker_nodes (organization_id, scope, project_id, status);
 
 CREATE TABLE agent_grants (
     id                  UUID PRIMARY KEY,
@@ -521,13 +521,13 @@ CREATE TABLE run_queue (
     FOREIGN KEY (organization_id, target_node_id) REFERENCES worker_nodes(organization_id, id),
     FOREIGN KEY (organization_id, claiming_node_id) REFERENCES worker_nodes(organization_id, id)
 );
-CREATE INDEX idx_run_queue_claim
+CREATE INDEX index_run_queue_claim
     ON run_queue (organization_id, required_scope, project_id, priority DESC, created_at ASC)
     WHERE status = 'ready';
-CREATE INDEX idx_run_queue_claiming_node
+CREATE INDEX index_run_queue_claiming_node
     ON run_queue (organization_id, claiming_node_id, claim_expires_at)
     WHERE status = 'claiming';
-CREATE INDEX idx_run_queue_human_wait
+CREATE INDEX index_run_queue_human_wait
     ON run_queue (organization_id, human_wait_expires_at)
     WHERE status = 'paused_waiting_human';
 
@@ -545,8 +545,8 @@ CREATE TABLE run_leases (
     FOREIGN KEY (organization_id, run_id) REFERENCES run_queue(organization_id, run_id) ON DELETE CASCADE,
     FOREIGN KEY (organization_id, node_id) REFERENCES worker_nodes(organization_id, id)
 );
-CREATE INDEX idx_run_leases_expiry ON run_leases (organization_id, lease_expires_at);
-CREATE INDEX idx_run_leases_node ON run_leases (organization_id, node_id);
+CREATE INDEX index_run_leases_expiry ON run_leases (organization_id, lease_expires_at);
+CREATE INDEX index_run_leases_node ON run_leases (organization_id, node_id);
 
 CREATE TABLE sync_watermarks (
     organization_id       UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
@@ -569,7 +569,7 @@ CREATE TABLE projector_dead_letter (
     entity_type     TEXT NOT NULL,
     entity_id       UUID NOT NULL,
     error_detail    TEXT NOT NULL,
-    payload_json    JSONB NOT NULL,
+    payload    JSONB NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
@@ -578,7 +578,7 @@ CREATE TABLE projector_dead_letter (
 -- XTDB domain mutations use idempotency_records in the same XTDB transaction (no dual write).
 CREATE TABLE idempotency_keys (
     organization_id  UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
-    principal_id     TEXT NOT NULL, -- user:<uuid> | agent:<uuid> | client:<id>
+    principal_id     TEXT NOT NULL, -- user:<uuid> | agent:<uuid> | client:<id> (XTDB idempotency_records uses member:<organization_member_id>)
     method           TEXT NOT NULL,
     path             TEXT NOT NULL,
     idempotency_key  TEXT NOT NULL,
@@ -589,7 +589,7 @@ CREATE TABLE idempotency_keys (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (organization_id, principal_id, method, path, idempotency_key)
 );
-CREATE INDEX idx_idempotency_keys_expiry ON idempotency_keys (organization_id, expires_at);
+CREATE INDEX index_idempotency_keys_expiry ON idempotency_keys (organization_id, expires_at);
 
 CREATE TABLE budgets (
     id               UUID PRIMARY KEY,
@@ -603,7 +603,7 @@ CREATE TABLE budgets (
     spent_usd        NUMERIC(12, 4) NOT NULL DEFAULT 0 CHECK (spent_usd >= 0),
     spent_tokens     BIGINT NOT NULL DEFAULT 0 CHECK (spent_tokens >= 0),
     spent_turns      INT NOT NULL DEFAULT 0 CHECK (spent_turns >= 0),
-    warn_threshold   INT NOT NULL DEFAULT 80 CHECK (warn_threshold BETWEEN 1 AND 100),
+    warning_threshold   INT NOT NULL DEFAULT 80 CHECK (warning_threshold BETWEEN 1 AND 100),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (organization_id, scope_kind, scope_id)
 );
@@ -630,7 +630,7 @@ CREATE TABLE usage_events (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (organization_id, run_id, attempt, request_id)
 );
-CREATE INDEX idx_usage_events_reserved_expiry
+CREATE INDEX index_usage_events_reserved_expiry
     ON usage_events (organization_id, expires_at)
     WHERE status = 'reserved';
 
@@ -643,7 +643,7 @@ CREATE TABLE team_closure (
     depth              INT NOT NULL CHECK (depth >= 0 AND depth <= 4), -- up to 5 levels (0 = the node itself, 4 edges to a leaf)
     PRIMARY KEY (organization_id, ancestor_team_id, descendant_team_id)
 );
-CREATE INDEX idx_team_closure_descendant ON team_closure (organization_id, descendant_team_id);
+CREATE INDEX index_team_closure_descendant ON team_closure (organization_id, descendant_team_id);
 
 CREATE TABLE webhooks (
     id                     UUID PRIMARY KEY,
@@ -676,7 +676,7 @@ CREATE TABLE webhook_deliveries (
     organization_id  UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     webhook_id       UUID NOT NULL,
     event_id         TEXT NOT NULL, -- X-GitHub-Delivery / X-Gitlab-Event-UUID / UUID of the outgoing event
-    payload_json     JSONB, -- stored payload for outgoing outbox retries (NULL for inbound)
+    payload     JSONB, -- stored payload for outgoing outbox retries (NULL for inbound)
     status           TEXT NOT NULL CHECK (status IN ('pending', 'delivered', 'dead_letter')),
     attempt          INT NOT NULL DEFAULT 0,
     last_http_status INT,
@@ -685,7 +685,7 @@ CREATE TABLE webhook_deliveries (
     UNIQUE (organization_id, webhook_id, event_id),
     FOREIGN KEY (organization_id, webhook_id) REFERENCES webhooks(organization_id, id) ON DELETE CASCADE
 );
-CREATE INDEX idx_webhook_deliveries_retry
+CREATE INDEX index_webhook_deliveries_retry
     ON webhook_deliveries (organization_id, status, next_retry_at)
     WHERE status = 'pending';
 
@@ -701,11 +701,11 @@ CREATE TABLE trusted_surfaces (
     UNIQUE (organization_id, surface_id),
     UNIQUE (organization_id, approval_id)
 );
-CREATE INDEX idx_trusted_surfaces_approval ON trusted_surfaces (organization_id, approval_id);
+CREATE INDEX index_trusted_surfaces_approval ON trusted_surfaces (organization_id, approval_id);
 
 -- Deduplication and idempotency of interactive A2UI actions (bound to user, surface and stored result;
 -- the FK to trusted_surfaces is intentionally absent so that dedup records survive TTL cleanup of trusted_surfaces)
-CREATE TABLE a2ui_action_dedup (
+CREATE TABLE a2ui_action_deduplication (
     organization_id  UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     user_id          UUID NOT NULL REFERENCES users(id),
     surface_id       UUID NOT NULL,
@@ -728,16 +728,16 @@ CREATE TABLE erasure_requests (
     ledger_requested_at  TIMESTAMPTZ, -- verified WORM receipt for requested; ERASE is blocked until set
     pg_cleaned_at        TIMESTAMPTZ, -- verified completion of subject-scoped PG projection/credential cleanup
     worker_cache_purged_at TIMESTAMPTZ, -- verified subject/run-scoped cache purge for user_pii; may be NULL for other subject kinds
-    worker_cache_kms_key_ref TEXT, -- opaque worker-cache KMS/HSM key reference; no key material
-    xtdb_storage_kms_key_ref TEXT, -- opaque per-organization XTDB storage key reference captured before ERASE; no key material
+    worker_cache_kms_key_reference TEXT, -- opaque worker-cache KMS/HSM key reference; no key material
+    xtdb_storage_kms_key_reference TEXT, -- opaque per-organization XTDB storage key reference captured before ERASE; no key material
     worker_cache_state TEXT NOT NULL DEFAULT 'unknown' CHECK (worker_cache_state IN ('unknown', 'not_provisioned', 'active', 'destroyed')),
     worker_cache_inventory_completed_at TIMESTAMPTZ, -- signed inventory receipt: proves all managed cache surfaces were inventoried
     worker_cache_keys_destroyed_at TIMESTAMPTZ, -- KMS/HSM receipt only: per-organization cache DEK was cryptographically destroyed
     telemetry_purged_at TIMESTAMPTZ, -- verified subject-scoped deletion/retention action in supported logs/traces/diagnostics
-    stage_receipts_json JSONB NOT NULL DEFAULT '{}'::jsonb, -- stage -> {sha256, verified_at}; digests only, full signed receipts remain in external WORM ledger
-    external_actions_json JSONB NOT NULL DEFAULT '[]'::jsonb, -- [{system_kind, opaque_resource_ref, action_kind, status, last_checked_at}]
-    retention_exceptions_json JSONB NOT NULL DEFAULT '[]'::jsonb, -- [{data_class, reason_code, legal_basis_ref, expires_at, owner_role}]
-    s3_cleaned_at        TIMESTAMPTZ, -- verified receipt after full object enumeration + delete + subject/org DEK destruction
+    stage_receipts JSONB NOT NULL DEFAULT '{}'::jsonb, -- stage -> {sha256, verified_at}; digests only, full signed receipts remain in external WORM ledger
+    external_actions JSONB NOT NULL DEFAULT '[]'::jsonb, -- [{system_kind, opaque_resource_reference, action_kind, status, last_checked_at}]
+    retention_exceptions JSONB NOT NULL DEFAULT '[]'::jsonb, -- [{data_class, reason_code, legal_basis_reference, expires_at, owner_role}]
+    s3_cleaned_at        TIMESTAMPTZ, -- verified receipt after full object enumeration + delete + subject/organization DEK destruction
     xtdb_compacted_at    TIMESTAMPTZ, -- verified compaction completion after erasure_tx_id
     storage_detached_at  TIMESTAMPTZ, -- confirmed asynchronous DETACH/resource teardown, not merely command return
     xtdb_storage_key_destroyed_at TIMESTAMPTZ, -- crypto-shred per-organization XTDB storage key
@@ -753,20 +753,20 @@ CREATE TABLE erasure_requests (
     CHECK (status <> 'completed' OR subject_kind <> 'user_pii' OR worker_cache_purged_at IS NOT NULL),
     CHECK (status <> 'completed' OR subject_kind NOT IN ('user_pii', 'organization_purge') OR telemetry_purged_at IS NOT NULL),
     CHECK (
-        (worker_cache_state = 'unknown' AND worker_cache_kms_key_ref IS NULL AND worker_cache_inventory_completed_at IS NULL AND worker_cache_keys_destroyed_at IS NULL)
-        OR (worker_cache_state = 'not_provisioned' AND worker_cache_kms_key_ref IS NULL AND worker_cache_inventory_completed_at IS NOT NULL AND worker_cache_keys_destroyed_at IS NULL)
-        OR (worker_cache_state = 'active' AND worker_cache_kms_key_ref IS NOT NULL AND worker_cache_keys_destroyed_at IS NULL)
-        OR (worker_cache_state = 'destroyed' AND worker_cache_kms_key_ref IS NOT NULL AND worker_cache_inventory_completed_at IS NOT NULL AND worker_cache_keys_destroyed_at IS NOT NULL)
+        (worker_cache_state = 'unknown' AND worker_cache_kms_key_reference IS NULL AND worker_cache_inventory_completed_at IS NULL AND worker_cache_keys_destroyed_at IS NULL)
+        OR (worker_cache_state = 'not_provisioned' AND worker_cache_kms_key_reference IS NULL AND worker_cache_inventory_completed_at IS NOT NULL AND worker_cache_keys_destroyed_at IS NULL)
+        OR (worker_cache_state = 'active' AND worker_cache_kms_key_reference IS NOT NULL AND worker_cache_keys_destroyed_at IS NULL)
+        OR (worker_cache_state = 'destroyed' AND worker_cache_kms_key_reference IS NOT NULL AND worker_cache_inventory_completed_at IS NOT NULL AND worker_cache_keys_destroyed_at IS NOT NULL)
     ),
-    CHECK (jsonb_typeof(stage_receipts_json) = 'object'),
-    CHECK (jsonb_typeof(external_actions_json) = 'array'),
-    CHECK (jsonb_typeof(retention_exceptions_json) = 'array'),
+    CHECK (jsonb_typeof(stage_receipts) = 'object'),
+    CHECK (jsonb_typeof(external_actions) = 'array'),
+    CHECK (jsonb_typeof(retention_exceptions) = 'array'),
     CHECK (status <> 'completed' OR subject_kind <> 'organization_purge' OR (
-        xtdb_storage_key_destroyed_at IS NOT NULL AND xtdb_storage_kms_key_ref IS NOT NULL AND worker_cache_inventory_completed_at IS NOT NULL
+        xtdb_storage_key_destroyed_at IS NOT NULL AND xtdb_storage_kms_key_reference IS NOT NULL AND worker_cache_inventory_completed_at IS NOT NULL
         AND worker_cache_state IN ('not_provisioned', 'destroyed')
         AND (
-            (worker_cache_state = 'not_provisioned' AND worker_cache_kms_key_ref IS NULL AND worker_cache_keys_destroyed_at IS NULL)
-            OR (worker_cache_state = 'destroyed' AND worker_cache_kms_key_ref IS NOT NULL AND worker_cache_keys_destroyed_at IS NOT NULL)
+            (worker_cache_state = 'not_provisioned' AND worker_cache_kms_key_reference IS NULL AND worker_cache_keys_destroyed_at IS NULL)
+            OR (worker_cache_state = 'destroyed' AND worker_cache_kms_key_reference IS NOT NULL AND worker_cache_keys_destroyed_at IS NOT NULL)
         )
     ))
 );
@@ -793,7 +793,7 @@ CREATE TABLE s3_blob_references (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (organization_id, s3_key, entity_type, entity_id)
 );
-CREATE INDEX idx_s3_blob_references_key ON s3_blob_references (organization_id, s3_key);
+CREATE INDEX index_s3_blob_references_key ON s3_blob_references (organization_id, s3_key);
 
 -- Envelope encryption keys for subject S3 blobs (for crypto-shredding PII on GDPR ERASE, incl. old S3 backups)
 CREATE TABLE subject_s3_keys (
@@ -823,7 +823,7 @@ CREATE TABLE projection_projects (
     display_name             TEXT NOT NULL,
     status                   TEXT NOT NULL CHECK (status IN ('active', 'archived')),
     require_attested_sandbox BOOLEAN NOT NULL DEFAULT true,
-    sandbox_policy_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    sandbox_policy      JSONB NOT NULL DEFAULT '{}'::jsonb,
     source_tx_id             BIGINT NOT NULL,
     PRIMARY KEY (organization_id, id),
     UNIQUE (organization_id, slug)
@@ -843,7 +843,7 @@ CREATE TABLE projection_tasks (
     source_system_from TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (organization_id, id)
 );
-CREATE INDEX idx_projection_tasks_organization_status ON projection_tasks (organization_id, project_id, status);
+CREATE INDEX index_projection_tasks_organization_status ON projection_tasks (organization_id, project_id, status);
 
 -- Read contract: lists/filters/run statuses in the REST API and UI are read from projection_runs (PG);
 -- full context_manifests, context_manifest_events, time-travel and audit are read directly from XTDB.
@@ -871,7 +871,7 @@ CREATE TABLE projection_runs (
     source_system_from                  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (organization_id, id)
 );
-CREATE INDEX idx_projection_runs_task ON projection_runs (organization_id, task_id, source_system_from DESC);
+CREATE INDEX index_projection_runs_task ON projection_runs (organization_id, task_id, source_system_from DESC);
 
 -- Versioned memory projection partitioned by organization_id (a separate HNSW index per organization partition)
 CREATE TABLE projection_memory_entries (
@@ -888,16 +888,16 @@ CREATE TABLE projection_memory_entries (
     allowed_team_ids                UUID[] NOT NULL DEFAULT '{}',
     allowed_organization_member_ids UUID[] NOT NULL DEFAULT '{}',
     title                           TEXT NOT NULL,
-    content_md      TEXT NOT NULL,
-    content_sha256  TEXT NOT NULL,
+    content                         TEXT NOT NULL, -- Markdown
+    content_sha256                  TEXT NOT NULL,
     valid_from      TIMESTAMPTZ NOT NULL,
     valid_to        TIMESTAMPTZ,
     system_from     TIMESTAMPTZ NOT NULL,
     system_to       TIMESTAMPTZ, -- NULL for the current version; populated when a new version appears
     source_tx_id    BIGINT NOT NULL,
-    fts_doc         TSVECTOR GENERATED ALWAYS AS (
+    fts_document         TSVECTOR GENERATED ALWAYS AS (
                         setweight(to_tsvector('russian', coalesce(title, '')), 'A') ||
-                        setweight(to_tsvector('russian', coalesce(content_md, '')), 'B')
+                        setweight(to_tsvector('russian', coalesce(content, '')), 'B')
                     ) STORED,
     embedding       extensions.VECTOR(1536), -- [provisional: Q2] default dimension until question #2 is closed; model change goes through a versioned re-embedder and a read switch via organizations.active_embedding_model
     embedding_model TEXT,
@@ -905,7 +905,7 @@ CREATE TABLE projection_memory_entries (
 ) PARTITION BY LIST (organization_id);
 -- On organization provisioning the partition is created via the SECURITY DEFINER function
 -- provision_organization_memory_partition(UUID) on behalf of the migration role (xfeat_app does not own the table!):
--- it creates projection_memory_entries_<organization_hex>, local GIN(fts_doc) indexes,
+-- it creates projection_memory_entries_<organization_hex>, local GIN(fts_document) indexes,
 -- HNSW(embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64), btree, and enables ENABLE/FORCE RLS
 -- on the partition itself (no default partition is created). Target scale of LIST partitions in v1.0: up to 200 organizations;
 -- above 200 organizations or > 5–10 million vectors — planned move behind the MemoryIndex trait to Qdrant.
@@ -924,7 +924,7 @@ CREATE TABLE projection_repositories (
     tags                TEXT[] NOT NULL DEFAULT '{}',
     description         TEXT NOT NULL DEFAULT '',
     source_tx_id        BIGINT NOT NULL,
-    fts_doc             TSVECTOR GENERATED ALWAYS AS (
+    fts_document             TSVECTOR GENERATED ALWAYS AS (
                             setweight(to_tsvector('simple', coalesce(slug, '')), 'A') ||
                             setweight(to_tsvector('simple', coalesce(immutable_text_array_to_string(tags, ' '), '')), 'B') ||
                             setweight(to_tsvector('russian', coalesce(description, '')), 'C')
@@ -932,9 +932,9 @@ CREATE TABLE projection_repositories (
     PRIMARY KEY (organization_id, id),
     UNIQUE (organization_id, slug)
 );
-CREATE INDEX idx_projection_repositories_fts ON projection_repositories USING GIN (fts_doc);
-CREATE INDEX idx_projection_repositories_products ON projection_repositories USING GIN (product_ids);
-CREATE INDEX idx_projection_repositories_allowed_projects ON projection_repositories USING GIN (allowed_project_ids);
+CREATE INDEX index_projection_repositories_fts ON projection_repositories USING GIN (fts_document);
+CREATE INDEX index_projection_repositories_products ON projection_repositories USING GIN (product_ids);
+CREATE INDEX index_projection_repositories_allowed_projects ON projection_repositories USING GIN (allowed_project_ids);
 
 CREATE TABLE projection_agent_profiles (
     id                         UUID NOT NULL,
@@ -949,7 +949,7 @@ CREATE TABLE projection_agent_profiles (
                                )),
     delegation_policy          TEXT NOT NULL CHECK (delegation_policy IN ('auto_accept', 'require_team_approval', 'team_only')),
     allowed_caller_project_ids UUID[] NOT NULL DEFAULT '{}',
-    owned_repository_ids       UUID[] NOT NULL DEFAULT '{}', -- computed by Projector from repositories WHERE owner_team_id = agent.owner_team_id (plus default_repositories_json)
+    owned_repository_ids       UUID[] NOT NULL DEFAULT '{}', -- computed by Projector from repositories WHERE owner_team_id = agent.owner_team_id (plus default_repositories)
     stacks                     TEXT[] NOT NULL DEFAULT '{}',
     work_types                 TEXT[] NOT NULL DEFAULT '{}',
     profile_version            INT NOT NULL,
@@ -957,9 +957,9 @@ CREATE TABLE projection_agent_profiles (
     source_tx_id               BIGINT NOT NULL,
     PRIMARY KEY (organization_id, id)
 );
-CREATE INDEX idx_projection_agent_profiles_route ON projection_agent_profiles (organization_id, owner_team_id, is_active);
-CREATE INDEX idx_projection_agent_profiles_repositories ON projection_agent_profiles USING GIN (owned_repository_ids);
-CREATE INDEX idx_projection_agent_profiles_callers ON projection_agent_profiles USING GIN (allowed_caller_project_ids);
+CREATE INDEX index_projection_agent_profiles_route ON projection_agent_profiles (organization_id, owner_team_id, is_active);
+CREATE INDEX index_projection_agent_profiles_repositories ON projection_agent_profiles USING GIN (owned_repository_ids);
+CREATE INDEX index_projection_agent_profiles_callers ON projection_agent_profiles USING GIN (allowed_caller_project_ids);
 
 -- =====================================================================
 -- 4. FORCE ROW LEVEL SECURITY (RLS) FOR ALL 32 TENANT TABLES
@@ -975,7 +975,7 @@ BEGIN
         'node_join_tokens', 'worker_nodes', 'agent_grants', 'secrets', 'user_provider_credentials',
         'run_queue', 'run_leases', 'sync_watermarks', 'projector_dead_letter', 'idempotency_keys',
         'budgets', 'usage_events', 'team_closure', 'webhooks', 'webhook_deliveries',
-        'trusted_surfaces', 'a2ui_action_dedup', 'erasure_requests', 'erasure_tombstones',
+        'trusted_surfaces', 'a2ui_action_deduplication', 'erasure_requests', 'erasure_tombstones',
         's3_blob_references', 'subject_s3_keys', 'projection_projects', 'projection_tasks',
         'projection_runs', 'projection_memory_entries', 'projection_repositories',
         'projection_agent_profiles'
@@ -994,7 +994,7 @@ END $$;
 -- =====================================================================
 
 -- 5.1. Forbid cycles in the organization hierarchy (A -> B -> C -> A)
-CREATE FUNCTION trg_fn_organizations_no_cycle() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_organizations_no_cycle() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     has_cycle BOOLEAN;
@@ -1028,12 +1028,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_organizations_no_cycle
+CREATE TRIGGER trigger_organizations_no_cycle
     BEFORE INSERT OR UPDATE OF parent_organization_id ON organizations
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_organizations_no_cycle();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_organizations_no_cycle();
 
--- 5.2. Synchronize user_organization_lookup and clear project roles when role is auditor
-CREATE FUNCTION trg_fn_sync_user_organization_lookup() RETURNS TRIGGER
+-- 5.2. Synchronize user_organization_lookup and clear project roles when role is organization_auditor
+CREATE FUNCTION trigger_function_sync_user_organization_lookup() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -1050,7 +1050,7 @@ BEGIN
     INSERT INTO user_organization_lookup (user_id, organization_id, role)
     VALUES (NEW.user_id, NEW.organization_id, NEW.role)
     ON CONFLICT (user_id, organization_id) DO UPDATE SET role = EXCLUDED.role;
-    IF NEW.role = 'auditor' THEN
+    IF NEW.role = 'organization_auditor' THEN
         DELETE FROM organization_membership_projects
         WHERE organization_id = NEW.organization_id AND user_id = NEW.user_id;
         DELETE FROM team_memberships
@@ -1060,13 +1060,13 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_user_organization_lookup
+CREATE TRIGGER trigger_sync_user_organization_lookup
     AFTER INSERT OR UPDATE OR DELETE ON organization_memberships
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_sync_user_organization_lookup();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_sync_user_organization_lookup();
 
--- Forbid direct INSERT/UPDATE of project and team roles for a user with the auditor role.
--- FOR SHARE on the membership row serializes the check with a concurrent UPDATE role='auditor'.
-CREATE FUNCTION trg_fn_membership_projects_no_auditor() RETURNS TRIGGER
+-- Forbid direct INSERT/UPDATE of project and team roles for a user with the organization_auditor role.
+-- FOR SHARE on the membership row serializes the check with a concurrent UPDATE role='organization_auditor'.
+CREATE FUNCTION trigger_function_membership_projects_no_auditor() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     v_role TEXT;
@@ -1076,18 +1076,18 @@ BEGIN
     WHERE organization_id = NEW.organization_id
       AND user_id = NEW.user_id
     FOR SHARE;
-    IF v_role = 'auditor' THEN
+    IF v_role = 'organization_auditor' THEN
         RAISE EXCEPTION 'Auditor cannot hold project roles in organization %', NEW.organization_id USING ERRCODE = '42501';
     END IF;
     RETURN NEW;
 END;
 $$;
 
-CREATE TRIGGER trg_membership_projects_no_auditor
+CREATE TRIGGER trigger_membership_projects_no_auditor
     BEFORE INSERT OR UPDATE ON organization_membership_projects
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_membership_projects_no_auditor();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_membership_projects_no_auditor();
 
-CREATE FUNCTION trg_fn_team_memberships_no_auditor() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_team_memberships_no_auditor() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     v_role TEXT;
@@ -1097,19 +1097,19 @@ BEGIN
     WHERE organization_id = NEW.organization_id
       AND user_id = NEW.user_id
     FOR SHARE;
-    IF v_role = 'auditor' THEN
-        RAISE EXCEPTION 'Auditor cannot hold team roles in organization %', NEW.organization_id USING ERRCODE = '42501';
+    IF v_role = 'organization_auditor' THEN
+        RAISE EXCEPTION 'organization_auditor cannot hold team roles in organization %', NEW.organization_id USING ERRCODE = '42501';
     END IF;
     RETURN NEW;
 END;
 $$;
 
-CREATE TRIGGER trg_team_memberships_no_auditor
+CREATE TRIGGER trigger_team_memberships_no_auditor
     BEFORE INSERT OR UPDATE ON team_memberships
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_team_memberships_no_auditor();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_team_memberships_no_auditor();
 
 -- 5.3. Synchronization of node_join_token_lookup
-CREATE FUNCTION trg_fn_sync_node_join_token_lookup() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_sync_node_join_token_lookup() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -1131,12 +1131,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_node_join_token_lookup
+CREATE TRIGGER trigger_sync_node_join_token_lookup
     AFTER INSERT OR UPDATE OR DELETE ON node_join_tokens
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_sync_node_join_token_lookup();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_sync_node_join_token_lookup();
 
 -- 5.4. Synchronization of webhook_inbound_lookup
-CREATE FUNCTION trg_fn_sync_webhook_inbound_lookup() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_sync_webhook_inbound_lookup() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -1161,12 +1161,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_webhook_inbound_lookup
+CREATE TRIGGER trigger_sync_webhook_inbound_lookup
     AFTER INSERT OR UPDATE OR DELETE ON webhooks
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_sync_webhook_inbound_lookup();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_sync_webhook_inbound_lookup();
 
 -- 5.5. Synchronization of invitation_token_lookup
-CREATE FUNCTION trg_fn_sync_invitation_token_lookup() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_sync_invitation_token_lookup() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -1188,12 +1188,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_invitation_token_lookup
+CREATE TRIGGER trigger_sync_invitation_token_lookup
     AFTER INSERT OR UPDATE OR DELETE ON organization_invitations
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_sync_invitation_token_lookup();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_sync_invitation_token_lookup();
 
 -- 5.6. Two-way verification of project_id between webhooks and secrets
-CREATE FUNCTION trg_fn_webhooks_secret_project_check() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_webhooks_secret_project_check() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     s_project_id UUID;
@@ -1219,11 +1219,11 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_webhooks_secret_project_check
+CREATE TRIGGER trigger_webhooks_secret_project_check
     BEFORE INSERT OR UPDATE OF project_id, signing_secret_id, is_active ON webhooks
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_webhooks_secret_project_check();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_webhooks_secret_project_check();
 
-CREATE FUNCTION trg_fn_secrets_protect_webhooks() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_secrets_protect_webhooks() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 BEGIN
     IF EXISTS (
@@ -1240,12 +1240,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_secrets_protect_webhooks
+CREATE TRIGGER trigger_secrets_protect_webhooks
     BEFORE UPDATE OF project_id, shareable_with_project_ids ON secrets
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_secrets_protect_webhooks();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_secrets_protect_webhooks();
 
 -- 5.7. Auto-update of updated_at
-CREATE FUNCTION trg_fn_touch_updated_at() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_touch_updated_at() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 BEGIN
     NEW.updated_at := now();
@@ -1253,15 +1253,15 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_touch_organization_user_profiles BEFORE UPDATE ON organization_user_profiles FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_secrets BEFORE UPDATE ON secrets FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_user_provider_credentials BEFORE UPDATE ON user_provider_credentials FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_budgets BEFORE UPDATE ON budgets FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_sync_watermarks BEFORE UPDATE ON sync_watermarks FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_local_user_credentials BEFORE UPDATE ON local_user_credentials FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
+CREATE TRIGGER trigger_touch_organization_user_profiles BEFORE UPDATE ON organization_user_profiles FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_secrets BEFORE UPDATE ON secrets FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_user_provider_credentials BEFORE UPDATE ON user_provider_credentials FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_budgets BEFORE UPDATE ON budgets FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_sync_watermarks BEFORE UPDATE ON sync_watermarks FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_local_user_credentials BEFORE UPDATE ON local_user_credentials FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
 
 -- 5.8. Revocation of personal_local nodes before membership deletion (otherwise the FK blocks member deletion and GDPR ERASE)
-CREATE FUNCTION trg_fn_membership_revoke_local_nodes() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_membership_revoke_local_nodes() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 BEGIN
     UPDATE worker_nodes
@@ -1272,9 +1272,9 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_membership_revoke_local_nodes
+CREATE TRIGGER trigger_membership_revoke_local_nodes
     BEFORE DELETE ON organization_memberships
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_membership_revoke_local_nodes();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_membership_revoke_local_nodes();
 
 -- =====================================================================
 -- 6. SECURITY DEFINER FUNCTIONS FOR BOOTSTRAP AND CONTROLLED ACCESS
@@ -1458,10 +1458,10 @@ $$;
 CREATE FUNCTION get_active_bff_session(p_session_id_sha256 TEXT)
 RETURNS TABLE (
     session_id_sha256 TEXT, user_id UUID, csrf_token_sha256 TEXT,
-    refresh_token_enc BYTEA, refresh_token_nonce BYTEA, key_version INT, expires_at TIMESTAMPTZ
+    refresh_token_encrypted BYTEA, refresh_token_nonce BYTEA, key_version INT, expires_at TIMESTAMPTZ
 ) LANGUAGE sql STRICT SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     SELECT s.session_id_sha256, s.user_id, s.csrf_token_sha256,
-           s.refresh_token_enc, s.refresh_token_nonce, s.key_version, s.expires_at
+           s.refresh_token_encrypted, s.refresh_token_nonce, s.key_version, s.expires_at
     FROM bff_sessions s
     JOIN users u ON u.id = s.user_id
     WHERE s.session_id_sha256 = p_session_id_sha256
@@ -1514,7 +1514,7 @@ RETURNS TABLE (
     id UUID, parent_organization_id UUID, slug TEXT, display_name TEXT,
     xtdb_isolation_mode TEXT, xtdb_cluster_id TEXT, xtdb_database_name TEXT,
     provisioning_status TEXT, retention_days INT, active_embedding_model TEXT,
-    parent_policy_floor_json JSONB, policy_json JSONB
+    parent_policy_floor JSONB, policy JSONB
 ) LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
     v_organization_id UUID := app.tenant_organization_id();
@@ -1533,14 +1533,14 @@ BEGIN
     SELECT o.id, o.parent_organization_id, o.slug, o.display_name,
            o.xtdb_isolation_mode, o.xtdb_cluster_id, o.xtdb_database_name,
            o.provisioning_status, o.retention_days, o.active_embedding_model,
-           o.parent_policy_floor_json, o.policy_json
+           o.parent_policy_floor, o.policy
     FROM organizations o WHERE o.id = v_organization_id;
 END;
 $$;
 
 CREATE FUNCTION update_organization_settings(
     p_display_name TEXT,
-    p_policy_json JSONB,
+    p_policy JSONB,
     p_retention_days INT
 ) RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
@@ -1557,19 +1557,19 @@ BEGIN
     IF v_role IS NULL OR v_role NOT IN ('organization_owner', 'organization_admin') THEN
         RAISE EXCEPTION 'Only organization_admin or organization_owner may update organization settings' USING ERRCODE = '42501';
     END IF;
-    IF v_role = 'organization_admin' AND p_policy_json IS NOT NULL THEN
-        SELECT COALESCE(policy_json->'allow_self_approval', 'false'::jsonb)
+    IF v_role = 'organization_admin' AND p_policy IS NOT NULL THEN
+        SELECT COALESCE(policy->'allow_self_approval', 'false'::jsonb)
         INTO v_existing_allow_self_approval
         FROM organizations WHERE id = v_organization_id;
-        IF (p_policy_json ? 'allow_self_approval')
-           AND (p_policy_json->'allow_self_approval') IS DISTINCT FROM v_existing_allow_self_approval THEN
+        IF (p_policy ? 'allow_self_approval')
+           AND (p_policy->'allow_self_approval') IS DISTINCT FROM v_existing_allow_self_approval THEN
             RAISE EXCEPTION 'Only organization_owner may change allow_self_approval' USING ERRCODE = '42501';
         END IF;
-        p_policy_json := jsonb_set(p_policy_json, '{allow_self_approval}', v_existing_allow_self_approval, true);
+        p_policy := jsonb_set(p_policy, '{allow_self_approval}', v_existing_allow_self_approval, true);
     END IF;
     UPDATE organizations
     SET display_name   = COALESCE(p_display_name, display_name),
-        policy_json    = COALESCE(p_policy_json, policy_json),
+        policy    = COALESCE(p_policy, policy),
         retention_days = COALESCE(p_retention_days, retention_days)
     WHERE id = v_organization_id;
 END;
@@ -1577,7 +1577,7 @@ $$;
 
 -- 6.5. Child organizations and policy-floor update (the parent's organization_owner role is checked inside SQL!)
 CREATE FUNCTION list_child_organizations()
-RETURNS TABLE (id UUID, slug TEXT, display_name TEXT, provisioning_status TEXT, parent_policy_floor_json JSONB)
+RETURNS TABLE (id UUID, slug TEXT, display_name TEXT, provisioning_status TEXT, parent_policy_floor JSONB)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
     v_organization_id UUID := app.tenant_organization_id();
@@ -1593,12 +1593,12 @@ BEGIN
         RAISE EXCEPTION 'Only organization_owner of parent organization may list child organizations' USING ERRCODE = '42501';
     END IF;
     RETURN QUERY
-    SELECT o.id, o.slug, o.display_name, o.provisioning_status, o.parent_policy_floor_json
+    SELECT o.id, o.slug, o.display_name, o.provisioning_status, o.parent_policy_floor
     FROM organizations o WHERE o.parent_organization_id = v_organization_id;
 END;
 $$;
 
-CREATE FUNCTION update_child_policy_floor(p_child_organization_id UUID, p_floor_json JSONB)
+CREATE FUNCTION update_child_policy_floor(p_child_organization_id UUID, p_parent_policy_floor JSONB)
 RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 DECLARE
     v_organization_id UUID := app.tenant_organization_id();
@@ -1614,7 +1614,7 @@ BEGIN
         RAISE EXCEPTION 'Only organization_owner of parent organization may update child policy floor' USING ERRCODE = '42501';
     END IF;
     UPDATE organizations
-    SET parent_policy_floor_json = p_floor_json
+    SET parent_policy_floor = p_parent_policy_floor
     WHERE id = p_child_organization_id AND parent_organization_id = v_organization_id;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Child organization % not found under parent %', p_child_organization_id, v_organization_id;
@@ -1662,7 +1662,7 @@ END;
 $$;
 
 -- 6.7. Provisioning of the memory partition for an organization (enables ENABLE/FORCE RLS and the policy on the partition itself;
--- index names are strictly <= 49 bytes to avoid truncation at NAMEDATALEN = 63 bytes!)
+-- index names are strictly <= 63 bytes to stay within PostgreSQL's NAMEDATALEN identifier limit!)
 CREATE FUNCTION provision_organization_memory_partition(p_organization_id UUID)
 RETURNS TEXT LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, extensions AS $$
 DECLARE
@@ -1692,9 +1692,9 @@ BEGIN
             v_part
         );
     END IF;
-    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I USING GIN (fts_doc);', 'idx_pme_' || v_hex || '_fts', v_part);
-    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I USING HNSW (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);', 'idx_pme_' || v_hex || '_hnsw', v_part);
-    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (organization_id, project_id, status, system_from, system_to);', 'idx_pme_' || v_hex || '_temporal', v_part);
+    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I USING GIN (fts_document);', 'index_pme_' || v_hex || '_fts', v_part);
+    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I USING HNSW (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);', 'index_pme_' || v_hex || '_hnsw', v_part);
+    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (organization_id, project_id, status, system_from, system_to);', 'index_pme_' || v_hex || '_temporal', v_part);
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I TO xfeat_projector;', v_part);
     EXECUTE format('GRANT SELECT ON %I TO xfeat_app;', v_part);
     RETURN v_part;
@@ -1777,9 +1777,9 @@ BEGIN
         RAISE EXCEPTION 'erasure request not found in signed tenant context' USING ERRCODE = 'P0002';
     END IF;
     -- Retry after a lost response is idempotent only for the exact same verified receipt.
-    IF v_request.stage_receipts_json ? p_stage THEN
-        IF v_request.stage_receipts_json #>> ARRAY[p_stage, 'sha256'] = encode(p_receipt_sha256, 'hex')
-           AND (v_request.stage_receipts_json #>> ARRAY[p_stage, 'verified_at'])::timestamptz = p_verified_at THEN
+    IF v_request.stage_receipts ? p_stage THEN
+        IF v_request.stage_receipts #>> ARRAY[p_stage, 'sha256'] = encode(p_receipt_sha256, 'hex')
+           AND (v_request.stage_receipts #>> ARRAY[p_stage, 'verified_at'])::timestamptz = p_verified_at THEN
             RETURN;
         END IF;
         RAISE EXCEPTION 'conflicting duplicate receipt for erasure stage %', p_stage USING ERRCODE = '55000';
@@ -1796,7 +1796,7 @@ BEGIN
         UPDATE erasure_requests SET ledger_requested_at = p_verified_at WHERE id = p_request_id;
     ELSIF p_stage = 'xtdb_erased' THEN
         IF v_request.status <> 'pending' OR v_request.ledger_requested_at IS NULL OR p_erasure_tx_id IS NULL
-           OR (v_request.subject_kind = 'organization_purge' AND v_request.xtdb_storage_kms_key_ref IS NULL) THEN
+           OR (v_request.subject_kind = 'organization_purge' AND v_request.xtdb_storage_kms_key_reference IS NULL) THEN
             RAISE EXCEPTION 'XTDB ERASE requires requested receipt, transaction id and pre-captured per-organization storage key reference for organization purge' USING ERRCODE = '55000';
         END IF;
         UPDATE erasure_requests SET status = 'xtdb_erased', erasure_tx_id = p_erasure_tx_id WHERE id = p_request_id;
@@ -1822,7 +1822,7 @@ BEGIN
            OR v_request.ledger_requested_at IS NULL
            OR v_request.status NOT IN ('pending', 'xtdb_erased', 's3_cleaned', 'xtdb_compacted')
            OR v_request.worker_cache_state <> 'unknown'
-           OR v_request.worker_cache_kms_key_ref IS NOT NULL THEN
+           OR v_request.worker_cache_kms_key_reference IS NOT NULL THEN
             RAISE EXCEPTION 'not-provisioned cache inventory receipt is invalid or conflicts with a provisioned cache' USING ERRCODE = '55000';
         END IF;
         UPDATE erasure_requests
@@ -1833,7 +1833,7 @@ BEGIN
            OR v_request.ledger_requested_at IS NULL
            OR v_request.status NOT IN ('pending', 'xtdb_erased', 's3_cleaned', 'xtdb_compacted')
            OR v_request.worker_cache_state <> 'active'
-           OR v_request.worker_cache_kms_key_ref IS NULL THEN
+           OR v_request.worker_cache_kms_key_reference IS NULL THEN
             RAISE EXCEPTION 'organization cache key destruction receipt requires an active cache and KMS key reference' USING ERRCODE = '55000';
         END IF;
         UPDATE erasure_requests
@@ -1857,7 +1857,7 @@ BEGIN
         UPDATE erasure_requests SET status = 'storage_detached', storage_detached_at = p_verified_at WHERE id = p_request_id;
     ELSIF p_stage = 'xtdb_storage_key_destroyed' THEN
         IF v_request.subject_kind <> 'organization_purge' OR v_request.status <> 'storage_detached'
-           OR v_request.xtdb_storage_kms_key_ref IS NULL THEN
+           OR v_request.xtdb_storage_kms_key_reference IS NULL THEN
             RAISE EXCEPTION 'XTDB storage-key destruction requires a captured key reference and confirmed DETACH' USING ERRCODE = '55000';
         END IF;
         UPDATE erasure_requests SET xtdb_storage_key_destroyed_at = p_verified_at WHERE id = p_request_id;
@@ -1869,11 +1869,11 @@ BEGIN
            OR (v_request.subject_kind = 'user_pii' AND v_request.worker_cache_purged_at IS NULL)
            OR (v_request.subject_kind IN ('user_pii', 'organization_purge') AND v_request.telemetry_purged_at IS NULL)
            OR (v_request.subject_kind = 'organization_purge' AND (
-                v_request.storage_detached_at IS NULL OR v_request.xtdb_storage_kms_key_ref IS NULL OR v_request.xtdb_storage_key_destroyed_at IS NULL
+                v_request.storage_detached_at IS NULL OR v_request.xtdb_storage_kms_key_reference IS NULL OR v_request.xtdb_storage_key_destroyed_at IS NULL
                 OR v_request.worker_cache_inventory_completed_at IS NULL
                 OR v_request.worker_cache_state NOT IN ('not_provisioned', 'destroyed')
-                OR (v_request.worker_cache_state = 'not_provisioned' AND (v_request.worker_cache_kms_key_ref IS NOT NULL OR v_request.worker_cache_keys_destroyed_at IS NOT NULL))
-                OR (v_request.worker_cache_state = 'destroyed' AND (v_request.worker_cache_kms_key_ref IS NULL OR v_request.worker_cache_keys_destroyed_at IS NULL))
+                OR (v_request.worker_cache_state = 'not_provisioned' AND (v_request.worker_cache_kms_key_reference IS NOT NULL OR v_request.worker_cache_keys_destroyed_at IS NOT NULL))
+                OR (v_request.worker_cache_state = 'destroyed' AND (v_request.worker_cache_kms_key_reference IS NULL OR v_request.worker_cache_keys_destroyed_at IS NULL))
            )) THEN
             RAISE EXCEPTION 'required erasure receipts or lifecycle stages are missing' USING ERRCODE = '55000';
         END IF;
@@ -1885,8 +1885,8 @@ BEGIN
     END IF;
 
     UPDATE erasure_requests
-       SET stage_receipts_json = jsonb_set(
-            stage_receipts_json, ARRAY[p_stage],
+       SET stage_receipts = jsonb_set(
+            stage_receipts, ARRAY[p_stage],
             jsonb_build_object('sha256', encode(p_receipt_sha256, 'hex'), 'verified_at', p_verified_at), true
        )
      WHERE id = p_request_id;
@@ -1933,31 +1933,31 @@ $$;
 -- Capture the per-organization XTDB storage key reference BEFORE ERASE removes the
 -- organization control document. It is an opaque reference, never key material; only the
 -- signed organization_purge principal may persist it. The same value is retry-idempotent.
-CREATE FUNCTION record_organization_xtdb_storage_key_ref(p_erasure_request_id UUID, p_xtdb_storage_kms_key_ref TEXT)
+CREATE FUNCTION record_organization_xtdb_storage_kms_key_reference(p_erasure_request_id UUID, p_xtdb_storage_kms_key_reference TEXT)
 RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF NOT app.tenant_context_is_valid()
        OR app.tenant_organization_id() IS NULL
        OR app.tenant_principal() IS DISTINCT FROM 'organization_purge'
-       OR p_xtdb_storage_kms_key_ref IS NULL
-       OR length(p_xtdb_storage_kms_key_ref) = 0 THEN
+       OR p_xtdb_storage_kms_key_reference IS NULL
+       OR length(p_xtdb_storage_kms_key_reference) = 0 THEN
         RAISE EXCEPTION 'signed organization_purge service context and non-empty XTDB storage key reference required' USING ERRCODE = '42501';
     END IF;
     UPDATE erasure_requests
-       SET xtdb_storage_kms_key_ref = p_xtdb_storage_kms_key_ref
+       SET xtdb_storage_kms_key_reference = p_xtdb_storage_kms_key_reference
      WHERE id = p_erasure_request_id
        AND organization_id = app.tenant_organization_id()
        AND subject_kind = 'organization_purge'
        AND status = 'pending'
        AND ledger_requested_at IS NOT NULL
-       AND (xtdb_storage_kms_key_ref IS NULL OR xtdb_storage_kms_key_ref = p_xtdb_storage_kms_key_ref);
+       AND (xtdb_storage_kms_key_reference IS NULL OR xtdb_storage_kms_key_reference = p_xtdb_storage_kms_key_reference);
     IF NOT FOUND THEN
         IF EXISTS (
             SELECT 1 FROM erasure_requests
              WHERE id = p_erasure_request_id
                AND organization_id = app.tenant_organization_id()
                AND subject_kind = 'organization_purge'
-               AND xtdb_storage_kms_key_ref = p_xtdb_storage_kms_key_ref
+               AND xtdb_storage_kms_key_reference = p_xtdb_storage_kms_key_reference
         ) THEN
             RETURN;
         END IF;
@@ -1969,18 +1969,18 @@ $$;
 -- The worker-cache KMS reference is captured from the XTDB organization document by the
 -- trusted purge orchestrator before XTDB ERASE can remove that document. Only the signed xfeat_admin service principal can persist it;
 -- the public request body and xfeat_app role cannot choose or overwrite this reference. Repeating the same call is idempotent;
-CREATE FUNCTION record_organization_cache_key_ref(p_erasure_request_id UUID, p_worker_cache_kms_key_ref TEXT)
+CREATE FUNCTION record_organization_worker_cache_kms_key_reference(p_erasure_request_id UUID, p_worker_cache_kms_key_reference TEXT)
 RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF NOT app.tenant_context_is_valid()
        OR app.tenant_organization_id() IS NULL
        OR app.tenant_principal() IS DISTINCT FROM 'organization_purge'
-       OR p_worker_cache_kms_key_ref IS NULL
-       OR length(p_worker_cache_kms_key_ref) = 0 THEN
+       OR p_worker_cache_kms_key_reference IS NULL
+       OR length(p_worker_cache_kms_key_reference) = 0 THEN
         RAISE EXCEPTION 'signed organization_purge service context and non-empty KMS key reference required' USING ERRCODE = '42501';
     END IF;
     UPDATE erasure_requests
-       SET worker_cache_kms_key_ref = p_worker_cache_kms_key_ref,
+       SET worker_cache_kms_key_reference = p_worker_cache_kms_key_reference,
            worker_cache_state = 'active'
      WHERE id = p_erasure_request_id
        AND organization_id = app.tenant_organization_id()
@@ -1988,7 +1988,7 @@ BEGIN
        AND status = 'pending'
        AND ledger_requested_at IS NOT NULL
        AND worker_cache_state IN ('unknown', 'active')
-       AND (worker_cache_kms_key_ref IS NULL OR worker_cache_kms_key_ref = p_worker_cache_kms_key_ref);
+       AND (worker_cache_kms_key_reference IS NULL OR worker_cache_kms_key_reference = p_worker_cache_kms_key_reference);
     IF NOT FOUND THEN
         IF EXISTS (
             SELECT 1 FROM erasure_requests
@@ -1996,7 +1996,7 @@ BEGIN
                AND organization_id = app.tenant_organization_id()
                AND subject_kind = 'organization_purge'
                AND worker_cache_state IN ('active', 'destroyed')
-               AND worker_cache_kms_key_ref = p_worker_cache_kms_key_ref
+               AND worker_cache_kms_key_reference = p_worker_cache_kms_key_reference
         ) THEN
             RETURN; -- repeating the same reference after confirmed destruction does not change state
         END IF;
@@ -2005,8 +2005,8 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION record_organization_xtdb_storage_key_ref(UUID, TEXT) FROM PUBLIC;
-REVOKE ALL ON FUNCTION record_organization_cache_key_ref(UUID, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION record_organization_xtdb_storage_kms_key_reference(UUID, TEXT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION record_organization_worker_cache_kms_key_reference(UUID, TEXT) FROM PUBLIC;
 
 CREATE FUNCTION purge_organization(p_organization_id UUID)
 RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
@@ -2039,12 +2039,12 @@ BEGIN
           AND xtdb_compacted_at IS NOT NULL
           AND ledger_completed_at IS NOT NULL
           AND storage_detached_at IS NOT NULL
-          AND xtdb_storage_kms_key_ref IS NOT NULL
+          AND xtdb_storage_kms_key_reference IS NOT NULL
           AND xtdb_storage_key_destroyed_at IS NOT NULL
           AND worker_cache_inventory_completed_at IS NOT NULL
           AND worker_cache_state IN ('not_provisioned', 'destroyed')
-          AND ((worker_cache_state = 'not_provisioned' AND worker_cache_kms_key_ref IS NULL AND worker_cache_keys_destroyed_at IS NULL)
-               OR (worker_cache_state = 'destroyed' AND worker_cache_kms_key_ref IS NOT NULL AND worker_cache_keys_destroyed_at IS NOT NULL))
+          AND ((worker_cache_state = 'not_provisioned' AND worker_cache_kms_key_reference IS NULL AND worker_cache_keys_destroyed_at IS NULL)
+               OR (worker_cache_state = 'destroyed' AND worker_cache_kms_key_reference IS NOT NULL AND worker_cache_keys_destroyed_at IS NOT NULL))
           AND telemetry_purged_at IS NOT NULL
     ) THEN
         RAISE EXCEPTION 'Organization % purge requires requested/completed WORM receipts, confirmed S3 deletion, XTDB ERASE+compaction, DETACH teardown, worker-cache inventory receipt and, when provisioned, key-erasure receipt and telemetry cleanup', p_organization_id USING ERRCODE = '42501';
@@ -2088,7 +2088,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     organization_invitations, team_memberships,
     node_join_tokens, worker_nodes, agent_grants, secrets, user_provider_credentials,
     run_queue, run_leases, idempotency_keys, budgets, usage_events,
-    webhooks, webhook_deliveries, trusted_surfaces, a2ui_action_dedup,
+    webhooks, webhook_deliveries, trusted_surfaces, a2ui_action_deduplication,
     s3_blob_references, subject_s3_keys
 TO xfeat_app;
 GRANT SELECT ON erasure_requests TO xfeat_app; -- status is visible to the API; writes/transitions only via SECURITY DEFINER
@@ -2122,12 +2122,12 @@ GRANT EXECUTE ON FUNCTION
     mark_organization_purging()
 TO xfeat_app;
 GRANT EXECUTE ON FUNCTION finalize_erased_user_if_orphaned(UUID),
-    advance_erasure_request(UUID, TEXT, BYTEA, TIMESTAMPTZ, BIGINT) TO xfeat_projector; -- signed principal=gdpr_projector for non-org requests
+    advance_erasure_request(UUID, TEXT, BYTEA, TIMESTAMPTZ, BIGINT) TO xfeat_projector; -- signed principal=gdpr_projector for non-organization requests
 GRANT EXECUTE ON FUNCTION advance_erasure_request(UUID, TEXT, BYTEA, TIMESTAMPTZ, BIGINT),
-    purge_organization(UUID), record_organization_xtdb_storage_key_ref(UUID, TEXT), record_organization_cache_key_ref(UUID, TEXT) TO xfeat_admin; -- signed principal=organization_purge only
+    purge_organization(UUID), record_organization_xtdb_storage_kms_key_reference(UUID, TEXT), record_organization_worker_cache_kms_key_reference(UUID, TEXT) TO xfeat_admin; -- signed principal=organization_purge only
 
 -- xfeat_projector: read of the organization/cluster registry + leadership + projections, watermarks, dead-letter, outbox, GDPR ERASE and GC
-GRANT SELECT (id, xtdb_cluster_id, xtdb_database_name, provisioning_status, active_embedding_model, retention_days, policy_json)
+GRANT SELECT (id, xtdb_cluster_id, xtdb_database_name, provisioning_status, active_embedding_model, retention_days, policy)
     ON organizations TO xfeat_projector;
 GRANT SELECT ON xtdb_clusters TO xfeat_projector;
 GRANT SELECT ON secrets TO xfeat_projector; -- webhook_signing for HMAC in WebhookDispatcher (table under FORCE RLS)
@@ -2143,7 +2143,7 @@ TO xfeat_projector; -- erasure_requests is intentionally excluded from the DML s
 GRANT SELECT (session_id_sha256, expires_at), DELETE ON bff_sessions TO xfeat_projector;
 GRANT SELECT (id, expires_at, revoked_at), DELETE ON user_device_tokens TO xfeat_projector;
 GRANT SELECT (token_sha256, expires_at, consumed_at), DELETE ON local_bootstrap_tokens TO xfeat_projector;
-GRANT SELECT, DELETE ON node_join_tokens, a2ui_action_dedup, organization_memberships, team_memberships, user_provider_credentials TO xfeat_projector;
+GRANT SELECT, DELETE ON node_join_tokens, a2ui_action_deduplication, organization_memberships, team_memberships, user_provider_credentials TO xfeat_projector;
 GRANT SELECT, UPDATE ON worker_nodes, organization_user_profiles TO xfeat_projector;
 GRANT SELECT ON webhooks, organization_membership_projects, erasure_requests TO xfeat_projector; -- statuses/receipts are read-only; mutations only via advance_erasure_request()
 GRANT EXECUTE ON FUNCTION runtime_isolation_tier(TEXT), isolation_tier_rank(TEXT), immutable_text_array_to_string(TEXT[], TEXT) TO xfeat_projector;

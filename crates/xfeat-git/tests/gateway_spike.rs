@@ -203,13 +203,13 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
 
     let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
     let trusted_identity = CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?;
-    let branch = "agent/task-xf7/run-xf7/1/repo";
-    let expected_ref = format!("refs/heads/{branch}");
+    let branch = "agent/task-xf7/run-xf7/1/repository";
+    let expected_reference = format!("refs/heads/{branch}");
     let config = GatewayConfig {
-        organization_id: "org-xf7".to_string(),
-        repository_id: "repo-xf7".to_string(),
+        organization_id: "organization-xf7".to_string(),
+        repository_id: "repository-xf7".to_string(),
         run_id: "run-xf7".to_string(),
-        expected_refname: expected_ref.clone(),
+        expected_refname: expected_reference.clone(),
         base_oid: base_oid.clone(),
         expected_upstream_oid: ZERO_OID.to_string(),
         upstream_path: upstream_bare.to_string_lossy().into_owned(),
@@ -217,8 +217,8 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
         allowed_committers: vec![trusted_identity],
         bot_public_key_blob: key.public_key_blob(),
         require_signed_commits: true,
-        changeset_id: "changeset-xf7".to_string(),
-        changeset_state: ChangeSetState::Open,
+        change_set_id: "change_set-xf7".to_string(),
+        change_set_state: ChangeSetState::Open,
         fencing_token: "fence-7".to_string(),
         peer_identity: PeerIdentity::VsockGuestCid(42),
     };
@@ -259,7 +259,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     let unsigned = unsigned_commit(&tree, Some(&base_oid), trusted, trusted, "signed change");
     let signed_raw = signed_commit(&unsigned, &key)?;
     let new_oid = create_object(&guest, &signed_raw)?;
-    run_git(&guest, &["update-ref", &expected_ref, &new_oid])?;
+    run_git(&guest, &["update-ref", &expected_reference, &new_oid])?;
 
     // Blocked: push to main.
     let (ok, output) = push_attempt(
@@ -299,7 +299,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     let (ok, output) = push_attempt(
         &guest,
         &gateway_bare,
-        &[&format!("{new_oid}:{expected_ref}")],
+        &[&format!("{new_oid}:{expected_reference}")],
         &["-o", "ci.skip"],
     )?;
     if ok {
@@ -326,7 +326,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     let (ok, output) = push_attempt(
         &guest,
         &gateway_bare,
-        &[&format!("{forged_oid}:{expected_ref}")],
+        &[&format!("{forged_oid}:{expected_reference}")],
         &[],
     )?;
     if ok {
@@ -345,7 +345,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     let (ok, output) = push_attempt(
         &guest,
         &gateway_bare,
-        &[&format!("{orphan_oid}:{expected_ref}")],
+        &[&format!("{orphan_oid}:{expected_reference}")],
         &[],
     )?;
     if ok {
@@ -362,7 +362,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
         identity: PeerIdentity::VsockGuestCid(42),
         fencing_token: "fence-6".to_string(),
     };
-    let line = format!("{ZERO_OID} {new_oid} {expected_ref}");
+    let line = format!("{ZERO_OID} {new_oid} {expected_reference}");
     let stale_result =
         run_pre_receive_hook_for_peer(&gateway_bare, &config, &stale_peer, &[line], &[]);
     if !matches!(stale_result, Err(xfeat_git::GitError::BindingMismatch(_))) {
@@ -375,7 +375,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
         &[
             "rev-parse",
             "--verify",
-            &format!("{expected_ref}^{{commit}}"),
+            &format!("{expected_reference}^{{commit}}"),
         ],
     );
     if upstream_after.is_ok() {
@@ -386,7 +386,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     let (ok, output) = push_attempt(
         &guest,
         &gateway_bare,
-        &[&format!("{new_oid}:{expected_ref}")],
+        &[&format!("{new_oid}:{expected_reference}")],
         &[],
     )?;
     if !ok {
@@ -400,7 +400,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
         &[
             "rev-parse",
             "--verify",
-            &format!("{expected_ref}^{{commit}}"),
+            &format!("{expected_reference}^{{commit}}"),
         ],
     )?;
     if upstream_oid != new_oid {
@@ -410,7 +410,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     }
     let shown = run_git(
         &upstream_bare,
-        &["show", &format!("{expected_ref}:base.txt")],
+        &["show", &format!("{expected_reference}:base.txt")],
     )?;
     if shown != "changed by signed commit" {
         return Err(test_error(format!(
@@ -419,7 +419,12 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     }
 
     // Blocked: deleting the expected branch after publication.
-    let (ok, output) = push_attempt(&guest, &gateway_bare, &[&format!(":{expected_ref}")], &[])?;
+    let (ok, output) = push_attempt(
+        &guest,
+        &gateway_bare,
+        &[&format!(":{expected_reference}")],
+        &[],
+    )?;
     if ok {
         return Err(test_error("branch deletion unexpectedly succeeded"));
     }
@@ -433,7 +438,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
         &[
             "rev-parse",
             "--verify",
-            &format!("{expected_ref}^{{commit}}"),
+            &format!("{expected_reference}^{{commit}}"),
         ],
     )?;
     if upstream_oid_after_delete != new_oid {
@@ -454,7 +459,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     let second_oid = create_object(&guest, &second_raw)?;
     run_git(
         &guest,
-        &["update-ref", &expected_ref, &second_oid, &new_oid],
+        &["update-ref", &expected_reference, &second_oid, &new_oid],
     )?;
     let mut moved_upstream = config.clone();
     moved_upstream.expected_upstream_oid = base_oid.clone();
@@ -462,7 +467,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     let (ok, output) = push_attempt(
         &guest,
         &gateway_bare,
-        &[&format!("{second_oid}:{expected_ref}")],
+        &[&format!("{second_oid}:{expected_reference}")],
         &[],
     )?;
     if ok {
@@ -476,7 +481,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
         &[
             "rev-parse",
             "--verify",
-            &format!("{expected_ref}^{{commit}}"),
+            &format!("{expected_reference}^{{commit}}"),
         ],
     )?;
     if upstream_oid_after_lease != new_oid {

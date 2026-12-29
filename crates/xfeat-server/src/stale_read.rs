@@ -22,7 +22,7 @@ pub const STALE_READ_RETRY_AFTER_SECONDS: &str = "1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StaleReadOutcome {
-    /// Projection applied at least `X-Min-Tx-Id` and no poison blocks the org.
+    /// Projection applied at least `X-Min-Tx-Id` and no poison blocks the organization.
     Fresh { watermark_tx_id: i64 },
     /// `X-Allow-Stale-Read: true` returned current data with `X-Stale-Read: true`.
     StaleAllowed { watermark_tx_id: i64 },

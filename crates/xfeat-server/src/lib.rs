@@ -60,8 +60,8 @@ pub use leader::{
 pub use metrics::Metrics;
 pub use projector::{
     DomainEventRecord, HandlerError, HandlerFuture, HandlerOutcome, HandlerRegistry,
-    OrgProjectionReport, PROJECTOR_BATCH_MAX_RETRIES, PROJECTOR_EVENT_MAX_ATTEMPTS,
-    PROJECTOR_ORG_CONCURRENCY, PROJECTOR_POLL_INTERVAL, PROJECTOR_STATEMENT_TIMEOUT_MS,
+    OrganizationProjectionReport, PROJECTOR_BATCH_MAX_RETRIES, PROJECTOR_EVENT_MAX_ATTEMPTS,
+    PROJECTOR_ORGANIZATION_CONCURRENCY, PROJECTOR_POLL_INTERVAL, PROJECTOR_STATEMENT_TIMEOUT_MS,
     PROJECTOR_TX_BATCH_LIMIT, ProjectionHandler, Projector, ProjectorConfig, ProjectorCycleReport,
     ProjectorError, is_serialization_failure,
 };

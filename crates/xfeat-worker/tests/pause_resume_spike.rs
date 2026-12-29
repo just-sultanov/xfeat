@@ -227,25 +227,25 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
             status, fencing_token, context_manifest_id, workspace_snapshot_s3_key, \
             workspace_snapshot_sha256, workspace_snapshot_size_bytes); \
          CREATE TABLE run_transitions (_id, organization_id, run_id, transition_id, \
-            from_status, to_status, resulting_fencing_token, response_json); \
+            from_status, to_status, resulting_fencing_token, response); \
          CREATE TABLE context_manifests (_id, organization_id, run_id, assigned_node_id, \
             snapshot_system_time, snapshot_tx_id, snapshot_valid_time, task_version, \
-            agent_profile_version, skill_bundles_pinned_json, skills_lock_sha256, \
+            agent_profile_version, skill_bundles_pinned, skills_lock_sha256, \
             agent_config_snapshot_s3_key, agent_config_sha256, required_isolation_tier, \
             selected_sandbox_runtime, sandbox_attestation_status, \
             effective_sandbox_policy_s3_key, sandbox_policy_sha256, \
-            workspace_repositories_json, sandbox_image_digest, memory_refs_json, \
+            workspace_repositories, sandbox_image_digest, memory_references, \
             secret_ids_bound, secret_names_bound, prompt_bundle_s3_key, \
             prompt_bundle_sha256, prompt_bundle_size_bytes); \
          CREATE TABLE context_manifest_events (_id, organization_id, run_id, \
-            context_manifest_id, event_kind, payload_json); \
+            context_manifest_id, event_kind, payload); \
          CREATE TABLE approvals (_id, organization_id, project_id, run_id, approval_kind, \
             target_resource_type, target_resource_id, status, created_at, expires_at, \
             decided_by_organization_member_id); \
          CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
-            event_type, actor_type, actor_id, payload_json, event_batch_id); \
+            event_type, actor_type, actor_id, payload, event_batch_id); \
          CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
-            resource_type, resource_id, decision, client_ip_hmac, metadata_json);",
+            resource_type, resource_id, decision, client_ip_hmac, metadata);",
     )
     .await?;
 
@@ -275,13 +275,13 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
          run_id: UUID '{run_id}', assigned_node_id: UUID '{node_a}', \
          snapshot_system_time: TIMESTAMP '2026-12-28T12:00:00Z', snapshot_tx_id: 0::BIGINT, \
          snapshot_valid_time: TIMESTAMP '2026-12-28T12:00:00Z', task_version: 1::BIGINT, \
-         agent_profile_version: 1::BIGINT, skill_bundles_pinned_json: '[]', skills_lock_sha256: '00', \
+         agent_profile_version: 1::BIGINT, skill_bundles_pinned: '[]', skills_lock_sha256: '00', \
          agent_config_snapshot_s3_key: 'organizations/{organization_id}/manifests/{run_id}/agent_config.json', \
          agent_config_sha256: '00', required_isolation_tier: 'userspace_kernel', \
          selected_sandbox_runtime: 'gvisor', sandbox_attestation_status: 'operator_managed', \
          effective_sandbox_policy_s3_key: 'organizations/{organization_id}/manifests/{run_id}/sandbox_policy.yaml', \
-         sandbox_policy_sha256: '00', workspace_repositories_json: '[]', \
-         sandbox_image_digest: 'sha256:0000', memory_refs_json: '[]', secret_ids_bound: '[]', \
+         sandbox_policy_sha256: '00', workspace_repositories: '[]', \
+         sandbox_image_digest: 'sha256:0000', memory_references: '[]', secret_ids_bound: '[]', \
          secret_names_bound: ['GIT_PAT'], \
          prompt_bundle_s3_key: 'organizations/{organization_id}/manifests/{run_id}/prompt.json', \
          prompt_bundle_sha256: '00', prompt_bundle_size_bytes: 1::BIGINT }}; {approval_record}"
@@ -343,7 +343,7 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
 fn synthetic_snapshot(session_id: &str, node: &str, turns: u32) -> SessionSnapshot {
     let mut snapshot = SessionSnapshot::default();
     snapshot.workspace_files.insert(
-        "repo/src/main.txt".to_string(),
+        "repository/src/main.txt".to_string(),
         format!("main file for session {session_id} on {node}\n").into_bytes(),
     );
     let mut transcript = String::new();
@@ -458,7 +458,7 @@ async fn pg_lease_count(pg: &Client, run_id: Uuid) -> Result<i64, TestError> {
     Ok(row.try_get("leases")?)
 }
 
-async fn pg_snapshot_refs(
+async fn pg_snapshot_references(
     pg: &Client,
     organization_id: Uuid,
 ) -> Result<Vec<(String, bool)>, TestError> {
@@ -469,11 +469,11 @@ async fn pg_snapshot_refs(
             &[&organization_id, &WORKSPACE_SNAPSHOT_ENTITY_TYPE],
         )
         .await?;
-    let mut refs = Vec::new();
+    let mut references = Vec::new();
     for row in rows {
-        refs.push((row.try_get("state")?, row.try_get("pinned")?));
+        references.push((row.try_get("state")?, row.try_get("pinned")?));
     }
-    Ok(refs)
+    Ok(references)
 }
 
 async fn xtdb_transition_count(xtdb: &Client, run_id: Uuid) -> Result<i64, TestError> {
@@ -497,7 +497,7 @@ impl PauseObserver for MainPauseObserver<'_> {
         let leases = pg_lease_count(self.pg, self.run_id)
             .await
             .map_err(|error| error.to_string())?;
-        let refs = pg_snapshot_refs(self.pg, self.organization_id)
+        let references = pg_snapshot_references(self.pg, self.organization_id)
             .await
             .map_err(|error| error.to_string())?;
         let queue = pg_queue_state(self.pg, self.run_id)
@@ -507,7 +507,7 @@ impl PauseObserver for MainPauseObserver<'_> {
             .await
             .map_err(|error| error.to_string())?;
         let mut record = format!(
-            "{step:?}: leases={leases} refs={refs:?} queue_status={} queue_token={} run_status={run_status} run_token={run_token}",
+            "{step:?}: leases={leases} references={references:?} queue_status={} queue_token={} run_status={run_status} run_token={run_token}",
             queue.status, queue.fencing_token
         );
         let check = |condition: bool, message: &str| -> Result<(), String> {
@@ -521,7 +521,7 @@ impl PauseObserver for MainPauseObserver<'_> {
             PauseStep::SandboxQuiesced => {
                 check(
                     leases == 1
-                        && refs.is_empty()
+                        && references.is_empty()
                         && queue.status == "leased"
                         && queue.fencing_token == 1
                         && run_status == "running"
@@ -531,14 +531,17 @@ impl PauseObserver for MainPauseObserver<'_> {
             }
             PauseStep::SnapshotUploaded => {
                 check(
-                    leases == 1 && refs.is_empty() && run_status == "running" && run_token == 1,
+                    leases == 1
+                        && references.is_empty()
+                        && run_status == "running"
+                        && run_token == 1,
                     "snapshot uploaded before pending reference registration",
                 )?;
             }
             PauseStep::ReferenceRegisteredPending => {
                 check(
                     leases == 1
-                        && refs == vec![(String::from("pending"), false)]
+                        && references == vec![(String::from("pending"), false)]
                         && queue.status == "leased"
                         && queue.fencing_token == 1
                         && run_status == "running"
@@ -555,7 +558,7 @@ impl PauseObserver for MainPauseObserver<'_> {
                 )?;
                 check(
                     leases == 1
-                        && refs == vec![(String::from("pending"), false)]
+                        && references == vec![(String::from("pending"), false)]
                         && queue.status == "leased"
                         && queue.fencing_token == 1
                         && run_status == "waiting_human"
@@ -566,7 +569,7 @@ impl PauseObserver for MainPauseObserver<'_> {
             PauseStep::SnapshotPinned => {
                 check(
                     leases == 1
-                        && refs == vec![(String::from("pinned"), true)]
+                        && references == vec![(String::from("pinned"), true)]
                         && queue.status == "leased"
                         && queue.fencing_token == 1,
                     "snapshot pin must precede lease release",
@@ -575,7 +578,7 @@ impl PauseObserver for MainPauseObserver<'_> {
             PauseStep::LeaseReleased => {
                 check(
                     leases == 0
-                        && refs == vec![(String::from("pinned"), true)]
+                        && references == vec![(String::from("pinned"), true)]
                         && queue.status == "paused_waiting_human"
                         && queue.fencing_token == 2
                         && queue.has_human_wait
@@ -629,7 +632,7 @@ fn pause_request(context: &TestContext, node_id: Uuid, fencing_token: i64) -> Pa
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack and gVisor rootfs built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack and gVisor rootfs built by mise run spike:xf8:test"]
 async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_release() -> TestResult
 {
     let context = setup_context("pending").await?;
@@ -715,8 +718,8 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
     assert!(queue.has_human_wait);
     assert_eq!(queue.resume_count, 0);
     assert_eq!(queue.attempt, 0);
-    let refs = pg_snapshot_refs(&context.pg, context.organization_id).await?;
-    assert_eq!(refs, vec![(String::from("pinned"), true)]);
+    let references = pg_snapshot_references(&context.pg, context.organization_id).await?;
+    assert_eq!(references, vec![(String::from("pinned"), true)]);
 
     let object = s3.get_object(&pause.s3_key).await?;
     assert_eq!(object.body.len() as i64, pause.size_bytes);
@@ -733,7 +736,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .keys;
     assert_eq!(keys, vec![pause.s3_key.clone()]);
     println!(
-        "xf8: snapshot_encrypted=true plaintext_absent=true object_count={} refs={refs:?}",
+        "xf8: snapshot_encrypted=true plaintext_absent=true object_count={} references={references:?}",
         keys.len()
     );
 
@@ -876,7 +879,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .context_manifest_event_id
         .ok_or_else(|| test_error("run_node_reassigned event was not recorded"))?;
     let event_sql = format!(
-        "SELECT CAST(event_kind AS VARCHAR) AS event_kind, CAST(payload_json AS VARCHAR) AS payload_json \
+        "SELECT CAST(event_kind AS VARCHAR) AS event_kind, CAST(payload AS VARCHAR) AS payload \
          FROM context_manifest_events WHERE _id = UUID '{event_id}'"
     );
     let event_rows = context.xtdb.query(&event_sql, &[]).await?;
@@ -884,7 +887,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .first()
         .ok_or_else(|| test_error("context_manifest_events row is missing"))?;
     let event_kind: String = event_row.try_get("event_kind")?;
-    let payload: String = event_row.try_get("payload_json")?;
+    let payload: String = event_row.try_get("payload")?;
     assert_eq!(event_kind, "run_node_reassigned");
     assert!(payload.contains(&context.node_a.to_string()));
     assert!(payload.contains(&context.node_b.to_string()));
@@ -963,7 +966,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
     );
 
     assert_eq!(
-        pg_snapshot_refs(&context.pg, context.organization_id).await?,
+        pg_snapshot_references(&context.pg, context.organization_id).await?,
         vec![(String::from("pinned"), true)]
     );
     let keys = s3
@@ -974,12 +977,14 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .await?
         .keys;
     assert_eq!(keys, vec![pause.s3_key.clone()]);
-    println!("xf8: no_orphaned_snapshots=true pinned_refs=1 objects=1 old_sandbox_stopped=true");
+    println!(
+        "xf8: no_orphaned_snapshots=true pinned_references=1 objects=1 old_sandbox_stopped=true"
+    );
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot() -> TestResult {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;
@@ -1006,7 +1011,7 @@ async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot()
     let (run_status, run_token) = xtdb_run_state(&context.xtdb, context.run_id).await?;
     assert_eq!((run_status.as_str(), run_token), ("running", 1));
     assert!(
-        pg_snapshot_refs(&context.pg, context.organization_id)
+        pg_snapshot_references(&context.pg, context.organization_id)
             .await?
             .is_empty()
     );
@@ -1022,7 +1027,7 @@ async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot()
         "failed pause left orphaned objects: {keys:?}"
     );
     println!(
-        "xf8: pre_commit_failure xtdb_committed=false compensated_refs=0 objects=0 lease_present=true run_status={run_status} token={run_token}"
+        "xf8: pre_commit_failure xtdb_committed=false compensated_references=0 objects=0 lease_present=true run_status={run_status} token={run_token}"
     );
 
     // Oversized workspace snapshot is rejected before any upload/reference/pause.
@@ -1044,16 +1049,16 @@ async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot()
     let (run_status, run_token) = xtdb_run_state(&context.xtdb, context.run_id).await?;
     assert_eq!((run_status.as_str(), run_token), ("running", 1));
     assert!(
-        pg_snapshot_refs(&context.pg, context.organization_id)
+        pg_snapshot_references(&context.pg, context.organization_id)
             .await?
             .is_empty()
     );
-    println!("xf8: oversize_snapshot_rejected=true lease_present=true refs=0");
+    println!("xf8: oversize_snapshot_rejected=true lease_present=true references=0");
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failure() -> TestResult {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;
@@ -1080,8 +1085,8 @@ async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failur
         .ok_or_else(|| test_error("post-commit error lost xtdb tx id"))?;
     let (run_status, run_token) = xtdb_run_state(&context.xtdb, context.run_id).await?;
     assert_eq!((run_status.as_str(), run_token), ("waiting_human", 2));
-    let refs = pg_snapshot_refs(&context.pg, context.organization_id).await?;
-    assert_eq!(refs, vec![(String::from("pending"), false)]);
+    let references = pg_snapshot_references(&context.pg, context.organization_id).await?;
+    assert_eq!(references, vec![(String::from("pending"), false)]);
     assert_eq!(pg_lease_count(&context.pg, context.run_id).await?, 1);
     let queue = pg_queue_state(&context.pg, context.run_id).await?;
     assert_eq!(queue.status, "leased");
@@ -1112,7 +1117,7 @@ async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failur
     assert_eq!(applied.lease_release.updated_queue_rows, 1);
     assert_eq!(applied.lease_release.deleted_lease_rows, 1);
     assert_eq!(
-        pg_snapshot_refs(&context.pg, context.organization_id).await?,
+        pg_snapshot_references(&context.pg, context.organization_id).await?,
         vec![(String::from("pinned"), true)]
     );
     assert_eq!(pg_lease_count(&context.pg, context.run_id).await?, 0);
@@ -1136,7 +1141,7 @@ async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failur
     .await?;
     assert_eq!(replay.pinned_rows, 0);
     assert_eq!(
-        pg_snapshot_refs(&context.pg, context.organization_id).await?,
+        pg_snapshot_references(&context.pg, context.organization_id).await?,
         vec![(String::from("pinned"), true)]
     );
     println!(
@@ -1147,7 +1152,7 @@ async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failur
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn preapproved_pause_lost_wakeup_queues_without_waiting() -> TestResult {
     let context = setup_context("approved").await?;
     let s3 = data_s3()?;
@@ -1169,7 +1174,7 @@ async fn preapproved_pause_lost_wakeup_queues_without_waiting() -> TestResult {
     assert!(!queue.has_human_wait);
     assert_eq!(pg_lease_count(&context.pg, context.run_id).await?, 0);
     assert_eq!(
-        pg_snapshot_refs(&context.pg, context.organization_id).await?,
+        pg_snapshot_references(&context.pg, context.organization_id).await?,
         vec![(String::from("pinned"), true)]
     );
     let transition_sql = format!(
@@ -1189,7 +1194,7 @@ async fn preapproved_pause_lost_wakeup_queues_without_waiting() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn rejected_approval_pause_fails_run_and_releases_lease() -> TestResult {
     let context = setup_context("rejected").await?;
     let s3 = data_s3()?;
@@ -1221,7 +1226,7 @@ async fn rejected_approval_pause_fails_run_and_releases_lease() -> TestResult {
     assert!(!queue.has_human_wait);
     assert_eq!(pg_lease_count(&context.pg, context.run_id).await?, 0);
     assert_eq!(
-        pg_snapshot_refs(&context.pg, context.organization_id).await?,
+        pg_snapshot_references(&context.pg, context.organization_id).await?,
         vec![(String::from("pinned"), true)]
     );
     println!(

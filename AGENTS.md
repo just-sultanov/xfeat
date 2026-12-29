@@ -8,13 +8,15 @@ Entry points: `README.md`, `docs/README.md`, `docs/architecture/overview.md` and
 
 For any `XF-<N>` task, follow `docs/process/issue-workflow.md`: read the GitHub issue and owning `R7-*` controls, keep the local checklist at `.plans/XF-<N>.md`, record verification in `docs/spikes/XF-<N>.md`, sync docs/ADR/traceability/issue on requirement changes, and close only with verified evidence. Raw logs, screenshots and binary dumps are not committed: keep transient output under `target/` and run `mise run evidence:redact -- <file>` before attaching any log to a PR or issue. Durable decisions and requirements belong in `docs/adr/` or `docs/architecture/`, not only in a spike report.
 
+Issue titles, commit and PR naming rules live in `docs/process/issue-workflow.md` `## Issue, commit and pull request naming`: use Conventional Commits for commits and PR titles, `[XF-<N>]` issue titles, and `Closes #<N>` in closing PR bodies.
+
 Merging a pull request is **not** the end of a task. The closing pull request must reference the task issue with `Closes #<N>`. Immediately after merge, switch to `main`, pull fast-forward, delete the merged branch, verify the issue is `CLOSED`, set the GitHub Project status to `Done` (closing the issue does not do this), post the final evidence summary, tick dependent issue checkboxes, and close `.plans/XF-<N>.md` with results. Do not report a task as finished while any of these remain open; see "Post-merge close-out" in `docs/process/issue-workflow.md`.
 
 ## Repository skills
 
 Project-specific workflows are delivered as APM-managed skills in `ai/xfeat-skills/`:
 
-- **`xfeat-repo-workflow`** — read before changing any docs/spec or future implementation. Covers authoritative sources, docs/ADR/issue/traceability synchronization, full-name naming rules, revision-7 invariants, crate boundaries, and the APM workflow.
+- **`xfeat-repository-workflow`** — read before changing any docs/spec or future implementation. Covers authoritative sources, docs/ADR/issue/traceability synchronization, full-name naming rules, revision-7 invariants, crate boundaries, and the APM workflow.
 - **`xfeat-review`** — use when reviewing spec, architecture, ADR, schema, task, or implementation changes against `docs/reference/review-r7.md` and `R7-*` controls.
 - **`apm-usage`** — use for APM commands, package authoring, and troubleshooting.
 

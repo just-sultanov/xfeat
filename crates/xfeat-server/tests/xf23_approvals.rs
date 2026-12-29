@@ -3,7 +3,7 @@
 //! `LeaseReaper`/`ClaimReconciler`, agent retry separation, cancellation
 //! wiring and one-time artifact upload issuance/promotion.
 //!
-//! Run with `mise run xf23:test` against PostgreSQL 19 + XTDB 2.2.1.
+//! Run with `mise run spike:xf23:test` against PostgreSQL 19 + XTDB 2.2.1.
 
 #![allow(clippy::too_many_lines)]
 
@@ -212,7 +212,7 @@ async fn rest_json(
 
 async fn spawn_mock_s3() -> TestResult<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
+    let address = listener.local_addr()?;
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -264,7 +264,7 @@ async fn spawn_mock_s3() -> TestResult<SocketAddr> {
             });
         }
     });
-    Ok(addr)
+    Ok(address)
 }
 
 async fn build_router(pools: &PgPools, port: u16) -> TestResult<Arc<XtdbTenantRouter>> {
@@ -304,8 +304,8 @@ struct SeededNode {
 
 fn generate_csr() -> TestResult<(KeyPair, String)> {
     let key = KeyPair::generate()?;
-    let params = CertificateParams::new(Vec::new())?;
-    let csr = params.serialize_request(&key)?.pem()?;
+    let parameters = CertificateParams::new(Vec::new())?;
+    let csr = parameters.serialize_request(&key)?.pem()?;
     Ok((key, csr))
 }
 
@@ -432,19 +432,19 @@ async fn seed_project_agent_task(
     let sql = format!(
         "INSERT INTO projects RECORDS {{ _id: UUID '{project_id}', organization_id: UUID '{organization_id}', \
          owner_team_id: UUID '{team_id}', slug: {}, display_name: {}, status: 'active', \
-         require_attested_sandbox: false, sandbox_policy_json: {}, \
+         require_attested_sandbox: false, sandbox_policy: {}, \
          created_by_organization_member_id: UUID '{member_id}' }}; \
          INSERT INTO agents RECORDS {{ _id: UUID '{agent_id}', organization_id: UUID '{organization_id}', \
          owner_team_id: UUID '{team_id}', project_id: UUID '{project_id}', name: {}, \
          profile_version: 1::BIGINT, gitops_source_url: NULL, agent_runtime_kind: 'mock_deterministic', \
-         model_id: 'mock-model', sandbox_image: 'sha256:abc123', node_selector_json: '{{}}', \
-         sandbox_policy_json: '{{}}', skills_refs_json: '[]', skills_lock_sha256: 'lock-sha', \
-         default_repositories_json: '[]', capabilities_json: '{{}}', delegation_policy: 'auto_accept', \
+         model_id: 'mock-model', sandbox_image: 'sha256:abc123', node_selector: '{{}}', \
+         sandbox_policy: '{{}}', skill_references: '[]', skills_lock_sha256: 'lock-sha', \
+         default_repositories: '[]', capabilities: '{{}}', delegation_policy: 'auto_accept', \
          allowed_caller_project_ids: '[]', system_prompt_sha256: 'prompt-sha', is_active: true }}; \
          INSERT INTO tasks RECORDS {{ _id: UUID '{task_id}', organization_id: UUID '{organization_id}', \
-         project_id: UUID '{project_id}', parent_task_id: NULL, title: {}, description_md: 'work', \
+         project_id: UUID '{project_id}', parent_task_id: NULL, title: {}, description: 'work', \
          status: 'in_progress', priority: 20::BIGINT, assigned_agent_id: UUID '{agent_id}', \
-         node_selector_json: '{{}}', retry_on_agent_error: {retry_on_agent_error}, \
+         node_selector: '{{}}', retry_on_agent_error: {retry_on_agent_error}, \
          created_by_organization_member_id: UUID '{member_id}', version: 1::BIGINT }};",
         sql_literal(slug),
         sql_literal(slug),
@@ -483,7 +483,7 @@ async fn seed_run(
         "INSERT INTO runs RECORDS {{ _id: UUID '{run_id}', organization_id: UUID '{organization_id}', \
          project_id: UUID '{project}', task_id: UUID '{task}', agent_id: UUID '{agent}', \
          triggered_by_organization_member_id: UUID '{member_id}', assigned_node_id: NULL, \
-         selected_sandbox_runtime: NULL, effective_node_selector_json: {}, \
+         selected_sandbox_runtime: NULL, effective_node_selector: {}, \
          execution_mode: 'remote_team', replay_of_run_id: NULL, replay_mode: NULL, \
          source_erased: false, status: 'queued', fencing_token: 0::BIGINT, \
          snapshot_system_time: NULL, snapshot_valid_time: NULL, snapshot_tx_id: NULL, \
@@ -689,7 +689,7 @@ async fn promote_for_claim(superuser: &PgPool, run_id: Uuid) -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run xf23:test"]
+#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run spike:xf23:test"]
 #[tokio::test]
 async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     let owner = connect_owner().await?;
@@ -716,14 +716,14 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     let iam = IamService::new(auth.clone())
         .with_xtdb(Arc::clone(&router))
         .with_bootstrap_policy(BootstrapPolicy {
-            allow_self_serve_org_creation: true,
+            allow_self_serve_organization_creation: true,
             bootstrap_admin_emails: Vec::new(),
         })
         .with_audit_ip_hmac_key([0x23; 32]);
     let api_server = spawn_api_server("127.0.0.1:0", auth.clone(), iam.clone())
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let base = format!("http://{}", api_server.addr());
+    let base = format!("http://{}", api_server.address());
     let http = reqwest::Client::builder().build()?;
     let hasher = PasswordHasher::new(1)?;
     let password_hash = hasher.hash_password(PASSWORD.to_string()).await?;
@@ -736,22 +736,22 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
         cookie: login.material.session_token,
         csrf: login.material.csrf_token,
     };
-    let (status, org_value) = rest_json(
+    let (status, organization_value) = rest_json(
         &http,
         reqwest::Method::POST,
         &format!("{base}/v1/organizations"),
         &session_headers(&session),
         Some(&json!({
-            "slug": "xf23-org",
+            "slug": "xf23-organization",
             "display_name": "XF-23 Organization",
             "xtdb_cluster_id": "xf23-local-shared",
             "retention_days": 30
         })),
     )
     .await?;
-    assert_eq!(status, StatusCode::CREATED, "{org_value}");
+    assert_eq!(status, StatusCode::CREATED, "{organization_value}");
     let organization_id = Uuid::parse_str(
-        org_value["id"]
+        organization_value["id"]
             .as_str()
             .ok_or_else(|| test_error("organization id missing"))?,
     )?;
@@ -763,7 +763,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     .bind(owner_user_id)
     .fetch_one(&superuser)
     .await?;
-    let org_core = OrganizationId::from_uuid(organization_id)?;
+    let organization_core = OrganizationId::from_uuid(organization_id)?;
     let xtdb = router
         .client_for(organization_id)
         .await
@@ -794,7 +794,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     .await?;
     sqlx::query(
         "INSERT INTO organization_memberships (organization_id, user_id, role) \
-         VALUES ($1, $2, 'member')",
+         VALUES ($1, $2, 'organization_member')",
     )
     .bind(organization_id)
     .bind(lead_user_id)
@@ -803,7 +803,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     sqlx::query(
         "INSERT INTO organization_membership_projects \
          (organization_id, user_id, project_id, project_role) \
-         VALUES ($1, $2, $3, 'member')",
+         VALUES ($1, $2, $3, 'project_member')",
     )
     .bind(organization_id)
     .bind(lead_user_id)
@@ -812,7 +812,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     .await?;
     sqlx::query(
         "INSERT INTO team_memberships (organization_id, team_id, user_id, team_role) \
-         VALUES ($1, $2, $3, 'lead')",
+         VALUES ($1, $2, $3, 'team_lead')",
     )
     .bind(organization_id)
     .bind(work_a.team_id)
@@ -838,9 +838,9 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
         RunScopedJwtKeyRing::from_seed("xf23-run-k1", JWT_SEED)
             .map_err(|error| test_error(error.to_string()))?,
     );
-    let s3_addr = spawn_mock_s3().await?;
+    let s3_address = spawn_mock_s3().await?;
     let s3_client = S3Client::new(S3Config {
-        endpoint: format!("http://{s3_addr}"),
+        endpoint: format!("http://{s3_address}"),
         region: "us-east-1".to_string(),
         access_key_id: "xf23-access".to_string(),
         secret_access_key: "xf23-secret".to_string(),
@@ -861,7 +861,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     let grpc_server = spawn_worker_grpc_server("127.0.0.1:0", grpc_service, &server_cert)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let grpc_port = grpc_server.addr().port();
+    let grpc_port = grpc_server.address().port();
     let token = create_join_token(
         &http,
         &base,
@@ -953,7 +953,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     assert_eq!(resume, 0);
     assert!(human_wait.is_some(), "human_wait_expires_at must be set");
     assert_eq!(lease_count(&superuser, pause_run).await?, 0);
-    let (ref_state, pinned_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+    let (reference_state, pinned_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
         "SELECT state, pinned_until FROM s3_blob_references \
          WHERE organization_id = $1 AND s3_key = $2",
     )
@@ -961,7 +961,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     .bind(&snapshot_key)
     .fetch_one(&superuser)
     .await?;
-    assert_eq!(ref_state, "pinned");
+    assert_eq!(reference_state, "pinned");
     assert!(pinned_until.is_some());
     // Idempotent replay T1 and zombie worker rejection.
     let replay = call_pause(
@@ -1533,7 +1533,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     .await?;
     xtdb.batch_execute(&format!(
         "UPDATE runs SET status = 'queued', fencing_token = 5::BIGINT WHERE _id = UUID '{sync_run}'; \
-         INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'run', entity_id: UUID '{sync_run}', event_type: 'run.resumed', actor_type: 'worker_node', actor_id: NULL, payload_json: '{{\"resume_count_incremented\":true}}', event_batch_id: UUID '{}' }};",
+         INSERT INTO domain_events RECORDS {{ _id: UUID '{}', organization_id: UUID '{organization_id}', entity_type: 'run', entity_id: UUID '{sync_run}', event_type: 'run.resumed', actor_type: 'worker_node', actor_id: NULL, payload: '{{\"resume_count_incremented\":true}}', event_batch_id: UUID '{}' }};",
         Uuid::now_v7(),
         Uuid::now_v7(),
     ))
@@ -1931,7 +1931,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
         .process_cycle(&fence)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let (ref_state, pinned_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+    let (reference_state, pinned_until): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
         "SELECT state, pinned_until FROM s3_blob_references \
          WHERE organization_id = $1 AND s3_key = $2",
     )
@@ -1940,7 +1940,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     .fetch_one(&superuser)
     .await?;
     assert_eq!(
-        ref_state, "pinned",
+        reference_state, "pinned",
         "Projector fallback must pin pause snapshot"
     );
     assert!(pinned_until.is_some());
@@ -1957,7 +1957,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
         "first-attempt retry must fit within p95 <= 45 s"
     );
     let _ = SHA256_EMPTY;
-    let _ = org_core;
+    let _ = organization_core;
 
     grpc_server.shutdown().await;
     api_server.shutdown().await;
@@ -1974,7 +1974,7 @@ fn openapi_contract_covers_xf23_routes() -> TestResult {
         "operationId: listApprovals",
         "operationId: decideApproval",
         "SELF_APPROVAL_FORBIDDEN",
-        "APPROVAL_LEAD_REQUIRED",
+        "APPROVAL_TEAM_LEAD_REQUIRED",
         "APPROVAL_PROJECT_ACCESS_DENIED",
         "APPROVAL_NOT_PENDING",
         "ApprovalListResponse",

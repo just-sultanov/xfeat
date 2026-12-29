@@ -232,7 +232,7 @@ message RunInputManifest {
   string sandbox_policy_sha256 = 17;
   repeated WorkspaceRepository workspace_repositories = 18;
   string sandbox_image_digest = 19;
-  string memory_refs_json = 20;
+  string memory_references = 20;
   repeated string secret_ids_bound = 21;
   repeated string secret_names_bound = 22;
   string prompt_bundle_s3_key = 23;
@@ -465,7 +465,7 @@ message A2uiAction {
   string surface_id = 1;
   string action_id = 2;
   optional string approval_id = 3;
-  bytes payload_json = 4;
+  bytes payload = 4;
 }
 
 message CancelRun {

@@ -13,7 +13,7 @@ GRANT UPDATE (projection_status) ON organizations TO xfeat_projector;
 
 -- One quarantine row per source transaction and event keeps DLQ writes
 -- idempotent across retries and repeated projector passes.
-CREATE UNIQUE INDEX uq_projector_dead_letter_event
+CREATE UNIQUE INDEX unique_projector_dead_letter_event
     ON projector_dead_letter (organization_id, source_tx_id, event_id);
 
 -- `xfeat_app` keeps SELECT-only access to leader_leases. PostgreSQL requires

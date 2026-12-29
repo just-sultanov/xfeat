@@ -16,7 +16,7 @@ pub const ARGON2_ITERATIONS: u32 = 3;
 pub const ARGON2_PARALLELISM: u32 = 1;
 
 #[derive(Debug, Default)]
-struct PasswordStats {
+struct PasswordStatistics {
     active: AtomicUsize,
     max_active: AtomicUsize,
     dummy_verifications: AtomicUsize,
@@ -25,16 +25,16 @@ struct PasswordStats {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct PasswordStatsSnapshot {
+pub struct PasswordStatisticsSnapshot {
     pub max_concurrent: usize,
     pub dummy_verifications: usize,
     pub hash_operations: usize,
     pub verify_operations: usize,
 }
 
-impl PasswordStats {
-    fn snapshot(&self) -> PasswordStatsSnapshot {
-        PasswordStatsSnapshot {
+impl PasswordStatistics {
+    fn snapshot(&self) -> PasswordStatisticsSnapshot {
+        PasswordStatisticsSnapshot {
             max_concurrent: self.max_active.load(Ordering::Relaxed),
             dummy_verifications: self.dummy_verifications.load(Ordering::Relaxed),
             hash_operations: self.hash_operations.load(Ordering::Relaxed),
@@ -46,10 +46,10 @@ impl PasswordStats {
 /// Bounded Argon2id worker pool. Each operation holds one semaphore permit
 /// and runs on the blocking pool; a dummy hash is verified for unknown logins.
 pub struct PasswordHasher {
-    params: Params,
+    parameters: Params,
     semaphore: Arc<Semaphore>,
     dummy_hash: String,
-    stats: Arc<PasswordStats>,
+    statistics: Arc<PasswordStatistics>,
 }
 
 impl std::fmt::Debug for PasswordHasher {
@@ -66,30 +66,30 @@ impl std::fmt::Debug for PasswordHasher {
 
 impl PasswordHasher {
     pub fn new(max_concurrent: usize) -> Result<Self, AuthError> {
-        let params = Params::new(
+        let parameters = Params::new(
             ARGON2_MEMORY_KIB,
             ARGON2_ITERATIONS,
             ARGON2_PARALLELISM,
             None,
         )
-        .map_err(|error| AuthError::internal(format!("invalid Argon2 params: {error}")))?;
+        .map_err(|error| AuthError::internal(format!("invalid Argon2 parameters: {error}")))?;
         let dummy_salt = SaltString::encode_b64(&random_bytes(16)?)
             .map_err(|error| AuthError::internal(error.to_string()))?;
-        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
+        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters.clone());
         let dummy_hash = argon
             .hash_password(b"xfeat-dummy-verification-password", &dummy_salt)
             .map_err(|error| AuthError::internal(error.to_string()))?
             .to_string();
         Ok(Self {
-            params,
+            parameters,
             semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
             dummy_hash,
-            stats: Arc::new(PasswordStats::default()),
+            statistics: Arc::new(PasswordStatistics::default()),
         })
     }
 
-    pub fn stats(&self) -> PasswordStatsSnapshot {
-        self.stats.snapshot()
+    pub fn statistics(&self) -> PasswordStatisticsSnapshot {
+        self.statistics.snapshot()
     }
 
     async fn with_permit<T, F>(&self, operation: F) -> Result<T, AuthError>
@@ -103,12 +103,14 @@ impl PasswordHasher {
             .acquire_owned()
             .await
             .map_err(|error| AuthError::internal(error.to_string()))?;
-        let active = self.stats.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.stats.max_active.fetch_max(active, Ordering::SeqCst);
-        let stats = Arc::clone(&self.stats);
+        let active = self.statistics.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.statistics
+            .max_active
+            .fetch_max(active, Ordering::SeqCst);
+        let statistics = Arc::clone(&self.statistics);
         let result = tokio::task::spawn_blocking(move || {
             let result = operation();
-            stats.active.fetch_sub(1, Ordering::SeqCst);
+            statistics.active.fetch_sub(1, Ordering::SeqCst);
             result
         })
         .await;
@@ -123,13 +125,15 @@ impl PasswordHasher {
         if password.is_empty() {
             return Err(AuthError::validation("password must not be empty"));
         }
-        let params = self.params.clone();
-        self.stats.hash_operations.fetch_add(1, Ordering::Relaxed);
+        let parameters = self.parameters.clone();
+        self.statistics
+            .hash_operations
+            .fetch_add(1, Ordering::Relaxed);
         self.with_permit(move || {
             let salt_bytes = random_bytes(16)?;
             let salt = SaltString::encode_b64(&salt_bytes)
                 .map_err(|error| AuthError::internal(error.to_string()))?;
-            let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters);
             let hash = argon
                 .hash_password(password.as_bytes(), &salt)
                 .map_err(|error| AuthError::internal(error.to_string()))?;
@@ -143,19 +147,21 @@ impl PasswordHasher {
         password: String,
         password_hash: String,
     ) -> Result<bool, AuthError> {
-        let params = self.params.clone();
-        self.stats.verify_operations.fetch_add(1, Ordering::Relaxed);
+        let parameters = self.parameters.clone();
+        self.statistics
+            .verify_operations
+            .fetch_add(1, Ordering::Relaxed);
         self.with_permit(move || {
             let parsed = PasswordHash::new(&password_hash)
                 .map_err(|error| AuthError::internal(error.to_string()))?;
-            let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+            let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters);
             Ok(argon.verify_password(password.as_bytes(), &parsed).is_ok())
         })
         .await
     }
 
     pub async fn verify_dummy(&self, password: String) -> Result<(), AuthError> {
-        self.stats
+        self.statistics
             .dummy_verifications
             .fetch_add(1, Ordering::Relaxed);
         let dummy_hash = self.dummy_hash.clone();
@@ -169,7 +175,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn argon2id_hash_verifies_and_uses_minimum_params() -> Result<(), AuthError> {
+    async fn argon2id_hash_verifies_and_uses_minimum_parameters() -> Result<(), AuthError> {
         let hasher = PasswordHasher::new(1)?;
         let hash = hasher
             .hash_password("correct horse battery staple".to_string())
@@ -186,7 +192,7 @@ mod tests {
                 .await?
         );
         hasher.verify_dummy("unknown".to_string()).await?;
-        assert_eq!(hasher.stats().dummy_verifications, 1);
+        assert_eq!(hasher.statistics().dummy_verifications, 1);
         Ok(())
     }
 }

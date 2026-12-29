@@ -33,8 +33,8 @@ actions!(
     ]
 );
 
-pub(crate) fn bind_text_input_keys(cx: &mut App) {
-    cx.bind_keys([
+pub(crate) fn bind_text_input_keys(ctx: &mut App) {
+    ctx.bind_keys([
         gpui::KeyBinding::new("backspace", Backspace, None),
         gpui::KeyBinding::new("delete", Delete, None),
         gpui::KeyBinding::new("left", Left, None),
@@ -54,7 +54,7 @@ pub(crate) fn bind_text_input_keys(cx: &mut App) {
     // `EntityInputHandler::paste`; a GPUI binding would prevent it and the
     // synchronous clipboard read returns None in the browser.
     #[cfg(not(target_family = "wasm"))]
-    cx.bind_keys([
+    ctx.bind_keys([
         gpui::KeyBinding::new("cmd-v", Paste, None),
         gpui::KeyBinding::new("ctrl-v", Paste, None),
     ]);
@@ -93,83 +93,83 @@ impl SpikeTextInput {
         &self.content
     }
 
-    fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
+    fn left(&mut self, _: &Left, window: &mut Window, ctx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.move_to(self.previous_boundary(self.cursor_offset()), window, cx);
+            self.move_to(self.previous_boundary(self.cursor_offset()), window, ctx);
         } else {
-            self.move_to(self.selected_range.start, window, cx);
+            self.move_to(self.selected_range.start, window, ctx);
         }
     }
 
-    fn right(&mut self, _: &Right, window: &mut Window, cx: &mut Context<Self>) {
+    fn right(&mut self, _: &Right, window: &mut Window, ctx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
-            self.move_to(self.next_boundary(self.selected_range.end), window, cx);
+            self.move_to(self.next_boundary(self.selected_range.end), window, ctx);
         } else {
-            self.move_to(self.selected_range.end, window, cx);
+            self.move_to(self.selected_range.end, window, ctx);
         }
     }
 
-    fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.previous_boundary(self.cursor_offset()), window, cx);
+    fn select_left(&mut self, _: &SelectLeft, window: &mut Window, ctx: &mut Context<Self>) {
+        self.select_to(self.previous_boundary(self.cursor_offset()), window, ctx);
     }
 
-    fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_to(self.next_boundary(self.cursor_offset()), window, cx);
+    fn select_right(&mut self, _: &SelectRight, window: &mut Window, ctx: &mut Context<Self>) {
+        self.select_to(self.next_boundary(self.cursor_offset()), window, ctx);
     }
 
-    fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, window, cx);
-        self.select_to(self.content.len(), window, cx);
+    fn select_all(&mut self, _: &SelectAll, window: &mut Window, ctx: &mut Context<Self>) {
+        self.move_to(0, window, ctx);
+        self.select_to(self.content.len(), window, ctx);
     }
 
-    fn home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, window, cx);
+    fn home(&mut self, _: &Home, window: &mut Window, ctx: &mut Context<Self>) {
+        self.move_to(0, window, ctx);
     }
 
-    fn end(&mut self, _: &End, window: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.content.len(), window, cx);
+    fn end(&mut self, _: &End, window: &mut Window, ctx: &mut Context<Self>) {
+        self.move_to(self.content.len(), window, ctx);
     }
 
-    fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+    fn backspace(&mut self, _: &Backspace, window: &mut Window, ctx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
             if self.cursor_offset() == prev {
                 window.play_system_bell();
                 return;
             }
-            self.select_to(prev, window, cx);
+            self.select_to(prev, window, ctx);
         }
-        self.replace_text_in_range(None, "", window, cx);
+        self.replace_text_in_range(None, "", window, ctx);
     }
 
-    fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete(&mut self, _: &Delete, window: &mut Window, ctx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             let next = self.next_boundary(self.cursor_offset());
             if self.cursor_offset() == next {
                 window.play_system_bell();
                 return;
             }
-            self.select_to(next, window, cx);
+            self.select_to(next, window, ctx);
         }
-        self.replace_text_in_range(None, "", window, cx);
+        self.replace_text_in_range(None, "", window, ctx);
     }
 
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) {
         self.is_selecting = true;
         window.request_virtual_keyboard();
         if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            self.select_to(self.index_for_mouse_position(event.position), window, ctx);
         } else {
-            self.move_to(self.index_for_mouse_position(event.position), window, cx);
+            self.move_to(self.index_for_mouse_position(event.position), window, ctx);
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _ctx: &mut Context<Self>) {
         self.is_selecting = false;
     }
 
@@ -177,41 +177,41 @@ impl SpikeTextInput {
         &mut self,
         event: &MouseMoveEvent,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), window, cx);
+            self.select_to(self.index_for_mouse_position(event.position), window, ctx);
         }
     }
 
-    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+    fn paste(&mut self, _: &Paste, window: &mut Window, ctx: &mut Context<Self>) {
+        if let Some(text) = ctx.read_from_clipboard().and_then(|item| item.text()) {
+            self.replace_text_in_range(None, &text.replace('\n', " "), window, ctx);
         }
     }
 
-    fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+    fn copy(&mut self, _: &Copy, _window: &mut Window, ctx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
+            ctx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
         }
     }
 
-    fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+    fn cut(&mut self, _: &Cut, window: &mut Window, ctx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(
+            ctx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
-            self.replace_text_in_range(None, "", window, cx);
+            self.replace_text_in_range(None, "", window, ctx);
         }
     }
 
-    fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+    fn move_to(&mut self, offset: usize, window: &Window, ctx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
+        ctx.notify();
     }
 
     fn cursor_offset(&self) -> usize {
@@ -239,7 +239,7 @@ impl SpikeTextInput {
         line.closest_index_for_x(position.x - bounds.left())
     }
 
-    fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+    fn select_to(&mut self, offset: usize, window: &Window, ctx: &mut Context<Self>) {
         if self.selection_reversed {
             self.selected_range.start = offset;
         } else {
@@ -250,7 +250,7 @@ impl SpikeTextInput {
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
         window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
+        ctx.notify();
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -291,18 +291,18 @@ impl SpikeTextInput {
         self.content
             .grapheme_indices(true)
             .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
+            .find_map(|(index, _)| (index < offset).then_some(index))
             .unwrap_or(0)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
         self.content
             .grapheme_indices(true)
-            .find_map(|(idx, _)| (idx > offset).then_some(idx))
+            .find_map(|(index, _)| (index > offset).then_some(index))
             .unwrap_or(self.content.len())
     }
 
-    fn reset(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn reset(&mut self, window: &Window, ctx: &mut Context<Self>) {
         self.content = "".into();
         self.selected_range = 0..0;
         self.selection_reversed = false;
@@ -312,7 +312,7 @@ impl SpikeTextInput {
         self.is_selecting = false;
         self.change_count = self.change_count.wrapping_add(1);
         window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
+        ctx.notify();
     }
 }
 
@@ -322,7 +322,7 @@ impl EntityInputHandler for SpikeTextInput {
         range_utf16: Range<usize>,
         actual_range: &mut Option<Range<usize>>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _ctx: &mut Context<Self>,
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
@@ -333,7 +333,7 @@ impl EntityInputHandler for SpikeTextInput {
         &mut self,
         _ignore_disabled_input: bool,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _ctx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         Some(UTF16Selection {
             range: self.range_to_utf16(&self.selected_range),
@@ -345,18 +345,18 @@ impl EntityInputHandler for SpikeTextInput {
         &mut self,
         range_utf16: Range<usize>,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
-        cx.notify();
+        ctx.notify();
     }
 
     fn text_length_utf16(
         &mut self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _ctx: &mut Context<Self>,
     ) -> Option<usize> {
         Some(self.content.encode_utf16().count())
     }
@@ -364,17 +364,17 @@ impl EntityInputHandler for SpikeTextInput {
     fn marked_text_range(
         &self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _ctx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
         self.marked_range
             .as_ref()
             .map(|range| self.range_to_utf16(range))
     }
 
-    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn unmark_text(&mut self, window: &mut Window, ctx: &mut Context<Self>) {
         self.marked_range = None;
         window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
+        ctx.notify();
     }
 
     fn replace_text_in_range(
@@ -382,7 +382,7 @@ impl EntityInputHandler for SpikeTextInput {
         range_utf16: Option<Range<usize>>,
         new_text: &str,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) {
         let range = range_utf16
             .as_ref()
@@ -398,7 +398,7 @@ impl EntityInputHandler for SpikeTextInput {
         self.marked_range.take();
         self.change_count = self.change_count.wrapping_add(1);
         window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
+        ctx.notify();
     }
 
     fn replace_and_mark_text_in_range(
@@ -407,7 +407,7 @@ impl EntityInputHandler for SpikeTextInput {
         new_text: &str,
         new_selected_range_utf16: Option<Range<usize>>,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) {
         let range = range_utf16
             .as_ref()
@@ -436,7 +436,7 @@ impl EntityInputHandler for SpikeTextInput {
         self.selection_reversed = false;
         self.change_count = self.change_count.wrapping_add(1);
         window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
+        ctx.notify();
     }
 
     fn bounds_for_range(
@@ -444,7 +444,7 @@ impl EntityInputHandler for SpikeTextInput {
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _ctx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         if last_layout.text != self.content {
@@ -468,9 +468,9 @@ impl EntityInputHandler for SpikeTextInput {
         range_utf16: Range<usize>,
         bounds: Bounds<Pixels>,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        ctx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        self.bounds_for_range(range_utf16, bounds, window, cx)
+        self.bounds_for_range(range_utf16, bounds, window, ctx)
             .into_iter()
             .collect()
     }
@@ -479,7 +479,7 @@ impl EntityInputHandler for SpikeTextInput {
         &mut self,
         point: Point<Pixels>,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _ctx: &mut Context<Self>,
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
@@ -493,7 +493,7 @@ impl EntityInputHandler for SpikeTextInput {
     fn text_input_configuration(
         &mut self,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        _ctx: &mut Context<Self>,
     ) -> gpui::TextInputConfiguration {
         gpui::TextInputConfiguration {
             autocorrect: false,
@@ -530,12 +530,12 @@ impl Element for TextElement {
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         window: &mut Window,
-        cx: &mut App,
+        ctx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         style.size.height = window.line_height().into();
-        (window.request_layout(style, [], cx), ())
+        (window.request_layout(style, [], ctx), ())
     }
 
     fn prepaint(
@@ -545,9 +545,9 @@ impl Element for TextElement {
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
-        cx: &mut App,
+        ctx: &mut App,
     ) -> Self::PrepaintState {
-        let input = self.input.read(cx);
+        let input = self.input.read(ctx);
         let content = input.content.clone();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
@@ -644,13 +644,13 @@ impl Element for TextElement {
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
-        cx: &mut App,
+        ctx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
+        let focus_handle = self.input.read(ctx).focus_handle.clone();
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
+            ctx,
         );
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection);
@@ -662,7 +662,7 @@ impl Element for TextElement {
                 gpui::TextAlign::Left,
                 None,
                 window,
-                cx,
+                ctx,
             );
         }
 
@@ -673,7 +673,7 @@ impl Element for TextElement {
         }
 
         let line = prepaint.line.take();
-        self.input.update(cx, |input, _cx| {
+        self.input.update(ctx, |input, _ctx| {
             input.last_layout = line;
             input.last_bounds = Some(bounds);
         });
@@ -681,7 +681,7 @@ impl Element for TextElement {
 }
 
 impl Render for SpikeTextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, ctx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("spike-input")
             .role(gpui::Role::TextInput)
@@ -694,22 +694,22 @@ impl Render for SpikeTextInput {
             .focus(|style| style.border_2().border_color(rgb(0x2563eb)))
             .key_context("SpikeTextInput")
             .cursor(CursorStyle::IBeam)
-            .on_action(cx.listener(Self::backspace))
-            .on_action(cx.listener(Self::delete))
-            .on_action(cx.listener(Self::left))
-            .on_action(cx.listener(Self::right))
-            .on_action(cx.listener(Self::select_left))
-            .on_action(cx.listener(Self::select_right))
-            .on_action(cx.listener(Self::select_all))
-            .on_action(cx.listener(Self::home))
-            .on_action(cx.listener(Self::end))
-            .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::cut))
-            .on_action(cx.listener(Self::copy))
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_action(ctx.listener(Self::backspace))
+            .on_action(ctx.listener(Self::delete))
+            .on_action(ctx.listener(Self::left))
+            .on_action(ctx.listener(Self::right))
+            .on_action(ctx.listener(Self::select_left))
+            .on_action(ctx.listener(Self::select_right))
+            .on_action(ctx.listener(Self::select_all))
+            .on_action(ctx.listener(Self::home))
+            .on_action(ctx.listener(Self::end))
+            .on_action(ctx.listener(Self::paste))
+            .on_action(ctx.listener(Self::cut))
+            .on_action(ctx.listener(Self::copy))
+            .on_mouse_down(MouseButton::Left, ctx.listener(Self::on_mouse_down))
+            .on_mouse_up(MouseButton::Left, ctx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, ctx.listener(Self::on_mouse_up))
+            .on_mouse_move(ctx.listener(Self::on_mouse_move))
             .w_full()
             .h(px(38.))
             .border_1()
@@ -718,13 +718,9 @@ impl Render for SpikeTextInput {
             .bg(white())
             .line_height(px(30.))
             .text_size(px(18.))
-            .child(
-                div()
-                    .h(px(30.))
-                    .w_full()
-                    .p(px(4.))
-                    .child(TextElement { input: cx.entity() }),
-            )
+            .child(div().h(px(30.)).w_full().p(px(4.)).child(TextElement {
+                input: ctx.entity(),
+            }))
     }
 }
 
@@ -735,7 +731,7 @@ impl Focusable for SpikeTextInput {
 }
 
 impl SpikeTextInput {
-    pub(crate) fn reset_from_parent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset(window, cx);
+    pub(crate) fn reset_from_parent(&mut self, window: &mut Window, ctx: &mut Context<Self>) {
+        self.reset(window, ctx);
     }
 }

@@ -335,11 +335,11 @@ pub enum IdempotentDomainOutcome {
     Committed {
         tx_id: i64,
         status: u16,
-        body_json: String,
+        response_body: String,
     },
     Replayed {
         status: u16,
-        body_json: String,
+        response_body: String,
     },
     Conflict409,
 }
@@ -376,7 +376,7 @@ pub fn build_domain_idempotency_request(
     result_entity_type: impl Into<String>,
     result_entity_id: Uuid,
     response_status: u16,
-    response_body_json: impl Into<String>,
+    response_body: impl Into<String>,
     expires_at: DateTime<Utc>,
 ) -> IdempotencyRequest {
     IdempotencyRequest {
@@ -388,7 +388,7 @@ pub fn build_domain_idempotency_request(
         result_entity_type: result_entity_type.into(),
         result_entity_id,
         response_status: i32::from(response_status),
-        response_body_json: response_body_json.into(),
+        response_body: response_body.into(),
         expires_at,
     }
 }
@@ -415,18 +415,18 @@ pub async fn execute_domain_idempotent(
         DomainMutationOutcome::Committed {
             tx_id,
             response_status,
-            response_body_json,
+            response_body,
         } => Ok(IdempotentDomainOutcome::Committed {
             tx_id,
             status: u16::try_from(response_status).unwrap_or(500),
-            body_json: response_body_json,
+            response_body,
         }),
         DomainMutationOutcome::Replayed {
             response_status,
-            response_body_json,
+            response_body,
         } => Ok(IdempotentDomainOutcome::Replayed {
             status: u16::try_from(response_status).unwrap_or(500),
-            body_json: response_body_json,
+            response_body,
         }),
         DomainMutationOutcome::Conflict409 => Ok(IdempotentDomainOutcome::Conflict409),
     }

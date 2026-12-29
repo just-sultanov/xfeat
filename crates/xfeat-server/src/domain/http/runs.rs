@@ -19,10 +19,10 @@ use super::agents_tasks::{fetch_agent, fetch_task, require_can_write_project};
 use super::projects::fetch_project;
 use super::{
     audit_ip_hmac, execute_domain_mutation_http, find_record_organization, json_response,
-    load_context_snapshot, load_org_snapshot, map_policy_error, map_xtdb_error,
+    load_context_snapshot, load_organization_snapshot, map_policy_error, map_xtdb_error,
     optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
     parse_json_or_null, parse_json_text, parse_optional_i64_text, parse_optional_uuid_text,
-    parse_uuid_text, policy_floor, row_i64, row_opt_text, row_text, sandbox_policy_from_json,
+    parse_sandbox_policy, parse_uuid_text, policy_floor, row_i64, row_opt_text, row_text,
     sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
@@ -39,7 +39,7 @@ pub(super) struct RunView {
     pub(super) triggered_by_organization_member_id: Uuid,
     pub(super) assigned_node_id: Option<Uuid>,
     pub(super) selected_sandbox_runtime: Option<String>,
-    pub(super) effective_node_selector_json: Value,
+    pub(super) effective_node_selector: Value,
     pub(super) execution_mode: String,
     pub(super) replay_of_run_id: Option<Uuid>,
     pub(super) replay_mode: Option<String>,
@@ -72,7 +72,7 @@ const RUN_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(triggered_by_organization_member_id AS VARCHAR) AS triggered_by_organization_member_id, \
     CAST(assigned_node_id AS VARCHAR) AS assigned_node_id, \
     CAST(selected_sandbox_runtime AS VARCHAR) AS selected_sandbox_runtime, \
-    CAST(effective_node_selector_json AS VARCHAR) AS effective_node_selector_json, \
+    CAST(effective_node_selector AS VARCHAR) AS effective_node_selector, \
     CAST(execution_mode AS VARCHAR) AS execution_mode, \
     CAST(replay_of_run_id AS VARCHAR) AS replay_of_run_id, \
     CAST(replay_mode AS VARCHAR) AS replay_mode, \
@@ -121,9 +121,9 @@ fn run_from_row(row: &tokio_postgres::Row) -> Result<RunView, AuthError> {
             "assigned_node_id",
         )?,
         selected_sandbox_runtime: row_opt_text(row, "selected_sandbox_runtime")?,
-        effective_node_selector_json: parse_json_text(
-            &row_text(row, "effective_node_selector_json")?,
-            "effective_node_selector_json",
+        effective_node_selector: parse_json_text(
+            &row_text(row, "effective_node_selector")?,
+            "effective_node_selector",
         )?,
         execution_mode: row_text(row, "execution_mode")?,
         replay_of_run_id: parse_optional_uuid_text(
@@ -200,7 +200,8 @@ pub(super) async fn create_task_run(
     else {
         return Err(AuthError::not_found("task not found"));
     };
-    let (ctx, summary) = load_org_snapshot(&service, identity.user_id, organization_id).await?;
+    let (ctx, summary) =
+        load_organization_snapshot(&service, identity.user_id, organization_id).await?;
     let Some(task) = fetch_task(&client, task_id).await? else {
         return Err(AuthError::not_found("task not found"));
     };
@@ -244,10 +245,9 @@ pub(super) async fn create_task_run(
             "runs cannot start in an archived project",
         ));
     }
-    let parent_floor = policy_floor(&summary.parent_policy_floor_json)?;
-    let organization_policy = organization_sandbox_policy(&summary.policy_json)?;
-    let project_policy =
-        sandbox_policy_from_json(&project.sandbox_policy_json, "project sandbox_policy_json")?;
+    let parent_floor = policy_floor(&summary.parent_policy_floor)?;
+    let organization_policy = organization_sandbox_policy(&summary.policy)?;
+    let project_policy = parse_sandbox_policy(&project.sandbox_policy, "project sandbox_policy")?;
     let parent_layer = NodeSelector::from_sandbox_policy(&parent_floor, false);
     let organization_layer = NodeSelector::from_sandbox_policy(
         &organization_policy,
@@ -257,19 +257,15 @@ pub(super) async fn create_task_run(
     );
     let project_layer =
         NodeSelector::from_sandbox_policy(&project_policy, project.require_attested_sandbox);
-    let mut agent_layer: NodeSelector = serde_json::from_value(agent.node_selector_json.clone())
-        .map_err(|error| {
-            AuthError::validation(format!("invalid agent node_selector_json: {error}"))
-        })?;
+    let mut agent_layer: NodeSelector = serde_json::from_value(agent.node_selector.clone())
+        .map_err(|error| AuthError::validation(format!("invalid agent node_selector: {error}")))?;
     let agent_kind: xfeat_core::AgentRuntimeKind = agent
         .agent_runtime_kind
         .parse()
         .map_err(|error: xfeat_core::AppError| map_policy_error(error))?;
     agent_layer.agent_runtime_kind = Some(agent_kind);
-    let mut task_layer: NodeSelector = serde_json::from_value(task.node_selector_json.clone())
-        .map_err(|error| {
-            AuthError::validation(format!("invalid task node_selector_json: {error}"))
-        })?;
+    let mut task_layer: NodeSelector = serde_json::from_value(task.node_selector.clone())
+        .map_err(|error| AuthError::validation(format!("invalid task node_selector: {error}")))?;
     if task_layer.priority.is_none() {
         task_layer.priority = Some(task.priority);
     }
@@ -281,7 +277,7 @@ pub(super) async fn create_task_run(
         task_layer,
     ])
     .map_err(map_policy_error)?;
-    let effective_json = serde_json::to_value(&effective)?;
+    let effective_selector = serde_json::to_value(&effective)?;
     let run_id = Uuid::now_v7();
     let view = RunView {
         id: run_id,
@@ -292,7 +288,7 @@ pub(super) async fn create_task_run(
         triggered_by_organization_member_id: ctx.organization_member_id.as_uuid(),
         assigned_node_id: None,
         selected_sandbox_runtime: None,
-        effective_node_selector_json: effective_json.clone(),
+        effective_node_selector: effective_selector.clone(),
         execution_mode: execution_mode.clone(),
         replay_of_run_id: None,
         replay_mode: None,
@@ -316,7 +312,7 @@ pub(super) async fn create_task_run(
     let domain_sql = format!(
         "INSERT INTO runs RECORDS {{ _id: {}, organization_id: {}, project_id: {}, task_id: {}, \
          agent_id: {}, triggered_by_organization_member_id: {}, assigned_node_id: NULL, \
-         selected_sandbox_runtime: NULL, effective_node_selector_json: {}, \
+         selected_sandbox_runtime: NULL, effective_node_selector: {}, \
          execution_mode: {}, replay_of_run_id: NULL, replay_mode: NULL, source_erased: false, \
          status: 'queued', fencing_token: 0::BIGINT, snapshot_system_time: NULL, \
          snapshot_valid_time: NULL, snapshot_tx_id: NULL, context_manifest_id: NULL, \
@@ -330,7 +326,7 @@ pub(super) async fn create_task_run(
         uuid_literal(task_id),
         uuid_literal(agent_id),
         uuid_literal(ctx.organization_member_id.as_uuid()),
-        sql_literal(&serde_json::to_string(&effective_json)?),
+        sql_literal(&serde_json::to_string(&effective_selector)?),
         sql_literal(&execution_mode),
     );
     let event_payload = json!({
@@ -461,7 +457,7 @@ pub(super) async fn list_runs(
         return Ok((StatusCode::OK, Json(RunListResponse { items })).into_response());
     }
     let organizations: Vec<OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_org_uuid(uuid)?]
+        vec![super::parse_organization_uuid(uuid)?]
     } else {
         list_user_organizations(&service.pools, &service.signer, identity.user_id)
             .await?
@@ -574,13 +570,13 @@ pub(super) async fn cancel_run(
     let response_body = serde_json::to_value(&updated)?;
     let transition_id = Uuid::now_v7();
     let transition_journal_id = format!("{run_id}:{transition_id}");
-    let response_json = response_body.to_string();
+    let response = response_body.to_string();
     let domain_sql = format!(
         "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = {} AND fencing_token = {}::BIGINT), 'run cancel conflict'; \
          UPDATE runs SET status = 'cancelled', fencing_token = {}::BIGINT WHERE _id = {}; \
          INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, \
          transition_id: {}, from_status: {}, to_status: 'cancelled', \
-         resulting_fencing_token: {}::BIGINT, response_json: {} }};",
+         resulting_fencing_token: {}::BIGINT, response: {} }};",
         uuid_literal(run_id),
         sql_literal(&current.status),
         current.fencing_token,
@@ -592,14 +588,14 @@ pub(super) async fn cancel_run(
         uuid_literal(transition_id),
         sql_literal(&current.status),
         resulting_fencing_token,
-        sql_literal(&response_json),
+        sql_literal(&response),
     );
     let events = vec![xfeat_xtdb::DomainEventInput::for_organization_member(
         "run",
         run_id,
         "run.cancelled",
         ctx.organization_member_id.as_uuid(),
-        response_json,
+        response,
     )];
     let audits = vec![xfeat_xtdb::AuditEventInput::allow(
         ctx.organization_member_id.as_uuid(),
@@ -688,7 +684,7 @@ pub(super) async fn replay_run(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     // Check RBAC early when the read model already knows the run, so a
-    // read-only auditor receives 403 even before any XTDB lookup.
+    // read-only organization_auditor receives 403 even before any XTDB lookup.
     if let Some((organization_id, project_id)) = crate::auth_context::resolve_run_organization(
         &service.pools,
         &service.signer,
@@ -751,7 +747,7 @@ pub(super) async fn replay_run(
         triggered_by_organization_member_id: ctx.organization_member_id.as_uuid(),
         assigned_node_id: None,
         selected_sandbox_runtime: None,
-        effective_node_selector_json: source.effective_node_selector_json.clone(),
+        effective_node_selector: source.effective_node_selector.clone(),
         execution_mode: execution_mode.clone(),
         replay_of_run_id: Some(run_id),
         replay_mode: Some(replay_mode.clone()),
@@ -773,16 +769,14 @@ pub(super) async fn replay_run(
     };
     let response_body = serde_json::to_value(&view)?;
     let domain_sql = format!(
-        "INSERT INTO runs RECORDS {{ _id: {}, organization_id: {}, project_id: {}, task_id: {},          agent_id: {}, triggered_by_organization_member_id: {}, assigned_node_id: NULL,          selected_sandbox_runtime: NULL, effective_node_selector_json: {},          execution_mode: {}, replay_of_run_id: {}, replay_mode: {}, source_erased: false,          status: 'queued', fencing_token: 0::BIGINT, snapshot_system_time: NULL,          snapshot_valid_time: NULL, snapshot_tx_id: NULL, context_manifest_id: NULL,          pty_recording_s3_key: NULL, pty_recording_sha256: NULL,          pty_recording_size_bytes: NULL, workspace_snapshot_s3_key: NULL,          workspace_snapshot_sha256: NULL, workspace_snapshot_size_bytes: NULL,          exit_code: NULL, error_summary: NULL }};",
+        "INSERT INTO runs RECORDS {{ _id: {}, organization_id: {}, project_id: {}, task_id: {},          agent_id: {}, triggered_by_organization_member_id: {}, assigned_node_id: NULL,          selected_sandbox_runtime: NULL, effective_node_selector: {},          execution_mode: {}, replay_of_run_id: {}, replay_mode: {}, source_erased: false,          status: 'queued', fencing_token: 0::BIGINT, snapshot_system_time: NULL,          snapshot_valid_time: NULL, snapshot_tx_id: NULL, context_manifest_id: NULL,          pty_recording_s3_key: NULL, pty_recording_sha256: NULL,          pty_recording_size_bytes: NULL, workspace_snapshot_s3_key: NULL,          workspace_snapshot_sha256: NULL, workspace_snapshot_size_bytes: NULL,          exit_code: NULL, error_summary: NULL }};",
         uuid_literal(new_run_id),
         uuid_literal(organization_id.as_uuid()),
         uuid_literal(source.project_id),
         uuid_literal(source.task_id),
         uuid_literal(source.agent_id),
         uuid_literal(ctx.organization_member_id.as_uuid()),
-        sql_literal(&serde_json::to_string(
-            &source.effective_node_selector_json
-        )?),
+        sql_literal(&serde_json::to_string(&source.effective_node_selector)?),
         sql_literal(&execution_mode),
         uuid_literal(run_id),
         sql_literal(&replay_mode),
@@ -841,7 +835,7 @@ pub(super) struct ContextManifestView {
     snapshot_tx_id: Option<i64>,
     task_version: i64,
     agent_profile_version: i64,
-    skill_bundles_pinned_json: Value,
+    skill_bundles_pinned: Value,
     skills_lock_sha256: Option<String>,
     agent_config_snapshot_s3_key: Option<String>,
     agent_config_sha256: Option<String>,
@@ -850,11 +844,11 @@ pub(super) struct ContextManifestView {
     sandbox_attestation_status: String,
     effective_sandbox_policy_s3_key: Option<String>,
     sandbox_policy_sha256: Option<String>,
-    workspace_repositories_json: Value,
+    workspace_repositories: Value,
     sandbox_image_digest: Option<String>,
-    memory_refs_json: Value,
+    memory_references: Value,
     secret_ids_bound: Value,
-    secret_names_bound: Option<String>,
+    secret_names_bound: Value,
     prompt_bundle_s3_key: Option<String>,
     prompt_bundle_sha256: Option<String>,
     prompt_bundle_size_bytes: Option<i64>,
@@ -868,7 +862,7 @@ const MANIFEST_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(snapshot_valid_time AS VARCHAR) AS snapshot_valid_time, \
     CAST(task_version AS BIGINT) AS task_version, \
     CAST(agent_profile_version AS BIGINT) AS agent_profile_version, \
-    CAST(skill_bundles_pinned_json AS VARCHAR) AS skill_bundles_pinned_json, \
+    CAST(skill_bundles_pinned AS VARCHAR) AS skill_bundles_pinned, \
     CAST(skills_lock_sha256 AS VARCHAR) AS skills_lock_sha256, \
     CAST(agent_config_snapshot_s3_key AS VARCHAR) AS agent_config_snapshot_s3_key, \
     CAST(agent_config_sha256 AS VARCHAR) AS agent_config_sha256, \
@@ -877,9 +871,9 @@ const MANIFEST_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(sandbox_attestation_status AS VARCHAR) AS sandbox_attestation_status, \
     CAST(effective_sandbox_policy_s3_key AS VARCHAR) AS effective_sandbox_policy_s3_key, \
     CAST(sandbox_policy_sha256 AS VARCHAR) AS sandbox_policy_sha256, \
-    CAST(workspace_repositories_json AS VARCHAR) AS workspace_repositories_json, \
+    CAST(workspace_repositories AS VARCHAR) AS workspace_repositories, \
     CAST(sandbox_image_digest AS VARCHAR) AS sandbox_image_digest, \
-    CAST(memory_refs_json AS VARCHAR) AS memory_refs_json, \
+    CAST(memory_references AS VARCHAR) AS memory_references, \
     CAST(secret_ids_bound AS VARCHAR) AS secret_ids_bound, \
     CAST(secret_names_bound AS VARCHAR) AS secret_names_bound, \
     CAST(prompt_bundle_s3_key AS VARCHAR) AS prompt_bundle_s3_key, \
@@ -940,9 +934,9 @@ pub(super) async fn get_run_manifest(
         snapshot_tx_id,
         task_version: row_i64(row, "task_version")?,
         agent_profile_version: row_i64(row, "agent_profile_version")?,
-        skill_bundles_pinned_json: parse_json_or_null(
-            row_opt_text(row, "skill_bundles_pinned_json")?,
-            "skill_bundles_pinned_json",
+        skill_bundles_pinned: parse_json_or_null(
+            row_opt_text(row, "skill_bundles_pinned")?,
+            "skill_bundles_pinned",
         )?,
         skills_lock_sha256: row_opt_text(row, "skills_lock_sha256")?,
         agent_config_snapshot_s3_key: row_opt_text(row, "agent_config_snapshot_s3_key")?,
@@ -952,20 +946,23 @@ pub(super) async fn get_run_manifest(
         sandbox_attestation_status: row_text(row, "sandbox_attestation_status")?,
         effective_sandbox_policy_s3_key: row_opt_text(row, "effective_sandbox_policy_s3_key")?,
         sandbox_policy_sha256: row_opt_text(row, "sandbox_policy_sha256")?,
-        workspace_repositories_json: parse_json_or_null(
-            row_opt_text(row, "workspace_repositories_json")?,
-            "workspace_repositories_json",
+        workspace_repositories: parse_json_or_null(
+            row_opt_text(row, "workspace_repositories")?,
+            "workspace_repositories",
         )?,
         sandbox_image_digest: row_opt_text(row, "sandbox_image_digest")?,
-        memory_refs_json: parse_json_or_null(
-            row_opt_text(row, "memory_refs_json")?,
-            "memory_refs_json",
+        memory_references: parse_json_or_null(
+            row_opt_text(row, "memory_references")?,
+            "memory_references",
         )?,
         secret_ids_bound: parse_json_or_null(
             row_opt_text(row, "secret_ids_bound")?,
             "secret_ids_bound",
         )?,
-        secret_names_bound: row_opt_text(row, "secret_names_bound")?,
+        secret_names_bound: parse_json_or_null(
+            row_opt_text(row, "secret_names_bound")?,
+            "secret_names_bound",
+        )?,
         prompt_bundle_s3_key: row_opt_text(row, "prompt_bundle_s3_key")?,
         prompt_bundle_sha256: row_opt_text(row, "prompt_bundle_sha256")?,
         prompt_bundle_size_bytes,
@@ -984,7 +981,7 @@ pub(super) struct AuditEventView {
     resource_id: Option<Uuid>,
     decision: String,
     client_ip_hmac: String,
-    metadata_json: Value,
+    metadata: Value,
     recorded_system_from: Option<String>,
 }
 
@@ -1015,7 +1012,7 @@ pub(super) async fn list_audit_events(
     let identity = service.auth.authenticate_any(&headers).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
     let organizations: Vec<OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_org_uuid(uuid)?]
+        vec![super::parse_organization_uuid(uuid)?]
     } else {
         list_user_organizations(&service.pools, &service.signer, identity.user_id)
             .await?
@@ -1026,17 +1023,19 @@ pub(super) async fn list_audit_events(
     let mut items = Vec::new();
     let mut saw_requested = query.organization_id.is_none();
     for organization_id in organizations {
-        let Ok((ctx, _)) = load_org_snapshot(&service, identity.user_id, organization_id).await
+        let Ok((ctx, _)) =
+            load_organization_snapshot(&service, identity.user_id, organization_id).await
         else {
             continue;
         };
-        let allowed = ctx.organization_role == crate::auth_context::OrganizationRole::Auditor
+        let allowed = ctx.organization_role
+            == crate::auth_context::OrganizationRole::OrganizationAuditor
             || ctx.organization_role.is_admin_or_owner();
         if !allowed {
             if query.organization_id.is_some() {
                 return Err(AuthError::forbidden(
                     "AUDIT_ACCESS_DENIED",
-                    "auditor or organization_admin+ role is required to read audit events",
+                    "organization_auditor or organization_admin+ role is required to read audit events",
                 ));
             }
             continue;
@@ -1049,7 +1048,7 @@ pub(super) async fn list_audit_events(
              CAST(action AS VARCHAR) AS action, CAST(resource_type AS VARCHAR) AS resource_type, \
              CAST(resource_id AS VARCHAR) AS resource_id, CAST(decision AS VARCHAR) AS decision, \
              CAST(client_ip_hmac AS VARCHAR) AS client_ip_hmac, \
-             CAST(metadata_json AS VARCHAR) AS metadata_json, \
+             CAST(metadata AS VARCHAR) AS metadata, \
              CAST(_system_from AS VARCHAR) AS recorded_system_from \
              FROM audit_events WHERE organization_id = {}",
             uuid_literal(organization_id.as_uuid())
@@ -1087,10 +1086,7 @@ pub(super) async fn list_audit_events(
                 )?,
                 decision: row_text(&row, "decision")?,
                 client_ip_hmac: row_text(&row, "client_ip_hmac")?,
-                metadata_json: parse_json_or_null(
-                    row_opt_text(&row, "metadata_json")?,
-                    "metadata_json",
-                )?,
+                metadata: parse_json_or_null(row_opt_text(&row, "metadata")?, "metadata")?,
                 recorded_system_from: row_opt_text(&row, "recorded_system_from")?,
             });
         }
@@ -1098,7 +1094,7 @@ pub(super) async fn list_audit_events(
     if !saw_requested {
         return Err(AuthError::forbidden(
             "AUDIT_ACCESS_DENIED",
-            "auditor or organization_admin+ role is required to read audit events",
+            "organization_auditor or organization_admin+ role is required to read audit events",
         ));
     }
     Ok((StatusCode::OK, Json(AuditEventListResponse { items })).into_response())

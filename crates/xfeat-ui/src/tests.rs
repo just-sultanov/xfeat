@@ -29,72 +29,72 @@ fn model_transitions_cover_500_rows_and_keyboard_slots() {
 }
 
 #[gpui::test]
-fn shared_screen_keyboard_focus_a11y_and_clipboard(cx: &mut gpui::TestAppContext) {
-    let window = open_spike_window(cx);
-    let mut cx = gpui::VisualTestContext::from_window(window.into(), &*cx);
-    cx.update(|_, _| {});
-    cx.run_until_parked();
+fn shared_screen_keyboard_focus_a11y_and_clipboard(ctx: &mut gpui::TestAppContext) {
+    let window = open_spike_window(ctx);
+    let mut ctx = gpui::VisualTestContext::from_window(window.into(), &*ctx);
+    ctx.update(|_, _| {});
+    ctx.run_until_parked();
 
     let initial = current_snapshot();
     assert_eq!(initial.row_count, 500);
     assert_eq!(initial.focus, "list");
     assert_eq!(initial.selected_row, 0);
 
-    cx.simulate_keystrokes("tab");
+    ctx.simulate_keystrokes("tab");
     assert_eq!(current_snapshot().focus, "input");
 
-    cx.simulate_keystrokes("tab");
+    ctx.simulate_keystrokes("tab");
     assert_eq!(current_snapshot().focus, "reset_button");
 
-    cx.simulate_keystrokes("shift-tab");
+    ctx.simulate_keystrokes("shift-tab");
     assert_eq!(current_snapshot().focus, "input");
 
-    cx.simulate_keystrokes("escape");
+    ctx.simulate_keystrokes("escape");
     assert_eq!(current_snapshot().status, "escape: cleared activation");
 
-    cx.simulate_keystrokes("shift-tab");
+    ctx.simulate_keystrokes("shift-tab");
     assert_eq!(current_snapshot().focus, "list");
-    cx.simulate_keystrokes("down down enter");
+    ctx.simulate_keystrokes("down down enter");
     let activated = current_snapshot();
     assert_eq!(activated.selected_row, 2);
     assert_eq!(activated.activated_row, Some(2));
 
-    cx.simulate_keystrokes("escape");
+    ctx.simulate_keystrokes("escape");
     let cleared = current_snapshot();
     assert_eq!(cleared.activated_row, None);
     assert_eq!(cleared.selected_row, 0);
 
     let clipboard_text = "Привет, XFeat";
-    cx.update(|_, cx| {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string(clipboard_text.to_owned()));
+    ctx.update(|_, ctx| {
+        ctx.write_to_clipboard(gpui::ClipboardItem::new_string(clipboard_text.to_owned()));
     });
-    cx.simulate_keystrokes("tab");
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
+    ctx.simulate_keystrokes("tab");
+    ctx.update(|window, ctx| {
+        window.draw(ctx).clear(ctx);
     });
-    cx.update(|_, cx| {
-        let item = cx.read_from_clipboard();
+    ctx.update(|_, ctx| {
+        let item = ctx.read_from_clipboard();
         assert_eq!(
             item.and_then(|item| item.text()),
             Some(clipboard_text.to_owned())
         );
     });
-    cx.simulate_keystrokes("b");
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
+    ctx.simulate_keystrokes("b");
+    ctx.update(|window, ctx| {
+        window.draw(ctx).clear(ctx);
     });
     assert_eq!(current_snapshot().input_text, "b");
-    cx.simulate_keystrokes("cmd-v");
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
+    ctx.simulate_keystrokes("cmd-v");
+    ctx.update(|window, ctx| {
+        window.draw(ctx).clear(ctx);
     });
     assert_eq!(current_snapshot().input_text, format!("b{clipboard_text}"));
 
-    cx.simulate_accessibility_activation();
-    cx.update(|window, cx| {
-        window.draw(cx).clear(cx);
+    ctx.simulate_accessibility_activation();
+    ctx.update(|window, ctx| {
+        window.draw(ctx).clear(ctx);
     });
-    let tree = cx
+    let tree = ctx
         .update(|window, _| window.debug_a11y_tree_json())
         .unwrap_or_default();
     assert!(

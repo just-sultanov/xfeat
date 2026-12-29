@@ -701,12 +701,12 @@ mod tests {
     #[test]
     fn merges_four_layers_and_parses_reference_policy_json() {
         let parent = base_policy();
-        let project_json = r#"{
+        let project_policy_text = r#"{
             "isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},
             "network":{"default":"deny","egress_allowlist":["api.anthropic.com:443"]},
             "resources":{"cpu_cores":4,"memory_mb":4096,"pids_limit":256}
         }"#;
-        let parsed: Result<SandboxPolicy, _> = serde_json::from_str(project_json);
+        let parsed: Result<SandboxPolicy, _> = serde_json::from_str(project_policy_text);
         assert!(parsed.is_ok());
         if let Ok(project) = parsed {
             assert_eq!(project.version, 1);

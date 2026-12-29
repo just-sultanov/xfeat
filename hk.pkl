@@ -2,16 +2,22 @@
 ///
 /// `pre-commit` checks only staged files, autoformats Markdown/JSON, Rust and
 /// `mise.toml`, applies available safe fixes from the other builtins, restages
-/// them, and is fast enough to run on every commit.
+/// them, and is fast enough to run on every commit. `typos` also enforces the
+/// canonical domain names from `_typos.toml`.
+/// `check` runs the fast `typos` check for editor/LSP diagnostics and manual
+/// immediate feedback (`mise run hk:check` or `hk check --unstaged`).
 /// `pre-push` runs the full `mise run lint`, including a scan of the history,
 /// so a secret that a later commit removes is still caught before it leaves the
 /// machine.
-amends "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Config.pkl"
-import "package://github.com/jdx/hk/releases/download/v2.13.0/hk@2.13.0#/Builtins.pkl"
+amends "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Config.pkl"
+import "package://github.com/jdx/hk/releases/download/v2.19.0/hk@2.19.0#/Builtins.pkl"
 
-min_hk_version = "2.13.0"
+min_hk_version = "2.19.0"
 fail_fast = false
 
+/// Typos exclusions are authoritative in `_typos.toml` (`[files].extend-exclude`);
+/// every typos command below passes `--force-exclude`. The `exclude` lists on the
+/// typos steps are only hk file-selection prefilters and must stay a subset.
 local generated = List(".agents/**", ".opencode/**", "apm_modules/**", "assets/**")
 
 local staged = new Mapping<String, Step> {
@@ -43,12 +49,8 @@ local staged = new Mapping<String, Step> {
     exclude = generated
     check = "markdownlint-cli2 {{files}}"
   }
-  ["naming"] {
-    glob = List("**/*")
-    check = "mise run lint:naming"
-  }
   ["apm"] {
-    // Only when APM-managed inputs change; the audit is whole-repo and replays
+    // Only when APM-managed inputs change; the audit is whole-repository and replays
     // the frozen install (~9s).
     glob = List("apm.yml", "apm.lock.yaml", "ai/xfeat-skills/**")
     check = "mise run apm:audit"
@@ -57,6 +59,15 @@ local staged = new Mapping<String, Step> {
     // betterleaks 2 dropped `git --staged`; the staged patch goes in over
     // stdin, and `pipefail` turns a failed `git diff` into a failed hook.
     check = #"bash -o pipefail -c 'git diff --cached --no-ext-diff --no-textconv --no-color --src-prefix=a/ --dst-prefix=b/ | betterleaks stdin --git-diff -c .betterleaks.toml --redact --no-banner'"#
+  }
+}
+
+local quick = new Mapping<String, Step> {
+  ["typos"] {
+    glob = List("**/*")
+    exclude = generated
+    check = "mise exec -- typos --format brief --force-exclude {{files}}"
+    diagnostic_format = "gcc"
   }
 }
 
@@ -74,7 +85,7 @@ hooks {
     steps = staged
   }
   ["check"] {
-    steps = full
+    steps = quick
   }
   ["pre-push"] {
     steps = full

@@ -1,12 +1,15 @@
 -- ============================================================================
--- XFeat canonical XTDB 2.2.1 schema (database organization_<organization_id>)
+-- XFeat canonical XTDB 2.2.1 schema (database organization_<uuid_with_underscores>)
 -- Reference SQL/record schema extracted from the technical specification, §5.3.
 -- Source: XFeat technical specification v1, revision 7 (2026-12-26).
 --
 -- NOTE ON TYPES IN XTDB 2.2 (verified on XTDB 2.2.1):
 -- XTDB 2.2.1 has no JSON type. Nested structures and identifier lists stay
--- JSON-encoded VARCHAR strings (*_json, allowed_*_ids, secret_ids_bound),
--- parsed with serde_json in Rust. Simple string arrays (tags,
+-- JSON-encoded VARCHAR strings (payload, sandbox_policy, metadata, response,
+-- response_body, skill_bundles_pinned, workspace_repositories,
+-- memory_references, secret_ids_bound, entries), parsed with serde_json in
+-- Rust. The field name is the same domain name across XTDB, PostgreSQL, API
+-- and docs; storage representation is documented here and by column types. Simple string arrays (tags,
 -- secret_names_bound) are stored as native VARCHAR arrays and map to
 -- Vec<String>; numeric arrays map to Vec<i64>. Native RECORD values cast to
 -- VARCHAR as EDN-like text, and native UUID arrays are reported by pgwire as
@@ -35,8 +38,8 @@
 ATTACH DATABASE organization_0193f1a0_0000_7000_8000_000000000001 WITH $$
   log: !Kafka
     cluster: 'kafkaCluster'
-    topic: 'xtdb-org-0193f1a0-0000-7000-8000-000000000001'
-    replicaTopic: 'xtdb-org-0193f1a0-0000-7000-8000-000000000001-replica'
+    topic: 'xtdb-organization-0193f1a0-0000-7000-8000-000000000001'
+    replicaTopic: 'xtdb-organization-0193f1a0-0000-7000-8000-000000000001-replica'
     autoCreateTopic: true
   storage: !Remote
     objectStore: !S3
@@ -50,19 +53,19 @@ $$;
 
 -- organization_controls (one control document per organization database; created by the provisioning saga).
 -- The trusted organization_purge orchestrator reads the opaque KMS key references BEFORE XTDB ERASE
--- and persists them via record_organization_xtdb_storage_key_ref()/record_organization_cache_key_ref();
+-- and persists them via record_organization_xtdb_storage_kms_key_reference()/record_organization_worker_cache_kms_key_reference();
 -- the document must never contain key material.
 INSERT INTO organization_controls RECORDS {
   _id: 'organization:0193f1a0-0000-7000-8000-000000000001',
   organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  xtdb_storage_kms_key_ref: 'kms://xtdb/storage/0193f1a0-0000-7000-8000-000000000001',
-  worker_cache_kms_key_ref: NULL,
+  xtdb_storage_kms_key_reference: 'kms://xtdb/storage/0193f1a0-0000-7000-8000-000000000001',
+  worker_cache_kms_key_reference: NULL,
   cache_epoch: 0::BIGINT
 };
 
 -- projects (project domain entity with a project-level SandboxPolicy and lifecycle)
 -- status IN ('active', 'archived')
--- SandboxPolicy merge: organization -> project -> agent works strictly as strengthening (floor);
+-- SandboxPolicy merge: parent_organization -> organization -> project -> agent works strictly as strengthening (floor);
 -- a child level cannot weaken the parent's required_isolation_tier, egress_allowlist or resource limits.
 INSERT INTO projects RECORDS {
   _id: UUID '0193f1a0-2000-7000-8000-000000000001',
@@ -72,7 +75,7 @@ INSERT INTO projects RECORDS {
   display_name: 'Endpoint Agent Core',
   status: 'active',
   require_attested_sandbox: true, -- true forbids routing project tasks to unattested personal_local nodes
-  sandbox_policy_json: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":4,"memory_mb":8192,"pids_limit":256}}',
+  sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":4,"memory_mb":8192,"pids_limit":256}}',
   created_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001'
 };
 
@@ -88,14 +91,14 @@ INSERT INTO projects RECORDS {
 INSERT INTO idempotency_records RECORDS {
   _id: 'sha256:9f86d081...',
   organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  principal_id: 'member:0193f1a0-4100-7000-8000-000000000001',
+  principal_id: 'member:0193f1a0-4100-7000-8000-000000000001', -- member:<organization_member_id>
   method: 'POST',
   path: '/v1/tasks',
   request_hash: 'sha256:e3b0c442...',
   result_entity_type: 'task',
   result_entity_id: UUID '0193f1a1-1000-7000-8000-000000000001',
   response_status: 201,
-  response_body_json: '{"id":"0193f1a1-1000-7000-8000-000000000001","status":"ready"}',
+  response_body: '{"id":"0193f1a1-1000-7000-8000-000000000001","status":"ready"}',
   expires_at: TIMESTAMP '2026-12-25T10:00:00.000000Z'
 };
 
@@ -106,11 +109,11 @@ INSERT INTO tasks RECORDS {
   project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
   parent_task_id: NULL,
   title: 'Add webhook signature verification',
-  description_md: 'Implement HMAC-SHA256 validation...',
+  description: 'Implement HMAC-SHA256 validation...', -- Markdown
   status: 'ready',
   priority: 20,
   assigned_agent_id: UUID '0193f1a0-3000-7000-8000-000000000001',
-  node_selector_json: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"],"agent_runtime_kind":"claude_code_cli"}',
+  node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"],"agent_runtime_kind":"claude_code_cli"}',
   retry_on_agent_error: false, -- when true, agent failure is retried via the retry loop (attempt++/backoff) up to max_attempts; default is false
   created_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001',
   version: 1
@@ -126,15 +129,15 @@ INSERT INTO task_dependencies RECORDS {
 };
 
 -- teams (engineering teams of the organization; optional parent_team_id hierarchy up to 5 levels without cycles)
--- The full roster of team members and leads is stored in PG IAM SSoT: team_memberships(organization_id, team_id, user_id, team_role IN ('lead', 'member')).
+-- The full roster of team members and leads is stored in PG IAM SSoT: team_memberships(organization_id, team_id, user_id, team_role IN ('team_lead', 'team_member')).
 INSERT INTO teams RECORDS {
   _id: UUID '0193f1a0-1500-7000-8000-000000000001',
   organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
   parent_team_id: NULL, -- optional UUID of the parent team/unit (NULL = root team; up to 5 levels, depth <= 4)
   slug: 'agents-core',
   display_name: 'Agents Core Team (C++/Rust)',
-  default_skill_bundles_json: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]', -- inherited by child teams top-down
-  approval_escalation_timeout_sec: 14400 -- optional timeout for approval escalation to team_role = 'lead' of the parent team (in team_memberships)
+  default_skill_bundles: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]', -- inherited by child teams top-down
+  approval_escalation_timeout_sec: 14400 -- optional timeout for approval escalation to team_role = 'team_lead' of the parent team (in team_memberships)
 };
 
 -- skill_bundles (versioned bundles of SKILL.md / APM skills)
@@ -162,12 +165,12 @@ INSERT INTO agents RECORDS {
   agent_runtime_kind: 'claude_code_cli', -- claude_code_cli | codex_cli | opencode_cli | pi_cli | antigravity_cli | acp_generic | mock_deterministic
   model_id: 'claude-sonnet-4-6',
   sandbox_image: 'registry.local/xfeat-agent-rust:1.100',
-  node_selector_json: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"]}',
-  sandbox_policy_json: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":2,"memory_mb":4096,"disk_mb":10240,"pids_limit":256}}',
-  skills_refs_json: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]',
+  node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"]}',
+  sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":2,"memory_mb":4096,"disk_mb":10240,"pids_limit":256}}',
+  skill_references: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]',
   skills_lock_sha256: 'b4c5d6...',
-  default_repositories_json: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","mode":"rw"}]',
-  capabilities_json: '{"stacks":["rust","cpp20"],"work_types":["research","implement","review"]}',
+  default_repositories: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","mode":"rw"}]',
+  capabilities: '{"stacks":["rust","cpp20"],"work_types":["research","implement","review"]}',
   delegation_policy: 'require_team_approval', -- auto_accept | require_team_approval | team_only
   allowed_caller_project_ids: '[]', -- mandatory allowlist of calling projects when delegation_policy = 'auto_accept'
   system_prompt_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
@@ -184,7 +187,7 @@ INSERT INTO runs RECORDS {
   triggered_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001',
   assigned_node_id: NULL,
   selected_sandbox_runtime: NULL, -- fixed by the server at ClaimRun in accordance with required_isolation_tier
-  effective_node_selector_json: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","require_attested_sandbox":true,"allowed_sandbox_runtimes":["kata"],"agent_runtime_kind":"claude_code_cli","required_labels":{},"target_node_id":null,"priority":20}', -- merged and validated selector snapshot (parent_organization -> organization -> project -> agent -> task), carried by the Projector into run_queue
+  effective_node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","require_attested_sandbox":true,"allowed_sandbox_runtimes":["kata"],"agent_runtime_kind":"claude_code_cli","required_labels":{},"target_node_id":null,"priority":20}', -- merged and validated selector snapshot (parent_organization -> organization -> project -> agent -> task), carried by the Projector into run_queue
   execution_mode: 'remote_team', -- remote_team | hybrid_local_node | standalone_local
   replay_of_run_id: NULL,
   replay_mode: NULL, -- NULL | frozen_context | fresh_context
@@ -214,7 +217,7 @@ INSERT INTO run_transitions RECORDS {
   from_status: 'leased',
   to_status: 'running',
   resulting_fencing_token: 1,
-  response_json: '{"status":"running","fencing_token":1}'
+  response: '{"status":"running","fencing_token":1}'
 };
 
 -- context_manifests (immutable RunInputManifest; exactly one manifest per run_id:
@@ -229,7 +232,7 @@ INSERT INTO context_manifests RECORDS {
   snapshot_valid_time: TIMESTAMP '2026-12-24T10:00:00.000000Z',
   task_version: 1,
   agent_profile_version: 3,
-  skill_bundles_pinned_json: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0","bundle_s3_key":"organizations/0193f1a0.../skills/rust-best-practices-1.2.0.tar.zst","bundle_sha256":"b4c5d6..."}]', -- explicit pinned S3 keys of all applied skills (including those inherited along the team tree)
+  skill_bundles_pinned: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0","bundle_s3_key":"organizations/0193f1a0.../skills/rust-best-practices-1.2.0.tar.zst","bundle_sha256":"b4c5d6..."}]', -- explicit pinned S3 keys of all applied skills (including those inherited along the team tree)
   skills_lock_sha256: 'b4c5d6...',
   agent_config_snapshot_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../agent_config.json.zst', -- immutable snapshot of the agent configuration for frozen_context replay
   agent_config_sha256: 'a1b2c3...',
@@ -238,9 +241,9 @@ INSERT INTO context_manifests RECORDS {
   sandbox_attestation_status: 'operator_managed', -- operator_managed | attested | unattested (for personal_local without hardware attestation)
   effective_sandbox_policy_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../sandbox_policy.yaml.zst', -- immutable snapshot of the resulting SandboxPolicy
   sandbox_policy_sha256: 'f1e2d3...',
-  workspace_repositories_json: '[{"repository_id":"0193f1a6-...","slug":"acme/endpoint-protocol","mode":"rw","base_commit_sha":"9f86d081...","branch_repository_token":"acme--endpoint-protocol"},{"repository_id":"0193f1a6-...","slug":"acme/protocol-idl","mode":"ro","base_commit_sha":"3a7bc102...","branch_repository_token":"acme--protocol-idl"}]', -- the branch name is computed as agent/<task_id>/<run_id>/<current_attempt>/<branch_repository_token> using the current run_queue.attempt; the base-commit bundle is recorded by the context_manifest_events(workspace_base_bundle_registered) event
+  workspace_repositories: '[{"repository_id":"0193f1a6-...","slug":"acme/endpoint-protocol","mode":"rw","base_commit_sha":"9f86d081...","branch_repository_token":"acme--endpoint-protocol"},{"repository_id":"0193f1a6-...","slug":"acme/protocol-idl","mode":"ro","base_commit_sha":"3a7bc102...","branch_repository_token":"acme--protocol-idl"}]', -- the branch name is computed as agent/<task_id>/<run_id>/<current_attempt>/<branch_repository_token> using the current run_queue.attempt; the base-commit bundle is recorded by the context_manifest_events(workspace_base_bundle_registered) event
   sandbox_image_digest: 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
-  memory_refs_json: '[{"memory_id":"...","system_from":"...","valid_from":"...","score":0.91}]',
+  memory_references: '[{"memory_id":"...","system_from":"...","valid_from":"...","score":0.91}]',
   secret_ids_bound: '["0193f1a0-7000-7000-8000-000000000001","0193f1a0-7000-7000-8000-000000000002"]',
   secret_names_bound: ['GIT_PAT', 'LLM_API_KEY'], -- only IDs and display names of secrets bound to the Egress Proxy / Git gateway; values never enter the sandbox
   prompt_bundle_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../prompt.json.zst',
@@ -255,7 +258,7 @@ INSERT INTO context_manifest_events RECORDS {
   run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
   context_manifest_id: UUID '0193f1a2-5000-7000-8000-000000000001',
   event_kind: 'jit_repository_attached', -- jit_repository_attached | approval_granted | budget_extended | run_node_reassigned | workspace_base_bundle_registered
-  payload_json: '{"repository_id":"0193f1a6-...","mode":"ro","commit_sha":"5e6f7a8b...","approval_id":null}'
+  payload: '{"repository_id":"0193f1a6-...","mode":"ro","commit_sha":"5e6f7a8b...","approval_id":null}'
 };
 
 -- approvals (trusted server-side approval requests; created ONLY by the Control Plane)
@@ -280,7 +283,8 @@ INSERT INTO approvals RECORDS {
 };
 
 -- memory_entries: scope IN ('run','task','project','organization'); kind IN ('fact','decision','procedure','constraint','lesson')
--- status IN ('candidate','active','superseded','archived') (physical deletion is performed via ERASE; accounting of deleted entries is in PG erasure_tombstones)
+-- status IN ('candidate','active','superseded','archived') in XTDB (physical deletion is performed via ERASE; accounting of deleted entries is in PG erasure_tombstones);
+-- `erased` is a projection-only status in PG projection_memory_entries.status, not an XTDB memory_entries status
 -- acl_visibility IN ('organization_members','project_members','team_scoped','explicit_members')
 INSERT INTO memory_entries RECORDS {
   _id: UUID '0193f1a3-7000-7000-8000-000000000001',
@@ -292,7 +296,7 @@ INSERT INTO memory_entries RECORDS {
   kind: 'constraint',
   status: 'active',
   title: 'Ban on unwrap() in network handlers',
-  content_md: 'All axum handlers must return Result<..., AppError>.',
+  content: 'All axum handlers must return Result<..., AppError>.', -- Markdown
   content_sha256: '7c8d9e...',
   source_run_id: UUID '0193f1a2-5000-7000-8000-000000000001', -- provenance; the ACL filter for scope='run' uses the separate run_id field
   source_organization_member_id: NULL,
@@ -334,19 +338,19 @@ INSERT INTO products RECORDS {
   organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
   slug: 'endpoint-agents',
   display_name: 'Endpoint Agents (Windows / Linux / macOS)',
-  repository_bindings_json: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","role":"shared_lib"}]',
+  repository_bindings: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","role":"shared_lib"}]',
   meta_source_url: 'https://git.example.com/acme/meta'
 };
 
 -- change_sets (unified multi-repository change set; linked to tasks via change_set_tasks;
--- project RBAC for /v1/change-sets/{id} is checked against the project_id of the root task + rights to the projects of linked subtasks)
+-- project RBAC for /v1/change-sets/{change_set_id} is checked against the project_id of the root task + rights to the projects of linked subtasks)
 INSERT INTO change_sets RECORDS {
   _id: UUID '0193f1a6-3000-7000-8000-000000000001',
   organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
   project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
   root_task_id: UUID '0193f1a1-1000-7000-8000-000000000001',
   status: 'open', -- open | ready_for_review | partially_merged | merged | closed
-  entries_json: '[{"repository_id":"0193f1a6-...","branch":"agent/0193f1a1/0193f1a2/0/acme--endpoint-protocol","merge_request_url":"...","merge_order":1,"status":"open"}]'
+  entries: '[{"repository_id":"0193f1a6-...","branch":"agent/0193f1a1/0193f1a2/0/acme--endpoint-protocol","merge_request_url":"...","merge_order":1,"status":"open"}]'
 };
 
 -- change_set_tasks (many-to-many relation between the shared ChangeSet and delegated subtasks)
@@ -366,7 +370,7 @@ INSERT INTO domain_events RECORDS {
   event_type: 'run.queued',
   actor_type: 'organization_member',
   actor_id: UUID '0193f1a0-4100-7000-8000-000000000001', -- OrganizationMemberId (not the global users.id)
-  payload_json: '{"task_id":"0193f1a1-...","priority":20}', -- Projector reads the full runs document from the same XTDB snapshot FOR SYSTEM_TIME AS OF $tx_system_time
+  payload: '{"task_id":"0193f1a1-...","priority":20}', -- Projector reads the full runs document from the same XTDB snapshot FOR SYSTEM_TIME AS OF $tx_system_time
   event_batch_id: UUID '0193f1a4-8100-7000-8000-000000000001' -- same value as xt.txs.user_metadata.event_batch_id; join domain_events._system_from = xt.txs.system_time is unique on XTDB 2.2.1
 };
 
@@ -380,7 +384,7 @@ INSERT INTO audit_events RECORDS {
   resource_id: UUID '0193f1a2-5000-7000-8000-000000000001',
   decision: 'allow',
   client_ip_hmac: 'hmac-sha256:...', -- HMAC-SHA256 with a rotating key (not an unsalted hash, protection against IPv4 enumeration)
-  metadata_json: '{"role":"member","execution_mode":"remote_team"}' -- strictly typed schema WITHOUT free text or personal data
+  metadata: '{"role":"organization_member","execution_mode":"remote_team"}' -- strictly typed schema WITHOUT free text or personal data
 };
 -- NOTE: audit_events are written to XTDB strictly append-only WITHOUT a synchronous serialization point (audit_chain_heads
 -- was removed from the hot path of domain transactions to exclude write contention and a flood of ASSERT rollbacks).

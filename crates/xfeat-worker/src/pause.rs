@@ -317,12 +317,12 @@ impl<'a> PauseCoordinator<'a> {
         run_id: Uuid,
         s3_key: &str,
     ) -> Result<(), PauseError> {
-        let delete_ref_sql = "DELETE FROM s3_blob_references \
+        let delete_reference_sql = "DELETE FROM s3_blob_references \
             WHERE organization_id = $1 AND s3_key = $2 AND entity_type = $3 \
               AND entity_id = $4 AND state = 'pending'";
         self.pg
             .execute(
-                delete_ref_sql,
+                delete_reference_sql,
                 &[
                     &organization_id,
                     &s3_key,

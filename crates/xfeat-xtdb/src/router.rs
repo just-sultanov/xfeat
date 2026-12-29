@@ -5,7 +5,7 @@
 //! relies on the per-organization database name plus `SqlValidator`; a
 //! `dedicated_cluster` has its own endpoint and therefore physical isolation.
 //! Provisioning builds the secondary database configuration from the
-//! `xtdb_clusters.log_backend` setting (`!Kafka` + S3 or `!Local` with per-org
+//! `xtdb_clusters.log_backend` setting (`!Kafka` + S3 or `!Local` with per-organization
 //! paths containing the full UUID), treats `xtdb/db-exists` as an idempotent
 //! success, and compensates with `DETACH DATABASE` when initialization fails.
 //!
