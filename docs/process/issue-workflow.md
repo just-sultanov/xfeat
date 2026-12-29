@@ -5,10 +5,43 @@ Work items are tracked as GitHub Issues in [just-sultanov/xfeat](https://github.
 ## Identifiers: `XF-<N>`
 
 - `N` is the GitHub issue number: `XF-12` is issue `#12`. There is no separate counter.
-- Issue titles use the format `[XF-12] <English title>`.
+- Issue titles use the format `[XF-<N>] <sentence-case noun-phrase summary>`; see [Issue, commit and pull request naming](#issue-commit-and-pull-request-naming).
 - Issues and pull requests share the same numbering sequence, so `XF-<N>` is always derived from the issue number and never reassigned.
 - Commit messages and pull request descriptions reference issues with `#<N>` (for example, `Closes #12`), optionally mentioning `XF-12`.
 - Planning documents and the issue tracker use the same `XF-<N>` identifiers; legacy planning codes from the original specification are not used.
+
+## Issue, commit and pull request naming
+
+Domain terms in issue titles, commit messages, and pull request titles and bodies follow [the glossary](../glossary.md) §5.1 and `_typos.toml`: use canonical full names and avoid short domain tokens, British spellings, and shorthand tokens defined in `_typos.toml`. `mise run typos:lint` scans repository files only, not GitHub metadata or commit messages, so these rules are enforced in review.
+
+### Issue titles
+
+- Format: `[XF-<N>] <sentence-case noun-phrase summary>`, where `N` is the issue's own GitHub number. The rule applies to all issue types: tasks, spikes, gates, clearances, and maintenance issues.
+- Do not add a trailing period, emoji, or extra type prefix. Preserve proper-name casing, put code identifiers in backticks, and use canonical glossary names.
+
+### Commit messages
+
+- Use Conventional Commits: `<type>(<scope>): <summary>`.
+- Omit the scope only for repository-wide `docs:` or `ci:` changes; component-specific documentation or CI changes may use `docs(<scope>):` or `ci(<scope>):` because `docs` and `ci` are also allowed scopes.
+- Allowed types: `feat`, `fix`, `docs`, `chore`, `refactor`, `build`, `ci`, `test`, `perf`, `revert`.
+- Allowed scopes: `core`, `proto`, `pg`, `xtdb`, `server`, `worker`, `ui`, `sandbox`, `secrets`, `git`, `runtime`, `store`, `infra`, `security`, `naming`, `repo`, `tooling`, `workflow`, `docs`, `process`, `ci`, `agents`, `skills`, `hooks`, `mise`, `cargo`, `readme`. Add a new scope to this list before using it.
+- Use a lowercase imperative summary with no trailing period; preserve proper names and acronyms.
+- An optional body explains why and wraps near 72 columns. Breaking changes use `!` in the header and a `BREAKING CHANGE:` footer.
+- Do not add `[XF-<N>]`, `(#<N>)`, or `(XF-<N>)` to the header manually. Reference issues in the body or footer with `Closes #<N>` or `Refs #<N>`; a GitHub-generated `(#<PR>)` squash suffix is acceptable.
+- Avoid vague subjects such as `wip`, `misc`, `updates`, `fixes`, or `address review`; split unrelated changes into separate commits.
+
+### Pull request titles
+
+- Use the same Conventional Commit header as commits, describing the merged result; omit the scope only for repository-wide `docs:` or `ci:` changes and follow the type, scope, and summary rules above.
+- Do not add a `[XF-<N>]` prefix or a manual `(#<N>)` or `(XF-<N>)` suffix; link the task issue in the body.
+- Summarize the whole change rather than the first commit.
+
+### Pull request bodies
+
+- Required sections, in order: **Summary**, **Evidence**, and **Merge Danger**. **Controls** is optional.
+- **Summary** describes what changed and why. **Evidence** lists the exact `mise` commands run and their results, links to spike reports where applicable, and states any remaining `[REQUIRES VERIFICATION]` items.
+- **Merge Danger** states the door status (`two-way door` or `one-way door`) and the blast radius (`none`, `docs`, `module`, `service`, or `data`) with a short justification.
+- Link the task issue with the canonical closing keyword `Closes #<N>` (not `Closes: #<N>`). Use `Refs #<N>` for a follow-up to an already-closed issue; maintenance pull requests with no linked issue state `No linked issue.`. Do not close the issue manually before merge when the pull request is the closing change.
 
 ## Milestones and labels
 
@@ -24,7 +57,7 @@ Work items are tracked as GitHub Issues in [just-sultanov/xfeat](https://github.
 1. **Pick and read.** Take the next unblocked `XF-<N>` according to [the roadmap](../planning/roadmap.md) and the issue's `Dependencies` checklist. Read issue `#<N>` (`gh issue view <N>`) sections: _What to do_, _Definition of Done_, _Crates / files_, _Dependencies_, _Revision 7 review controls_. Open the owning `R7-*` rows in [Review controls](../reference/review-controls.md) and every `docs/` chapter or ADR they cite. On conflict, `review-r7.md` and `review-controls.md` override `docs/`, which overrides the issue text.
 2. **Mark in progress.** Keep a local checklist at `.plans/XF-<N>.md` (gitignored; one step open at a time). Set the GitHub Project status to `In Progress`. If a dependency is still open, do not start the task.
 3. **Work and record evidence.** Keep commits scoped and reference the issue as `#<N>` (`Closes #<N>` in the closing commit or pull request). Record spike, gate and clearance evidence in `docs/spikes/XF-<N>.md` per [Spike and clearance evidence](../spikes/README.md). Raw logs, screenshots and binary dumps are not committed: keep transient output under `target/`, and run `mise run evidence:redact -- <file>` before attaching any log to a PR or issue; assert `grep -nE '~/|/(home|Users)/' <file>` finds nothing. When a spike exercises reference DDL/YAML examples (`docs/reference/database/*.sql`, `ATTACH` snippets), validate them against the exact pinned image tag and digest and sync the reference schema in the same change.
-4. **Finish and open the pull request.** Verify every _Definition of Done_ item with exact commands and results; a task is never closed on prose alone. After Markdown/JSON edits (especially Markdown tables), run `mise run fmt` before `mise run check`. If a requirement, version pin, DDL, RBAC rule, API contract or retention rule changed, apply the synchronization rule below in the same change. Post the evidence summary on the issue (commands, results, artifact links, remaining `[REQUIRES VERIFICATION]` items), tick the dependency checkboxes in issues that depend on it, and open a pull request whose body contains `Closes #<N>` (or `Closes: #<N>`). Do not close the issue manually before merge when the pull request is the closing change; the closing keyword closes it on merge. Use `Refs #<N>` instead when a pull request is only a follow-up to an already-closed issue.
+4. **Finish and open the pull request.** Verify every _Definition of Done_ item with exact commands and results; a task is never closed on prose alone. After Markdown/JSON edits (especially Markdown tables), run `mise run fmt` before `mise run check`. If a requirement, version pin, DDL, RBAC rule, API contract or retention rule changed, apply the synchronization rule below in the same change. Post the evidence summary on the issue (commands, results, artifact links, remaining `[REQUIRES VERIFICATION]` items), tick the dependency checkboxes in issues that depend on it, and open a pull request whose body contains `Closes #<N>`. Do not close the issue manually before merge when the pull request is the closing change; the closing keyword closes it on merge. Use `Refs #<N>` instead when a pull request is only a follow-up to an already-closed issue.
 5. **Close out after merge (mandatory).** Merging the pull request is not the end of a task. Immediately after the merge, switch to `main`, pull fast-forward, and complete the close-out checklist below. A task must not be reported as finished while its issue, Project card, dependency checkboxes, or local plan are still open.
 
 ## Post-merge close-out

@@ -38,3 +38,9 @@ Run this checklist on the diff and its related docs; report concrete files/lines
 5. **Verification / honesty**
    - Confirm docs distinguish verified facts, spike-required vendor behavior, and unimplemented plans. No `[REQUIRES VERIFICATION]` item may be described as proven.
    - If relevant tests or `mise` tasks exist, run the narrowest relevant checks and report exact commands/results; if they do not exist, state that verification was manual.
+
+6. **Delivery metadata**
+   - Check issue titles follow `[XF-<N>] <sentence-case noun-phrase summary>` with the issue's own number, no trailing period/emoji or extra type prefix, and canonical glossary names; rules live in `docs/process/issue-workflow.md` (`## Issue, commit and pull request naming`).
+   - Check PR titles use a Conventional Commit header describing the merged result, without a `[XF-<N>]` prefix or manual `(#<N>)`/`(XF-<N>)` suffix.
+   - Check PR bodies contain Summary, Evidence, and Merge Danger in order (Controls optional) with linkage `Closes #<N>`, `Refs #<N>`, or `No linked issue.`; closing PRs must not use `Closes: #<N>` or close the issue manually before merge.
+   - Check commit headers conform to the allowed types, scopes, lowercase imperative summary, and header prefix/suffix rules. Domain terms in issue/PR metadata and commit messages follow `docs/glossary.md` §5.1 and `_typos.toml` as a review-only rule because `typos` does not scan GitHub metadata or commit messages.

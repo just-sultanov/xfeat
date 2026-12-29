@@ -31,6 +31,9 @@ extend-ignore-re = [
   "(?i)(?:https?|file|ssh|git)://[^\\s<>')]+",
   "(?i)\\bgit@[A-Za-z0-9.-]+:[^\\s<>')]+",
   "(?i)\\b[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.org\\b",
+  # The issue-workflow allowed-scope list names the canonical repository-wide
+  # scope in backticks; ignore only that exact scope-list sequence.
+  "`repo`, `tooling`",
 ]
 
 # Canonical full domain names and technical abbreviations. A correction that
