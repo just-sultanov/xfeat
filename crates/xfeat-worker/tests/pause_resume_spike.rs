@@ -632,7 +632,7 @@ fn pause_request(context: &TestContext, node_id: Uuid, fencing_token: i64) -> Pa
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack and gVisor rootfs built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack and gVisor rootfs built by mise run spike:xf8:test"]
 async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_release() -> TestResult
 {
     let context = setup_context("pending").await?;
@@ -984,7 +984,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot() -> TestResult {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;
@@ -1058,7 +1058,7 @@ async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot()
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failure() -> TestResult {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;
@@ -1152,7 +1152,7 @@ async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failur
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn preapproved_pause_lost_wakeup_queues_without_waiting() -> TestResult {
     let context = setup_context("approved").await?;
     let s3 = data_s3()?;
@@ -1194,7 +1194,7 @@ async fn preapproved_pause_lost_wakeup_queues_without_waiting() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run runtime:spike"]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn rejected_approval_pause_fails_run_and_releases_lease() -> TestResult {
     let context = setup_context("rejected").await?;
     let s3 = data_s3()?;

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Verify all six dev services are healthy and the three buckets exist"
+#MISE description="Verify all dev services are healthy and the dev buckets exist"
 set -euo pipefail
 
 repository_root="$(git rev-parse --show-toplevel)"

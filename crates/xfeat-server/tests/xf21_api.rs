@@ -2,7 +2,7 @@
 //! invitations, projects/effective policy, teams/team_memberships, agents,
 //! tasks/DAG, runs/cancel/manifest and audit events.
 //!
-//! Run with `mise run xf21:test` against PostgreSQL 19 + XTDB 2.2.1.
+//! Run with `mise run spike:xf21:test` against PostgreSQL 19 + XTDB 2.2.1.
 
 #![allow(clippy::too_many_lines)]
 
@@ -487,7 +487,7 @@ async fn xtdb_version(
         .map_err(|error| test_error(error.to_string()))
 }
 
-#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run xf21:test"]
+#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run spike:xf21:test"]
 #[tokio::test]
 async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestResult {
     let owner_pool = connect_owner().await?;

@@ -57,7 +57,7 @@ The implementation lives in:
 
 - [`crates/xfeat-runtime`](../../crates/xfeat-runtime): `snapshot.rs` — deterministic tar packing/unpacking of `/workspace/rw` + session files with `disk_mb`/`max_snapshot_mb` limits, path validation and SHA-256;
 - [`crates/xfeat-worker`](../../crates/xfeat-worker): `src/pause.rs` (worker ordering, per-subject encryption/decryption, compensation, observer seam), `src/control_plane.rs` (XTDB/PG prototypes for `PauseRunForHuman`, approval resume, `ClaimRun`, `PrepareRunContext`, Projector fallback, active lease verification), `src/gvisor.rs` (real gVisor sandbox driver over the per-sandbox host Unix socket), `guest/xf8_session.c` (guest session helper), `tests/pause_resume_spike.rs`, `tests/fixtures/xtdb-xf8.yaml`;
-- [`mise-tasks/runtime/spike`](../../mise-tasks/runtime/spike) — pinned stack and reproduction task.
+- [`mise-tasks/spike/xf8/test`](../../mise-tasks/spike/xf8/test) — pinned stack and reproduction task.
 
 The key output excerpts are below; the run is reproducible with `mise run runtime:spike`.
 

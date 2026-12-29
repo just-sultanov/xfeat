@@ -3,7 +3,7 @@
 //! rotation, Object Lock upload into `xfeat-audit-worm`, signature/chain
 //! verification and idempotency on exporter restart.
 //!
-//! Run with `mise run xf17:test` against the pinned XTDB 2.2.1, PostgreSQL 19
+//! Run with `mise run spike:xf17:test` against the pinned XTDB 2.2.1, PostgreSQL 19
 //! and SeaweedFS 4.59 images.
 
 use std::collections::BTreeMap;
@@ -69,7 +69,7 @@ async fn audit_object_snapshot(
     Ok(snapshot)
 }
 
-#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-17 stack; run mise run xf17:test"]
+#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-17 stack; run mise run spike:xf17:test"]
 #[tokio::test]
 async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResult {
     let owner = PgPoolOptions::new()

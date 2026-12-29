@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+#MISE description="Run XF-13 macOS libkrun/krunkit microVM spike tests"
+#MISE alias="sandbox:spike"
+#MISE tags=["spike"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
+
+main() {
+cd "$repository_root"
+
+if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
+  echo "spike:xf13:test: XF-13 requires macOS arm64" >&2
+  exit 1
+fi
+if ! command -v krunkit >/dev/null 2>&1; then
+  echo "spike:xf13:test: krunkit is missing; run: brew install krunkit" >&2
+  exit 1
+fi
+
+alpine_image='alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e'
+linux_virt_url='https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/linux-virt-7.3.11-r0.apk'
+linux_virt_sha256='4562d3208109d16b778cc01842be2c3372d4b7a9d57c34b410e130fd27ac74ee'
+systemd_boot_url='https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/systemd-boot-262.2-r0.apk'
+systemd_boot_sha256='49e974bf273e1d9ff3c2670b93079e3771e1a230d367a5ca3d68cb06bbc199f7'
+
+work_directory="$repository_root/target/xf13-spike"
+rm -rf "$work_directory"
+mkdir -p "$work_directory/rootfs/lib/modules" "$work_directory/esp/EFI/BOOT" "$work_directory/esp/loader/entries"
+
+fetch_pinned() {
+  local url="$1"
+  local expected="$2"
+  local destination="$3"
+  if [ ! -f "$destination" ]; then
+    curl -fsSL "$url" -o "$destination"
+  fi
+  local actual
+  actual="$(shasum -a 256 "$destination" | awk '{print $1}')"
+  if [ "$actual" != "$expected" ]; then
+    echo "spike:xf13:test: checksum mismatch for $destination: $actual" >&2
+    exit 1
+  fi
+}
+
+fetch_pinned "$linux_virt_url" "$linux_virt_sha256" "$work_directory/linux-virt.apk"
+fetch_pinned "$systemd_boot_url" "$systemd_boot_sha256" "$work_directory/systemd-boot.apk"
+
+sw_vers
+uname -m
+id -u
+krunkit --version
+cargo --version 2>/dev/null || true
+
+tar -xzf "$work_directory/systemd-boot.apk" -C "$work_directory" usr/lib/systemd/boot/efi/systemd-bootaa64.efi
+cp "$work_directory/usr/lib/systemd/boot/efi/systemd-bootaa64.efi" "$work_directory/esp/EFI/BOOT/BOOTAA64.EFI"
+tar -xzf "$work_directory/linux-virt.apk" -C "$work_directory" boot/vmlinuz-virt
+cp "$work_directory/boot/vmlinuz-virt" "$work_directory/esp/vmlinuz-virt"
+for module in \
+  kernel/drivers/virtio/virtio_mmio.ko.gz \
+  kernel/net/vmw_vsock/vsock.ko.gz \
+  kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz \
+  kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz; do
+  name="$(basename "${module%.gz}")"
+  tar -xzf "$work_directory/linux-virt.apk" -O "lib/modules/7.3.11-0-virt/$module" | gzip -dc > "$work_directory/rootfs/lib/modules/$name"
+done
+
+zig cc -target aarch64-linux-musl -static -Os \
+  -o "$work_directory/rootfs/init" \
+  crates/xfeat-sandbox/guest/xf13_probe.c
+file "$work_directory/rootfs/init"
+
+(cd "$work_directory/rootfs" && tar --format newc -cf ../initrd.cpio \
+  init lib lib/modules \
+  lib/modules/virtio_mmio.ko \
+  lib/modules/vsock.ko \
+  lib/modules/vmw_vsock_virtio_transport_common.ko \
+  lib/modules/vmw_vsock_virtio_transport.ko)
+gzip -9 -c "$work_directory/initrd.cpio" > "$work_directory/esp/initrd"
+
+cat > "$work_directory/esp/loader/loader.conf" <<'EOF'
+default xfeat
+timeout 0
+EOF
+cat > "$work_directory/esp/loader/entries/xfeat.conf" <<'EOF'
+title XFeat XF-13 probe
+linux /vmlinuz-virt
+initrd /initrd
+options console=hvc0 rdinit=/init panic=-1
+EOF
+
+docker run --rm -v "$work_directory:/work" -w /work "$alpine_image" sh -c '
+  set -eu
+  apk add --no-cache -q mtools dosfstools sgdisk
+  mtools --version | head -1
+  mkfs.fat --version 2>&1 | head -1 || true
+  sgdisk --version
+  rm -f esp.img disk.img
+  truncate -s 80M esp.img
+  mkfs.vfat -F 32 esp.img >/dev/null
+  mcopy -s -i esp.img esp/EFI esp/vmlinuz-virt esp/initrd esp/loader ::/
+  truncate -s 96M disk.img
+  sgdisk -Z disk.img >/dev/null
+  sgdisk -n 1:2048:+80M -t 1:ef00 -c 1:XFEATESP disk.img >/dev/null
+  dd if=esp.img of=disk.img bs=512 seek=2048 conv=notrunc status=none
+'
+
+export XFEAT_SANDBOX_SPIKE_DISK_IMAGE="$work_directory/disk.img"
+export XFEAT_SANDBOX_SPIKE_WORK_DIR="$work_directory"
+
+cargo test -p xfeat-sandbox --lib
+cargo test -p xfeat-sandbox --test spike -- --ignored --test-threads=1 --nocapture
+}
+
+main "$@" 2>&1 | "$redact"

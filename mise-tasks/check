@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Validate toolchain pin, Cargo workspace, fnox config and dev Compose model"
+#MISE description="Validate toolchain pin, Cargo workspace, Rust checks, fnox config, dev Compose model and linters"
 set -euo pipefail
 
 repository_root="$(git rev-parse --show-toplevel)"

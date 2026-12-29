@@ -1,7 +1,7 @@
 //! XF-17 integration tests for `XtdbTenantRouter`, idempotent `ATTACH`,
 //! rollback, `run_transitions`, `dag_versions` CAS and `idempotency_records`.
 //!
-//! Run with `mise run xf17:test` against the pinned XTDB 2.2.1, PostgreSQL 19
+//! Run with `mise run spike:xf17:test` against the pinned XTDB 2.2.1, PostgreSQL 19
 //! and SeaweedFS 4.59 images.
 
 use std::collections::HashSet;
@@ -195,7 +195,7 @@ fn router_from_rows(
     Ok(XtdbTenantRouter::new(vec![shared, dedicated])?)
 }
 
-#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-17 stack; run mise run xf17:test"]
+#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-17 stack; run mise run spike:xf17:test"]
 #[tokio::test]
 async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     let owner = pg_connect_owner().await?;

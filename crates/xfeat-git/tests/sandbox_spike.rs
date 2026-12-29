@@ -230,7 +230,7 @@ fn work_root() -> Result<PathBuf, TestError> {
 }
 
 #[test]
-#[ignore = "run via mise run git:spike"]
+#[ignore = "run via mise run spike:xf7:test"]
 fn gvisor_sandbox_runs_git_signing_and_cargo_tests() -> TestResult {
     let runsc = PathBuf::from(env_required("XFEAT_XF7_GVISOR_BIN")?);
     let rootfs = fs::canonicalize(env_required("XFEAT_XF7_ROOTFS")?)?;
@@ -459,7 +459,7 @@ fn wait_for_guest_cid(container_id: &str, timeout: Duration) -> Result<u32, Test
 }
 
 #[test]
-#[ignore = "run via mise run git:spike"]
+#[ignore = "run via mise run spike:xf7:test"]
 fn kata_sandbox_runs_git_signing_over_vsock_and_cargo_tests() -> TestResult {
     let rootfs = env_required("XFEAT_XF7_KATA_ROOTFS")?;
     let bridge = env_required("XFEAT_XF7_VSOCK_BRIDGE")?;

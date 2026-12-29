@@ -1,6 +1,6 @@
 # Disaster Recovery Runbook
 
-Operational procedure for coordinated backup and restore of the XFeat stores, the external Erasure Ledger replay, organization purge teardown, and the WORM audit perimeter. Validated on the pinned stack by the reproducible `mise run store:spike` drill.
+Operational procedure for coordinated backup and restore of the XFeat stores, the external Erasure Ledger replay, organization purge teardown, and the WORM audit perimeter. Validated on the pinned stack by the reproducible `mise run spike:xf9:test` drill.
 
 ## Backup and restore perimeter
 
@@ -72,4 +72,4 @@ Use the signed `organization_purge` service principal through the reference Post
 
 ## Validation
 
-The reproducible drill is `mise run store:spike`. It validates Object Lock behavior and signed segment verification, organization purge with async `DETACH` teardown and neighbor isolation, and a full `ERASE` → old backup restore → external ledger replay with PITR, crypto-shredding and no resurrection. Run `mise run fmt` and `mise run check` after editing this runbook.
+The reproducible drill is `mise run spike:xf9:test`. It validates Object Lock behavior and signed segment verification, organization purge with async `DETACH` teardown and neighbor isolation, and a full `ERASE` → old backup restore → external ledger replay with PITR, crypto-shredding and no resurrection. Run `mise run fmt` and `mise run check` after editing this runbook.

@@ -14,11 +14,11 @@ dependencies:
   - .agents/skills/xfeat-review
   - .agents/skills/xfeat-review/SKILL.md
   deployed_file_hashes:
-    .agents/skills/xfeat-repository-workflow/SKILL.md: sha256:0dc72f34555bcce83d76787f808b3e7f72a0fd87e6c70288ef26014117c055b7
+    .agents/skills/xfeat-repository-workflow/SKILL.md: sha256:22f98a79b9494bb68e361c46979340fcfe49a09ede45a53a0c4dae6ee39b8554
     .agents/skills/xfeat-review/SKILL.md: sha256:3306e1774cc725d519285323b783d3ac765bafa876ea22401543080ee467b080
   source: local
   local_path: ./ai/xfeat-skills
-  content_hash: sha256:9ad7fe10f5da7305743ec4b1b95e4fb3eb77be7768247b3d18ad0f67dfd9ffe9
+  content_hash: sha256:8c3e310309b27115609e54aff7c0b539f53a6c9cd5f88dfc3d27aa3e75779b47
   package_targets:
   - agent-skills
   - opencode
@@ -6377,7 +6377,7 @@ deployments:
   owners:
   - ./ai/xfeat-skills
   active_owner: ./ai/xfeat-skills
-  content_hash: sha256:0dc72f34555bcce83d76787f808b3e7f72a0fd87e6c70288ef26014117c055b7
+  content_hash: sha256:22f98a79b9494bb68e361c46979340fcfe49a09ede45a53a0c4dae6ee39b8554
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/xfeat-review

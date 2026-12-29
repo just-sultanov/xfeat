@@ -821,7 +821,7 @@ async fn wait_compaction_confirmation(
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run store:spike"]
+#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn worm_object_lock_and_signed_segments() -> TestResult {
     let s3 = worm_s3()?;
     let lock = s3.get_bucket_object_lock(WORM_BUCKET).await?;
@@ -1060,7 +1060,7 @@ async fn worm_object_lock_and_signed_segments() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run store:spike"]
+#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn organization_purge_and_async_detach() -> TestResult {
     let mut pg = pg_connect().await?;
     seed_tenant_keyring(&pg).await?;
@@ -1734,7 +1734,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run store:spike"]
+#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let mut pg = pg_connect().await?;
     seed_tenant_keyring(&pg).await?;

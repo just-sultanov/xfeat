@@ -3,7 +3,7 @@
 //! CommitUsage `released -> committed_late`, Run-Scoped JWT intersection and
 //! zombie/stale-worker rejection on every active run-scoped RPC.
 //!
-//! Run with `mise run xf22:test` against PostgreSQL 19 + XTDB 2.2.1.
+//! Run with `mise run spike:xf22:test` against PostgreSQL 19 + XTDB 2.2.1.
 
 #![allow(clippy::too_many_lines)]
 
@@ -531,7 +531,7 @@ async fn seed_run(
     Ok(run_id)
 }
 
-#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run xf22:test"]
+#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run spike:xf22:test"]
 #[tokio::test]
 async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
     let owner = connect_owner().await?;

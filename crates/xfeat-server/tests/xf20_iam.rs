@@ -1,7 +1,7 @@
 //! XF-20 integration tests: RBAC/ABAC `AuthContext`, IAM REST API,
 //! `Idempotency-Key` isolation/409 and `X-Min-Tx-Id` stale-read behavior.
 //!
-//! Run with `mise run xf20:test` against the pinned PostgreSQL 19 image.
+//! Run with `mise run spike:xf20:test` against the pinned PostgreSQL 19 image.
 
 #![allow(clippy::too_many_lines)]
 
@@ -524,7 +524,7 @@ async fn seed_fixture(
     })
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run xf20:test"]
+#[ignore = "requires PostgreSQL 19; run mise run spike:xf20:test"]
 #[tokio::test]
 async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let owner_pool = connect_owner().await?;

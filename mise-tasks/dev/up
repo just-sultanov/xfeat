@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Start the pinned dev stack and wait for all six healthchecks"
+#MISE description="Start the pinned dev stack and wait for all dev health checks"
 set -euo pipefail
 
 repository_root="$(git rev-parse --show-toplevel)"

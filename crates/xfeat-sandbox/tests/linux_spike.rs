@@ -246,7 +246,7 @@ impl GvisorRunner<'_> {
 }
 
 #[test]
-#[ignore = "requires runsc and the XF-5 rootfs built by mise run sandbox:linux-spike"]
+#[ignore = "requires runsc and the XF-5 rootfs built by mise run spike:xf5:test"]
 fn gvisor_blocks_network_and_uses_per_sandbox_host_unix_gateway() -> TestResult {
     let runsc = PathBuf::from(env_required("XFEAT_XF5_GVISOR_BIN")?);
     if !runsc.is_file() {
@@ -621,7 +621,7 @@ fn validate_kata_report(report: &str) -> TestResult {
 }
 
 #[test]
-#[ignore = "requires the privileged Kata lab started by mise run sandbox:linux-spike"]
+#[ignore = "requires the privileged Kata lab started by mise run spike:xf5:test"]
 fn kata_microvm_isolated_and_parallel_vsock_listeners_reject_neighbors() -> TestResult {
     let rootfs = env_required("XFEAT_XF5_KATA_ROOTFS")?;
     let vsock_host = env_required("XFEAT_XF5_VSOCK_HOST")?;

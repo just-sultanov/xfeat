@@ -317,7 +317,7 @@ async fn insert_project_rows(
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
     let port = kafka_port();
@@ -514,7 +514,7 @@ async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
     let port = kafka_port();
@@ -622,7 +622,7 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn local_attach_detach_roundtrip() -> TestResult {
     let port = local_port();
@@ -669,7 +669,7 @@ async fn local_attach_detach_roundtrip() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
     let port = authz_port();
@@ -823,7 +823,7 @@ async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn failed_attach_poisons_primary_source_log() -> TestResult {
     let port = poison_port();

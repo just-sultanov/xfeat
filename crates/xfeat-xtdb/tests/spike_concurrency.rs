@@ -515,7 +515,7 @@ async fn run_concurrent_idempotency_round(
     Ok(outcomes)
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
     let port = kafka_port();
@@ -1212,7 +1212,7 @@ async fn warm_up_dag(
     Ok(started.elapsed())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn concurrent_dag_versions_cas_meets_throughput_and_acyclicity() -> TestResult {
     let port = local_port();
@@ -1481,7 +1481,7 @@ async fn concurrent_dag_versions_cas_meets_throughput_and_acyclicity() -> TestRe
 // XF-3.3: ERASE and compaction confirmation
 // ---------------------------------------------------------------------------
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
     let port = kafka_port();
@@ -1714,7 +1714,7 @@ async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
 // XF-3.4: FOR SYSTEM_TIME AS OF p95 on 10,000 records
 // ---------------------------------------------------------------------------
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn as_of_latency_on_10000_records() -> TestResult {
     let port = kafka_port();
@@ -1961,7 +1961,7 @@ async fn query_all_txs(client: &Client) -> Result<Vec<RecordedTx>, TestError> {
         .collect()
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn x_tx_id_correlation_and_system_time_uniqueness_under_concurrency() -> TestResult {
     const WRITERS: usize = 16;
@@ -2517,7 +2517,7 @@ async fn commit_metadata_tx(
     Ok(rows[0].tx_id)
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn two_step_projector_batch_integrity_watermarks_and_erase() -> TestResult {
     const TX_BATCH_LIMIT: i64 = 4;
@@ -2972,7 +2972,7 @@ fn recovery_volume_operation(script: &str) -> Result<(), TestError> {
     docker_command(&args).map(|_| ())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run xtdb:spike)"]
+#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     remove_recovery_container();

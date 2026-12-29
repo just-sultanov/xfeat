@@ -371,7 +371,7 @@ fn anthropic_guest_request() -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "run via mise run secrets:spike"]
+#[ignore = "run via mise run spike:xf6:test"]
 fn anthropic_base_url_rewrite_injects_api_key_without_raw_key_in_guest() -> TestResult {
     let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
     let response_body = r#"{"id":"msg_test","type":"message","content":[]}"#;
@@ -473,7 +473,7 @@ fn anthropic_base_url_rewrite_injects_api_key_without_raw_key_in_guest() -> Test
 }
 
 #[test]
-#[ignore = "run via mise run secrets:spike"]
+#[ignore = "run via mise run spike:xf6:test"]
 fn dns_rebinding_to_metadata_and_mapped_ipv6_is_blocked() -> TestResult {
     let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
     let (upstream_address, record, upstream_handle) = spawn_tls_upstream(
@@ -559,7 +559,7 @@ fn dns_rebinding_to_metadata_and_mapped_ipv6_is_blocked() -> TestResult {
 }
 
 #[test]
-#[ignore = "run via mise run secrets:spike"]
+#[ignore = "run via mise run spike:xf6:test"]
 fn http_redirect_to_internal_ip_is_blocked_without_following() -> TestResult {
     let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
     let redirect_response = b"HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
@@ -615,7 +615,7 @@ fn http_redirect_to_internal_ip_is_blocked_without_following() -> TestResult {
 }
 
 #[test]
-#[ignore = "run via mise run secrets:spike"]
+#[ignore = "run via mise run spike:xf6:test"]
 fn certificate_and_binding_mismatches_are_rejected() -> TestResult {
     let (ca_der, leaf_der, key_der) = generate_certificate("wrong.example")?;
     let (upstream_address, record, upstream_handle) = spawn_tls_upstream(
@@ -726,7 +726,7 @@ fn certificate_and_binding_mismatches_are_rejected() -> TestResult {
 }
 
 #[test]
-#[ignore = "run via mise run secrets:spike"]
+#[ignore = "run via mise run spike:xf6:test"]
 fn upstream_response_echoing_secret_is_blocked() -> TestResult {
     let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
     let leaked_body = format!(r#"{{"error":"echo","key":"{TEST_SECRET}"}}"#);
@@ -785,7 +785,7 @@ fn spawn_mitm_listener(
 }
 
 #[test]
-#[ignore = "run via mise run secrets:spike"]
+#[ignore = "run via mise run spike:xf6:test"]
 fn optional_ephemeral_ca_mitm_terminates_and_still_injects_header() -> TestResult {
     let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
     let response_body = r#"{"id":"msg_mitm","type":"message","content":[]}"#;

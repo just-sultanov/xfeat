@@ -1,7 +1,7 @@
 //! PostgreSQL 19 integration test for the XF-16 schema, roles, `FORCE RLS`,
 //! signed tenant context, triggers and organization purge state machine.
 //!
-//! Run with `mise run pg:test` against the pinned `pgvector/pgvector:1.0.0-pg19`
+//! Run with `mise run spike:xf16:test` against the pinned `pgvector/pgvector:1.0.0-pg19`
 //! image; the task bootstraps roles as superuser and the test applies sqlx
 //! migrations as `xfeat_owner` without the superuser.
 
@@ -240,7 +240,7 @@ async fn advance_erasure(
     Ok(())
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run pg:test"]
+#[ignore = "requires PostgreSQL 19; run mise run spike:xf16:test"]
 #[tokio::test]
 async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     let owner_url = required_env("XFEAT_PG_TEST_OWNER_URL")?;

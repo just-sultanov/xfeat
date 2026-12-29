@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+#MISE description="Run XF-8 agent session pause/resume on another node spike tests"
+#MISE alias="runtime:spike"
+#MISE tags=["spike"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+redact="$repository_root/mise-tasks/evidence/redact"
+
+main() {
+cd "$repository_root"
+
+if [ "$(uname -s)" != "Linux" ] || [ "$(uname -m)" != "x86_64" ]; then
+  echo "spike:xf8:test: XF-8 requires Linux x86_64" >&2
+  exit 1
+fi
+for tool in docker zig zstd python3 cargo curl; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "spike:xf8:test: missing required tool: $tool" >&2
+    exit 1
+  fi
+done
+
+xtdb_image='ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c'
+seaweed_image='chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef'
+pg_image='pgvector/pgvector:1.0.0-pg19@sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837'
+
+gvisor_version='release-20261228.0'
+gvisor_url="https://github.com/gvisor/gvisor/releases/download/${gvisor_version}/gvisor-x86_64.tar.zstd"
+gvisor_sha256='aa9c5deff6f0c112ebccf9342ecf595a875e4a94fc576ae723cdec42a627834d'
+alpine_version='3.24.4'
+alpine_url="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-${alpine_version}-x86_64.tar.gz"
+alpine_sha256='cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012'
+
+network='xfeat-xf8-net'
+s3_container='xfeat-xf8-s3'
+pg_container='xfeat-xf8-pg'
+xtdb_container='xfeat-xf8-xtdb'
+
+work_directory="$repository_root/target/xf8-spike"
+cache="$work_directory/cache"
+mkdir -p "$cache" "$work_directory/bin"
+
+cleanup() {
+  docker rm -f "$xtdb_container" "$pg_container" "$s3_container" >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
+}
+
+fetch_pinned() {
+  local url="$1"
+  local expected="$2"
+  local destination="$3"
+  if [ ! -f "$destination" ]; then
+    curl -fsSL "$url" -o "${destination}.part"
+    mv "${destination}.part" "$destination"
+  fi
+  local actual
+  actual="$(sha256sum "$destination" | awk '{print $1}')"
+  if [ "$actual" != "$expected" ]; then
+    echo "spike:xf8:test: checksum mismatch for $destination: $actual" >&2
+    exit 1
+  fi
+}
+
+wait_ready() {
+  local name="$1"
+  local url="$2"
+  local attempt=0
+  while [ "$attempt" -lt 90 ]; do
+    attempt=$((attempt + 1))
+    if curl -sf --max-time 3 "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "spike:xf8:test: $name did not become ready at $url" >&2
+  docker logs "$name" >&2 || true
+  return 1
+}
+
+wait_s3() {
+  local name="$1"
+  local port="$2"
+  local attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    local code
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/" || true)"
+    if [ "$code" = '403' ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "spike:xf8:test: SeaweedFS $name S3 gateway is not ready" >&2
+  docker logs "$name" >&2 || true
+  return 1
+}
+
+wait_pg() {
+  local attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    if docker exec "$pg_container" pg_isready -U xfeat -d xfeat >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "spike:xf8:test: PostgreSQL did not become ready" >&2
+  docker logs "$pg_container" >&2 || true
+  return 1
+}
+
+wait_xtdb() {
+  local attempt=0
+  while [ "$attempt" -lt 90 ]; do
+    attempt=$((attempt + 1))
+    local logs
+    logs="$(docker logs "$xtdb_container" 2>&1 || true)"
+    case "$logs" in
+      *'Node started'*)
+        if (exec 3<>/dev/tcp/127.0.0.1/35436) 2>/dev/null; then
+          return 0
+        fi
+        ;;
+    esac
+    sleep 1
+  done
+  echo "spike:xf8:test: XTDB did not become ready" >&2
+  docker logs "$xtdb_container" >&2 || true
+  return 1
+}
+
+gvisor_archive="$cache/gvisor-x86_64-${gvisor_version}.tar.zstd"
+alpine_archive="$cache/alpine-minirootfs-${alpine_version}-x86_64.tar.gz"
+fetch_pinned "$gvisor_url" "$gvisor_sha256" "$gvisor_archive"
+fetch_pinned "$alpine_url" "$alpine_sha256" "$alpine_archive"
+
+if [ ! -x "$work_directory/gvisor/runsc" ]; then
+  rm -rf "$work_directory/gvisor"
+  mkdir -p "$work_directory/gvisor"
+  tar --zstd -xf "$gvisor_archive" -C "$work_directory/gvisor"
+fi
+
+rootfs="$work_directory/rootfs"
+rm -rf "$rootfs" "$work_directory/sandboxes"
+mkdir -p "$rootfs"
+tar -xzf "$alpine_archive" -C "$rootfs"
+mkdir -p "$rootfs/workspace" "$rootfs/run/xf8-host"
+zig cc -target x86_64-linux-musl -static -Os \
+  -o "$work_directory/bin/xf8-session" \
+  crates/xfeat-worker/guest/xf8_session.c
+install -m 0755 "$work_directory/bin/xf8-session" "$rootfs/xf8-session"
+file "$work_directory/bin/xf8-session"
+
+"$work_directory/gvisor/runsc" --version || true
+rustc --version
+cargo --version
+
+cargo test -p xfeat-runtime --lib
+cargo test -p xfeat-worker --lib
+
+cleanup
+trap cleanup EXIT
+
+eval "$(fnox exec -- bash -c 'printf "export XFEAT_DEV_S3_ACCESS_KEY=%q\nexport XFEAT_DEV_S3_SECRET_KEY=%q\nexport XFEAT_DEV_POSTGRES_PASSWORD=%q\nexport AWS_ACCESS_KEY_ID=%q\nexport AWS_SECRET_ACCESS_KEY=%q\n" "$XFEAT_DEV_S3_ACCESS_KEY" "$XFEAT_DEV_S3_SECRET_KEY" "$XFEAT_DEV_POSTGRES_PASSWORD" "$XFEAT_DEV_S3_ACCESS_KEY" "$XFEAT_DEV_S3_SECRET_KEY"')"
+
+docker network create "$network" >/dev/null
+docker run -d --name "$s3_container" --network "$network" --network-alias seaweedfs \
+  -p 127.0.0.1:38333:8333 -p 127.0.0.1:38888:8888 -p 127.0.0.1:39333:9333 \
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e S3_REGION=us-east-1 \
+  "$seaweed_image" server -ip=seaweedfs -ip.bind=0.0.0.0 -master.port=9333 -master.telemetry=false \
+  -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
+wait_ready "$s3_container" 'http://127.0.0.1:39333/cluster/status'
+wait_s3 "$s3_container" 38333
+docker exec -i "$s3_container" /usr/bin/weed shell -master=127.0.0.1:9333 <<'EOF' >/dev/null
+s3.bucket.create -name xfeat-blobs
+EOF
+
+docker run -d --name "$pg_container" --network "$network" --network-alias postgres \
+  -p 127.0.0.1:35432:5432 \
+  -e POSTGRES_USER=xfeat \
+  -e POSTGRES_PASSWORD="$XFEAT_DEV_POSTGRES_PASSWORD" \
+  -e POSTGRES_DB=xfeat \
+  "$pg_image" >/dev/null
+wait_pg
+
+temporary_directory="$(mktemp -d)"
+# shellcheck disable=SC2329 # invoked by the EXIT trap inside main
+cleanup_temporary() {
+  rm -rf "$temporary_directory"
+  cleanup
+}
+trap cleanup_temporary EXIT
+: >"$temporary_directory/bootstrap.sql"
+: >"$temporary_directory/migration.sql"
+awk -v bootstrap_sql="$temporary_directory/bootstrap.sql" -v migration_sql="$temporary_directory/migration.sql" '
+  /^-- migration.sql/ { in_migration = 1; print "SET ROLE xfeat_owner;" > migration_sql; next }
+  { if (in_migration) print > migration_sql; else print > bootstrap_sql }
+' docs/reference/database/postgres-schema.sql
+docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$temporary_directory/bootstrap.sql" >/dev/null
+docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$temporary_directory/migration.sql" >/dev/null
+
+docker run -d --name "$xtdb_container" --network "$network" --network-alias xtdb \
+  -p 127.0.0.1:35436:5432 -p 127.0.0.1:38081:8080 \
+  -v "$repository_root/crates/xfeat-worker/tests/fixtures/xtdb-xf8.yaml:/config/config.yaml:ro" \
+  "$xtdb_image" -f /config/config.yaml >/dev/null
+wait_xtdb
+
+export XFEAT_XF8_S3_URL='http://127.0.0.1:38333'
+export XFEAT_XF8_PG_PORT='35432'
+export XFEAT_XF8_XTDB_PORT='35436'
+export XFEAT_XF8_XTDB_HEALTH_URL='http://127.0.0.1:38081'
+export XFEAT_XF8_PG_PASSWORD="$XFEAT_DEV_POSTGRES_PASSWORD"
+export XFEAT_XF8_S3_ACCESS_KEY="$XFEAT_DEV_S3_ACCESS_KEY"
+export XFEAT_XF8_S3_SECRET_KEY="$XFEAT_DEV_S3_SECRET_KEY"
+export XFEAT_XF8_RUNSC="$work_directory/gvisor/runsc"
+export XFEAT_XF8_ROOTFS="$rootfs"
+export XFEAT_XF8_WORK_DIR="$work_directory"
+
+cargo test -p xfeat-worker --test pause_resume_spike -- --ignored --test-threads=1 --nocapture
+}
+
+main "$@" 2>&1 | "$redact"

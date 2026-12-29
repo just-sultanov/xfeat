@@ -3,7 +3,7 @@
 //! `LeaseReaper`/`ClaimReconciler`, agent retry separation, cancellation
 //! wiring and one-time artifact upload issuance/promotion.
 //!
-//! Run with `mise run xf23:test` against PostgreSQL 19 + XTDB 2.2.1.
+//! Run with `mise run spike:xf23:test` against PostgreSQL 19 + XTDB 2.2.1.
 
 #![allow(clippy::too_many_lines)]
 
@@ -689,7 +689,7 @@ async fn promote_for_claim(superuser: &PgPool, run_id: Uuid) -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run xf23:test"]
+#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run spike:xf23:test"]
 #[tokio::test]
 async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     let owner = connect_owner().await?;

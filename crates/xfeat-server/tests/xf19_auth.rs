@@ -3,7 +3,7 @@
 //! brute-force/enumeration protection, JWKS rotation, JIT refusal, single-use
 //! WS tickets and Run-Scoped JWT keys.
 //!
-//! Run with `mise run xf19:test` against the pinned PostgreSQL 19 image.
+//! Run with `mise run spike:xf19:test` against the pinned PostgreSQL 19 image.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -311,7 +311,7 @@ fn session_from_reply(reply: &Reply) -> TestResult<Session> {
     })
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run xf19:test"]
+#[ignore = "requires PostgreSQL 19; run mise run spike:xf19:test"]
 #[tokio::test]
 async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     let owner = connect_owner().await?;
@@ -1523,7 +1523,7 @@ async fn token_handler(
     }
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run xf19:test"]
+#[ignore = "requires PostgreSQL 19; run mise run spike:xf19:test"]
 #[tokio::test]
 async fn oidc_bff_jwks_rotation_jit_and_run_scoped_jwt() -> TestResult {
     let owner = connect_owner().await?;

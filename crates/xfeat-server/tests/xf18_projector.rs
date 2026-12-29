@@ -2,7 +2,7 @@
 //! Reconciler replay/window/daily checks, stale-read gate and SIGKILL leader
 //! failover with measured latency and projection/export recovery.
 //!
-//! Run with `mise run xf18:test` against the pinned PostgreSQL 19,
+//! Run with `mise run spike:xf18:test` against the pinned PostgreSQL 19,
 //! XTDB 2.2.1, Kafka 4.4.0 and SeaweedFS 4.59 images.
 
 use std::error::Error;
@@ -479,7 +479,7 @@ async fn with_projector_config(
     )
 }
 
-#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-18 stack; run mise run xf18:test"]
+#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-18 stack; run mise run spike:xf18:test"]
 #[tokio::test]
 async fn projector_reconciler_and_stale_read_governance() -> TestResult {
     let owner = connect_owner().await?;
@@ -1466,7 +1466,7 @@ fn xf18_replica_child() -> TestResult {
     })
 }
 
-#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-18 stack; run mise run xf18:test"]
+#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-18 stack; run mise run spike:xf18:test"]
 #[tokio::test]
 async fn leader_failover_sigkill_measures_latency_and_recovers_projection() -> TestResult {
     let owner = connect_owner().await?;
