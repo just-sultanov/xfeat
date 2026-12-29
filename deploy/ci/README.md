@@ -1,18 +1,51 @@
 # CI runners
 
-`.github/workflows/ci.yml` uses hosted `ubuntu-latest` runners for base checks and the dev-compose smoke test, plus three dedicated self-hosted runner pools:
+`.github/workflows/ci.yml` runs on standard GitHub-hosted runners for the public `just-sultanov/xfeat` repository (personal GitHub Free account). Standard runners are free of minute charges for public repositories. GitHub limits the account to 20 concurrent jobs and 6 hours per job, and larger hosted runners are not available on the Free plan.
 
-| Labels (`runs-on`)                   | Required tooling                                                                        | Used by                                               |
-| ------------------------------------ | --------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `self-hosted`, `linux`, `x64`, `kvm` | Docker Engine, `/dev/kvm` readable/writable by the runner user, `kata-runtime`, `runsc` | `XF-1` KVM prerequisite check, sandbox tests, `XF-30` |
-| `self-hosted`, `macOS`, `arm64`      | Docker/Podman, Xcode command line tools, mise                                           | `XF-13`, `XF-51`, `XF-58`                             |
-| `self-hosted`, `Windows`, `x64`      | Docker/WSL2/Hyper-V, Git Bash, mise                                                     | `XF-12`, `XF-51`, `XF-58`                             |
+All build, test and verification commands go through `mise run ...`; workflows only check out the repository, install the pinned mise version (`2026.12.19` via `jdx/mise-action`) and invoke tasks from `mise-tasks/` (ADR-0016, ADR-0021).
 
-All build, test and verification commands go through `mise run ...`; workflows only check out the repository, install the pinned mise version (`2026.12.19`) and invoke tasks from `mise-tasks/`.
+## Workflow jobs
 
-Until the self-hosted runners are registered, the `kvm-sandbox`, `macos-runner` and `windows-runner` jobs are skipped. After registering them, create the repository variable `XFEAT_SELF_HOSTED_RUNNERS=true` to enable those jobs.
+| Job                | Runner (`runs-on`)     | Purpose                                                                                                                                                         |
+| ------------------ | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `changes`          | `ubuntu-latest`        | Detect whether dev-stack paths changed.                                                                                                                         |
+| `checks`           | `ubuntu-latest`        | Run `mise run check`: toolchain, Cargo workspace, Rust checks, `fnox`, Compose model and linters.                                                               |
+| `compose`          | `ubuntu-latest`        | When the dev-stack definition changed (or on `workflow_dispatch`), run `mise run dev:up` and `mise run dev:down`.                                               |
+| `macos-platform`   | `macos-latest`         | Verify the pinned mise toolchain on hosted macOS arm64 via `mise run ci:platform-check`.                                                                        |
+| `windows-platform` | `windows-latest`       | Verify the pinned mise toolchain on hosted Windows x64 via `mise run ci:platform-check` (Git Bash, `shell: bash`).                                              |
+| `integration`      | `ubuntu-latest` matrix | Run verified container-backed integration harnesses, one separate ephemeral job per matrix entry (`timeout-minutes: 60`, `fail-fast: false`, `fetch-depth: 0`). |
 
-## KVM runner prerequisites
+The `integration` matrix contains:
+
+- `spike:xf6:test`
+- `spike:xf16:test`
+- `spike:xf17:test`
+- `spike:xf19:test`
+- `spike:xf20:test`
+- `spike:xf21:test`
+- `spike:xf22:test`
+- `spike:xf23:test`
+
+Each matrix entry gets its own ephemeral `ubuntu-latest` runner, so PostgreSQL/XTDB containers and host ports do not conflict across tasks, and one failing harness does not cancel the others.
+
+These harnesses are not in the hosted integration matrix yet:
+
+- `spike:xf2:test`, `spike:xf5:test`, `spike:xf7:test`, `spike:xf8:test`, `spike:xf9:test`, `spike:xf10:test` and `spike:xf13:test` need KVM/gVisor, a macOS microVM (`libkrun`/`krunkit`) or heavy resources, or have not been verified on hosted runners;
+- `spike:xf18:test` has not been verified on a hosted runner yet.
+
+## Hosted runner capabilities and limits
+
+| Runner           | Architecture and resources                   | Docker and services                                                                        | Virtualization limits                                                                                                                                                                                                                                                                          |
+| ---------------- | -------------------------------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ubuntu-latest`  | x64, 4 CPU, 16 GB RAM, 14 GB SSD             | Docker Engine and Compose are preinstalled; Linux containers and `services:` are supported | No officially supported nested virtualization (experimental); `/dev/kvm` may be present experimentally, but privileged devices, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr`, `--shm-size=4g` and stable KVM are not guaranteed, so Kata/gVisor/KVM harnesses are not in hosted CI |
+| `macos-latest`   | arm64 (Apple M1), 3 CPU, 7 GB RAM, 14 GB SSD | No Docker daemon                                                                           | Nested virtualization, `Hypervisor.framework` and `krunkit` are not officially supported; macOS microVM evidence remains `[REQUIRES VERIFICATION]`                                                                                                                                             |
+| `windows-latest` | x64, Git Bash available                      | Docker targets Windows containers; Linux-service tests run only on `ubuntu-latest`         | Hyper-V and WSL2 are present, but nested virtualization is not officially supported and WSL2 hangs in about 1-2% of jobs; Windows nested virtualization evidence remains `[REQUIRES VERIFICATION]`                                                                                             |
+
+GitHub-hosted runners also enforce the 6-hour job limit and a 14 GB SSD on each standard runner; the `integration` matrix uses 60-minute timeouts to catch hangs early.
+
+## KVM and Kata prerequisites (manual verification)
+
+KVM/Kata/gVisor prerequisites are not part of hosted CI. On a future KVM-capable runner (for example a dedicated or bare-metal Linux host), verify them manually with `mise run ci:kvm-check`:
 
 ```sh
 # On the Linux runner host, as root:
@@ -23,4 +56,6 @@ kata-runtime --version
 runsc --version
 ```
 
-`mise run ci:kvm-check` fails unless `/dev/kvm` is a character device readable and writable by the runner user and both `kata-runtime` and `runsc` are on `PATH`.
+`mise run ci:kvm-check` fails unless `/dev/kvm` is a character device readable and writable by the runner user and both `kata-runtime` and `runsc` are on `PATH`. No self-hosted runner pool or `XFEAT_SELF_HOSTED_RUNNERS` variable is configured.
+
+The `XF-30` gate ("3 consecutive runs in CI with a KVM runner") remains open; hosted CI does not close it. Standard GitHub-hosted Ubuntu runners do not officially support nested virtualization (experimental): `/dev/kvm` may be present experimentally, but Kata/gVisor also require privileged access, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr`, `--shm-size=4g` and stable KVM, which hosted runners do not guarantee. KVM/Kata verification stays `[REQUIRES VERIFICATION]` until a KVM-capable runner (dedicated or bare-metal) exists.

@@ -8,7 +8,7 @@
 - DoD items covered here:
   - `mise install && mise run check && mise run lint:naming && mise run dev:up` passes from a clean working tree;
   - all six dev services pass healthchecks;
-  - `/dev/kvm`, `kata-runtime` and `runsc` are confirmed on the KVM CI runner (deferred until a runner is registered — see Outcome);
+  - `/dev/kvm`, `kata-runtime` and `runsc` are confirmed on a KVM-capable runner (deferred: no KVM-capable runner is registered and hosted CI does not guarantee KVM/Kata/gVisor prerequisites — see Outcome);
   - brand/domain/package clearance has a documented outcome (package and domain ownership confirmed; formal trademark clearance deferred by the project owner on 2026-12-27 — see Clearance records).
 
 ## Environment
@@ -132,16 +132,18 @@ The six services and buckets were created on the first start (`xfeat-blobs`, `xf
 
 ### CI pipeline
 
+Updated 2026-12-29: the workflow was migrated from self-hosted runner jobs to standard GitHub-hosted runners with a containerized integration matrix (ADR-0021).
+
 `.github/workflows/ci.yml` defines:
 
 - `changes` — hosted `ubuntu-latest`: computes whether dev-stack paths changed;
-- `checks` — hosted `ubuntu-latest`: `mise run check`, `mise run lint:naming`;
+- `checks` — hosted `ubuntu-latest`: `mise run check`;
 - `compose` — hosted `ubuntu-latest`, gated on `changes` (`dev_stack == 'true'`): `mise run dev:up`, then `mise run dev:down`; manual `workflow_dispatch` runs always run it;
-- `kvm-sandbox` — `[self-hosted, linux, x64, kvm]`: `mise run ci:kvm-check`;
-- `macos-runner` — `[self-hosted, macOS, arm64]`: `mise run ci:platform-check`;
-- `windows-runner` — `[self-hosted, Windows, x64]`: `mise run ci:platform-check`.
+- `macos-platform` — hosted `macos-latest`: `mise run ci:platform-check`;
+- `windows-platform` — hosted `windows-latest`: `mise run ci:platform-check` (shell `bash`);
+- `integration` — hosted `ubuntu-latest` matrix with `fail-fast: false`, one ephemeral job per task: `spike:xf6:test`, `spike:xf16:test`, `spike:xf17:test`, `spike:xf19:test`, `spike:xf20:test`, `spike:xf21:test`, `spike:xf22:test`, `spike:xf23:test`.
 
-The three self-hosted jobs are skipped until repository variable `XFEAT_SELF_HOSTED_RUNNERS` is set to `true`; this keeps hosted checks green while no self-hosted runners are registered. Runner prerequisites are documented in `deploy/ci/README.md`. All build/test steps go through `mise` tasks; no `Makefile`/`justfile` exists.
+The former gated self-hosted jobs (`kvm-sandbox`, `macos-runner`, `windows-runner`) and the `XFEAT_SELF_HOSTED_RUNNERS` variable were removed; no self-hosted runner pool is configured. KVM/Kata/gVisor prerequisites are not part of hosted CI: standard GitHub-hosted Ubuntu runners do not officially support nested virtualization (experimental) and do not guarantee privileged devices, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr`, `--shm-size=4g` and stable KVM. `mise run ci:kvm-check` remains a manual prerequisite check for a future KVM-capable runner (dedicated or bare-metal), and the `XF-30` gate ("3 consecutive runs in CI with a KVM runner") stays open. Runner capabilities, limits and the excluded harnesses are documented in `deploy/ci/README.md` and ADR-0021. All build/test steps go through `mise` tasks; no `Makefile`/`justfile` exists.
 
 ## Outcome
 
@@ -152,12 +154,12 @@ Proven in this environment:
 - exact toolchain pins and workspace lint configuration are applied;
 - naming lint passes on the repository and fails on a forbidden-token probe;
 - the pinned six-service dev stack comes up clean and all healthchecks, buckets and COOP/COEP headers pass;
-- the CI workflow, KVM check task and self-hosted runner job definitions exist;
+- the hosted CI workflow, `ci:platform-check`/`ci:kvm-check` tasks and runner capacity documentation exist;
 - crates.io `xfeat` ownership and `xfeat.net`/`xfeat.ru` ownership are confirmed (see Clearance records).
 
 The project owner accepted merging `XF-1` with the following verification deferred (not required for closing `XF-1`):
 
-- **KVM CI runner:** no self-hosted Linux runner with `/dev/kvm` is registered yet, so `/dev/kvm`, `kata-runtime` and `runsc` on that runner remain `[REQUIRES VERIFICATION]`. When the runner is registered, run `mise run ci:kvm-check` and set repository variable `XFEAT_SELF_HOSTED_RUNNERS=true` to enable the self-hosted jobs. This must be verified before sandbox tests and `XF-30`.
+- **KVM CI runner:** no KVM-capable runner with `/dev/kvm` is registered yet. Standard GitHub-hosted Ubuntu runners do not officially support nested virtualization (experimental); `/dev/kvm` may appear experimentally, but Kata/gVisor require privileged access, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr`, `--shm-size=4g` and stable KVM, which hosted runners do not guarantee. Therefore `/dev/kvm`, `kata-runtime` and `runsc` on a KVM-capable runner (dedicated or bare-metal) remain `[REQUIRES VERIFICATION]`. `mise run ci:kvm-check` remains a manual check for a future KVM-capable runner; hosted CI does not close the `XF-30` gate ("3 consecutive runs in CI with a KVM runner"). This must be verified before sandbox tests and `XF-30`.
 - **R7-BRAND-01 clearance:** formal trademark clearance in target jurisdictions/classes by a specialist is deferred for now by the project owner. Package/domain ownership is confirmed; keep `XFeat` as the working name, and complete clearance (or rename/restrict usage) before public launch / `XF-59`.
 
 ## Clearance records

@@ -11,7 +11,7 @@ XFeat is a platform for orchestrating AI development agents: multi-user task con
 - Docker Engine or Docker Desktop with the Compose plugin — needed for the dev stack.
 - Optional: [GitHub CLI](https://cli.github.com/) (`gh`) for the issue and pull request workflow.
 
-Self-hosted KVM/macOS/Windows runner requirements are listed in [`deploy/ci/README.md`](deploy/ci/README.md).
+CI uses standard GitHub-hosted runners (`ubuntu-latest`, `macos-latest`, `windows-latest`). Runner capabilities, the containerized integration test matrix and manual KVM prerequisites are described in [`deploy/ci/README.md`](deploy/ci/README.md) and [ADR-0021](docs/adr/0021-hosted-ci-runners-and-containerized-integration-tests.md).
 
 ## Local setup
 
