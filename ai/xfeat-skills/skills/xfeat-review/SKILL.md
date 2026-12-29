@@ -31,6 +31,8 @@ Run this checklist on the diff and its related docs; report concrete files/lines
 
 4. **Naming and data model**
    - Check full canonical names (`organization_id`, `projection_*`, `repository_id`, `change_sets`, `owner_team_id`, `secret_id`) and absence of forbidden abbreviations (short forms of `organization`, `repository`, `project` and `change_set`; rules live in `_typos.toml` and `mise run lint:naming`).
+   - Review-only rules `typos` cannot enforce: no `_md`/`_json` field suffixes; use `reference`/`references` instead of `ref`/`refs` in identifiers (Git wire `refs/...`, `refname`, `refspec` and `oid` exempt).
+   - Role values are domain-prefixed (`organization_*`, `project_*`, `team_lead`/`team_member`) and never bare `owner`/`admin`/`member`/`auditor`/`viewer`/`lead` in contracts or docs; local short Rust names are allowed only for `ctx`, `dir`, `env` and `arg` (`args`) — the `c`+`x` shorthand is forbidden and must be `ctx`.
    - Check `UserId` vs `OrganizationMemberId` boundaries, UUIDv7, `agent_runtime_kind`, and `runs.status ↔ run_queue.status` mapping.
 
 5. **Verification / honesty**

@@ -254,14 +254,14 @@ impl From<tonic::transport::Error> for WorkerGrpcServerError {
 }
 
 pub struct WorkerGrpcServerHandle {
-    addr: SocketAddr,
+    address: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl WorkerGrpcServerHandle {
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn address(&self) -> SocketAddr {
+        self.address
     }
 
     pub async fn shutdown(self) {
@@ -279,7 +279,7 @@ pub async fn spawn_worker_grpc_server(
     server_certificate: &IssuedServerCertificate,
 ) -> Result<WorkerGrpcServerHandle, WorkerGrpcServerError> {
     let listener = TcpListener::bind(bind).await?;
-    let addr = listener.local_addr()?;
+    let address = listener.local_addr()?;
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     let identity = Identity::from_pem(
         server_certificate.certificate_pem.as_bytes(),
@@ -313,7 +313,7 @@ pub async fn spawn_worker_grpc_server(
             .await;
     });
     Ok(WorkerGrpcServerHandle {
-        addr,
+        address,
         shutdown_tx,
         task,
     })
@@ -904,13 +904,13 @@ async fn load_policy_layers(
     let project_row = project_rows
         .first()
         .ok_or_else(|| Status::not_found("project not found"))?;
-    let project_policy_json_text: String = project_row
+    let project_policy_text: String = project_row
         .try_get("sandbox_policy")
         .map_err(|error| Status::internal(error.to_string()))?;
-    let project_policy_json: Value = serde_json::from_str(&project_policy_json_text)
+    let project_policy_document: Value = serde_json::from_str(&project_policy_text)
         .map_err(|error| Status::internal(format!("invalid project policy JSON: {error}")))?;
     let mut project_policy: SandboxPolicy =
-        serde_json::from_value(project_policy_json.clone()).unwrap_or_default();
+        serde_json::from_value(project_policy_document.clone()).unwrap_or_default();
     let project_required_attested: String = project_row
         .try_get("require_attested_sandbox")
         .map_err(|error| Status::internal(error.to_string()))?;
@@ -938,13 +938,13 @@ async fn load_policy_layers(
     let agent_row = agent_rows
         .first()
         .ok_or_else(|| Status::not_found("agent not found"))?;
-    let agent_policy_json_text: String = agent_row
+    let agent_policy_text: String = agent_row
         .try_get("sandbox_policy")
         .map_err(|error| Status::internal(error.to_string()))?;
-    let agent_policy_json: Value = serde_json::from_str(&agent_policy_json_text)
+    let agent_policy_document: Value = serde_json::from_str(&agent_policy_text)
         .map_err(|error| Status::internal(format!("invalid agent policy JSON: {error}")))?;
     let agent_policy: SandboxPolicy =
-        serde_json::from_value(agent_policy_json.clone()).unwrap_or_default();
+        serde_json::from_value(agent_policy_document.clone()).unwrap_or_default();
 
     let agent_snapshot = json!({
         "agent_id": agent_id,
@@ -957,7 +957,7 @@ async fn load_policy_layers(
         "default_repositories": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("default_repositories").unwrap_or_else(|_| "[]".to_string())).unwrap_or_else(|_| json!([])),
         "capabilities": serde_json::from_str::<Value>(&agent_row.try_get::<_, String>("capabilities").unwrap_or_else(|_| "{}".to_string())).unwrap_or_else(|_| json!({})),
         "system_prompt_sha256": agent_row.try_get::<_, Option<String>>("system_prompt_sha256").ok().flatten(),
-        "sandbox_policy": agent_policy_json,
+        "sandbox_policy": agent_policy_document,
     });
     Ok((
         vec![
@@ -967,8 +967,8 @@ async fn load_policy_layers(
             agent_policy,
         ],
         agent_snapshot,
-        project_policy_json,
-        agent_policy_json,
+        project_policy_document,
+        agent_policy_document,
     ))
 }
 
@@ -2440,7 +2440,7 @@ impl WorkerGrpcService {
         let blob_store = self.blob_store.as_ref().ok_or_else(|| {
             Status::unavailable("blob store is not configured for PrepareRunContext")
         })?;
-        let (layers, agent_snapshot, _project_policy_json, _agent_policy_json) =
+        let (layers, agent_snapshot, _project_policy_document, _agent_policy_document) =
             load_policy_layers(
                 self,
                 &client,
@@ -2486,7 +2486,7 @@ impl WorkerGrpcService {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let skills_refs = agent_snapshot
+        let skill_references = agent_snapshot
             .get("skill_references")
             .cloned()
             .unwrap_or_else(|| json!([]));
@@ -2525,7 +2525,7 @@ impl WorkerGrpcService {
             },
             "system_prompt_sha256": system_prompt_sha,
             "skills_lock_sha256": skills_lock,
-            "skill_references": skills_refs,
+            "skill_references": skill_references,
         });
         let prompt_bytes = serde_json::to_vec(&prompt_bundle)
             .map_err(|error| Status::internal(error.to_string()))?;
@@ -2574,9 +2574,9 @@ impl WorkerGrpcService {
         ];
         let sandbox_attestation = SandboxAttestationStatus::parse(&node.attestation_status)
             .map_err(|error| Status::internal(error.message().to_string()))?;
-        let workspace_json = serde_json::to_string(&workspace_repositories)
+        let workspace_repositories_text = serde_json::to_string(&workspace_repositories)
             .map_err(|error| Status::internal(error.to_string()))?;
-        let skills_json = serde_json::to_string(&skills_refs)
+        let skill_references_text = serde_json::to_string(&skill_references)
             .map_err(|error| Status::internal(error.to_string()))?;
         let required_tier = required_isolation_tier.as_str();
         let snapshot_system_text = format_xtdb_timestamp(snapshot_now);
@@ -2594,7 +2594,7 @@ impl WorkerGrpcService {
                selected_sandbox_runtime: {}, sandbox_attestation_status: {}, \
                effective_sandbox_policy_s3_key: {}, sandbox_policy_sha256: {}, \
                workspace_repositories: {}, sandbox_image_digest: {}, \
-               memory_references: '[]', secret_ids_bound: '[]', secret_names_bound: '[]', \
+               memory_references: '[]', secret_ids_bound: '[]', secret_names_bound: [], \
                prompt_bundle_s3_key: {}, prompt_bundle_sha256: {}, \
                prompt_bundle_size_bytes: {}::BIGINT }}; \
              UPDATE runs SET context_manifest_id = {}, snapshot_system_time = TIMESTAMP {}, \
@@ -2611,7 +2611,7 @@ impl WorkerGrpcService {
             sql_literal(&snapshot_valid_text),
             task_version,
             agent_profile_version,
-            sql_literal(&skills_json),
+            sql_literal(&skill_references_text),
             sql_literal(&skills_lock),
             sql_literal(&agent_blob.s3_key),
             sql_literal(&agent_blob.sha256_hex),
@@ -2620,7 +2620,7 @@ impl WorkerGrpcService {
             sql_literal(sandbox_attestation.as_str()),
             sql_literal(&policy_blob.s3_key),
             sql_literal(&policy_blob.sha256_hex),
-            sql_literal(&workspace_json),
+            sql_literal(&workspace_repositories_text),
             sql_literal(&sandbox_image_digest),
             sql_literal(&prompt_blob.s3_key),
             sql_literal(&prompt_blob.sha256_hex),
@@ -2723,7 +2723,7 @@ impl WorkerGrpcService {
             snapshot_valid_time: snapshot_now,
             task_version,
             agent_profile_version,
-            skill_bundles_pinned: skills_refs.clone(),
+            skill_bundles_pinned: skill_references.clone(),
             skills_lock_sha256: skills_lock,
             agent_config_snapshot_s3_key: agent_blob.s3_key,
             agent_config_sha256: agent_blob.sha256_hex,

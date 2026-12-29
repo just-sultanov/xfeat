@@ -42,9 +42,9 @@ alpine_url="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-m
 alpine_sha256='cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012'
 lab_image='debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979'
 
-workdir="$repository_root/target/xf5-spike"
-cache="$workdir/cache"
-mkdir -p "$cache" "$workdir/bin"
+work_directory="$repository_root/target/xf5-spike"
+cache="$work_directory/cache"
+mkdir -p "$cache" "$work_directory/bin"
 
 fetch_pinned() {
   local url="$1"
@@ -73,33 +73,33 @@ echo "sandbox:linux-spike: gVisor $gvisor_version sha256=$gvisor_sha256"
 echo "sandbox:linux-spike: Kata $kata_version sha256=$kata_sha256"
 echo "sandbox:linux-spike: Alpine $alpine_version sha256=$alpine_sha256"
 
-if [ ! -x "$workdir/gvisor/runsc" ]; then
-  rm -rf "$workdir/gvisor"
-  mkdir -p "$workdir/gvisor"
-  tar --zstd -xf "$gvisor_archive" -C "$workdir/gvisor"
+if [ ! -x "$work_directory/gvisor/runsc" ]; then
+  rm -rf "$work_directory/gvisor"
+  mkdir -p "$work_directory/gvisor"
+  tar --zstd -xf "$gvisor_archive" -C "$work_directory/gvisor"
 fi
-if [ ! -x "$workdir/kata/opt/kata/bin/containerd-shim-kata-v2" ]; then
-  rm -rf "$workdir/kata"
-  mkdir -p "$workdir/kata"
-  tar --zstd -xf "$kata_archive" -C "$workdir/kata"
+if [ ! -x "$work_directory/kata/opt/kata/bin/containerd-shim-kata-v2" ]; then
+  rm -rf "$work_directory/kata"
+  mkdir -p "$work_directory/kata"
+  tar --zstd -xf "$kata_archive" -C "$work_directory/kata"
 fi
 
-rm -rf "$workdir/rootfs"
-mkdir -p "$workdir/rootfs"
-tar -xzf "$alpine_archive" -C "$workdir/rootfs"
-mkdir -p "$workdir/rootfs/workspace" "$workdir/rootfs/run/xf5-host" "$workdir/rootfs/sys/fs/cgroup"
+rm -rf "$work_directory/rootfs"
+mkdir -p "$work_directory/rootfs"
+tar -xzf "$alpine_archive" -C "$work_directory/rootfs"
+mkdir -p "$work_directory/rootfs/workspace" "$work_directory/rootfs/run/xf5-host" "$work_directory/rootfs/sys/fs/cgroup"
 
 zig cc -target x86_64-linux-musl -static -Os \
-  -o "$workdir/bin/xf5-probe" \
+  -o "$work_directory/bin/xf5-probe" \
   crates/xfeat-sandbox/guest/xf5_probe.c
 zig cc -target x86_64-linux-musl -static -Os \
-  -o "$workdir/bin/xf5-vsock-host" \
+  -o "$work_directory/bin/xf5-vsock-host" \
   crates/xfeat-sandbox/guest/xf5_vsock_host.c
-install -m 0755 "$workdir/bin/xf5-probe" "$workdir/rootfs/xf5-probe"
-file "$workdir/bin/xf5-probe" "$workdir/bin/xf5-vsock-host"
+install -m 0755 "$work_directory/bin/xf5-probe" "$work_directory/rootfs/xf5-probe"
+file "$work_directory/bin/xf5-probe" "$work_directory/bin/xf5-vsock-host"
 
-"$workdir/gvisor/runsc" --version
-"$workdir/kata/opt/kata/bin/kata-runtime" --version || true
+"$work_directory/gvisor/runsc" --version
+"$work_directory/kata/opt/kata/bin/kata-runtime" --version || true
 /usr/bin/ctr --version || true
 
 cargo test -p xfeat-sandbox --lib
@@ -122,12 +122,12 @@ if [ -z "$test_binary" ] || [ ! -x "$test_binary" ]; then
   echo "sandbox:linux-spike: could not locate the linux_spike test binary" >&2
   exit 1
 fi
-install -m 0755 "$test_binary" "$workdir/bin/xf5-linux-spike-test"
+install -m 0755 "$test_binary" "$work_directory/bin/xf5-linux-spike-test"
 
-XFEAT_XF5_WORK_DIR="$workdir" \
-XFEAT_XF5_ROOTFS="$workdir/rootfs" \
-XFEAT_XF5_GVISOR_BIN="$workdir/gvisor/runsc" \
-  "$workdir/bin/xf5-linux-spike-test" gvisor_ --ignored --test-threads=1 --nocapture
+XFEAT_XF5_WORK_DIR="$work_directory" \
+XFEAT_XF5_ROOTFS="$work_directory/rootfs" \
+XFEAT_XF5_GVISOR_BIN="$work_directory/gvisor/runsc" \
+  "$work_directory/bin/xf5-linux-spike-test" gvisor_ --ignored --test-threads=1 --nocapture
 
 docker run --rm --privileged \
   --device /dev/kvm \
@@ -136,8 +136,8 @@ docker run --rm --privileged \
   --network host \
   --cgroupns=host \
   --shm-size=4g \
-  -v "$workdir:/work" \
-  -v "$workdir/kata/opt/kata:/opt/kata:ro" \
+  -v "$work_directory:/work" \
+  -v "$work_directory/kata/opt/kata:/opt/kata:ro" \
   -v /usr/bin/containerd:/usr/bin/containerd:ro \
   -v /usr/bin/ctr:/usr/bin/ctr:ro \
   -e PATH=/opt/kata/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

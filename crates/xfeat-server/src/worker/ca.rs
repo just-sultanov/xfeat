@@ -84,20 +84,20 @@ impl NodeCertAuthority {
     /// Generates a fresh internal CA (development/single-process bootstrap).
     pub fn generate() -> Result<Self, CaError> {
         let key = KeyPair::generate()?;
-        let mut params = CertificateParams::new(vec!["xfeat-internal-node-ca".to_string()])?;
-        params.distinguished_name = DistinguishedName::new();
-        params
+        let mut parameters = CertificateParams::new(vec!["xfeat-internal-node-ca".to_string()])?;
+        parameters.distinguished_name = DistinguishedName::new();
+        parameters
             .distinguished_name
             .push(DnType::CommonName, "XFeat Internal Node CA");
-        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        params.key_usages = vec![
+        parameters.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        parameters.key_usages = vec![
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
             KeyUsagePurpose::DigitalSignature,
         ];
-        params.not_before = OffsetDateTime::now_utc() - time::Duration::minutes(5);
-        params.not_after = OffsetDateTime::now_utc() + time::Duration::days(3650);
-        let cert = params.self_signed(&key)?;
+        parameters.not_before = OffsetDateTime::now_utc() - time::Duration::minutes(5);
+        parameters.not_after = OffsetDateTime::now_utc() + time::Duration::days(3650);
+        let cert = parameters.self_signed(&key)?;
         Ok(Self {
             ca_certificate_pem: cert.pem(),
             ca_private_key_pem: key.serialize_pem(),
@@ -131,32 +131,32 @@ impl NodeCertAuthority {
         node_id: Uuid,
         scope: &str,
     ) -> Result<IssuedNodeCertificate, CaError> {
-        let mut csr = CertificateSigningRequestParams::from_pem(csr_pem)
+        let mut certificate_signing_request = CertificateSigningRequestParams::from_pem(csr_pem)
             .map_err(|error| CaError::InvalidCsr(error.to_string()))?;
         let spiffe_id = Self::node_spiffe_id(organization_id, node_id, scope);
         let ia5: rcgen::string::Ia5String = spiffe_id
             .as_str()
             .try_into()
             .map_err(|error: rcgen::Error| CaError::InvalidCsr(error.to_string()))?;
-        let mut params = csr.params;
-        params.distinguished_name = DistinguishedName::new();
-        params
+        let mut parameters = certificate_signing_request.params;
+        parameters.distinguished_name = DistinguishedName::new();
+        parameters
             .distinguished_name
             .push(DnType::CommonName, format!("xfeat-node-{node_id}"));
-        params.subject_alt_names = vec![SanType::URI(ia5)];
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        parameters.subject_alt_names = vec![SanType::URI(ia5)];
+        parameters.is_ca = IsCa::NoCa;
+        parameters.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let now = OffsetDateTime::now_utc();
         let expires = now + time::Duration::days(NODE_CERT_TTL_DAYS);
-        params.not_before = now - time::Duration::minutes(5);
-        params.not_after = expires;
-        params.serial_number = Some(SerialNumber::from_slice(&Uuid::now_v7().into_bytes()));
-        csr.params = params;
+        parameters.not_before = now - time::Duration::minutes(5);
+        parameters.not_after = expires;
+        parameters.serial_number = Some(SerialNumber::from_slice(&Uuid::now_v7().into_bytes()));
+        certificate_signing_request.params = parameters;
 
         let ca_key = KeyPair::from_pem(&self.ca_private_key_pem)?;
         let issuer = Issuer::from_ca_cert_pem(&self.ca_certificate_pem, ca_key)?;
-        let certificate = csr.signed_by(&issuer)?;
+        let certificate = certificate_signing_request.signed_by(&issuer)?;
         let der = certificate.der();
         let fingerprint = sha256_hex(der.as_ref());
         let expires_at =
@@ -178,22 +178,22 @@ impl NodeCertAuthority {
         dns_names: &[String],
     ) -> Result<IssuedServerCertificate, CaError> {
         let key = KeyPair::generate()?;
-        let mut params = CertificateParams::new(dns_names.to_vec())?;
-        params.distinguished_name = DistinguishedName::new();
-        params
+        let mut parameters = CertificateParams::new(dns_names.to_vec())?;
+        parameters.distinguished_name = DistinguishedName::new();
+        parameters
             .distinguished_name
             .push(DnType::CommonName, "xfeat-server");
-        params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        parameters.is_ca = IsCa::NoCa;
+        parameters.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        parameters.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let now = OffsetDateTime::now_utc();
         let expires = now + time::Duration::days(NODE_CERT_TTL_DAYS);
-        params.not_before = now - time::Duration::minutes(5);
-        params.not_after = expires;
-        params.serial_number = Some(SerialNumber::from_slice(&Uuid::now_v7().into_bytes()));
+        parameters.not_before = now - time::Duration::minutes(5);
+        parameters.not_after = expires;
+        parameters.serial_number = Some(SerialNumber::from_slice(&Uuid::now_v7().into_bytes()));
         let ca_key = KeyPair::from_pem(&self.ca_private_key_pem)?;
         let issuer = Issuer::from_ca_cert_pem(&self.ca_certificate_pem, ca_key)?;
-        let certificate = params.signed_by(&key, &issuer)?;
+        let certificate = parameters.signed_by(&key, &issuer)?;
         let expires_at =
             DateTime::<Utc>::from_timestamp(expires.unix_timestamp(), 0).ok_or_else(|| {
                 CaError::InvalidCertificate("certificate expiry overflow".to_string())
@@ -317,11 +317,16 @@ mod tests {
     fn issues_and_parses_csr_bound_certificate() -> Result<(), Box<dyn std::error::Error>> {
         let ca = NodeCertAuthority::generate()?;
         let node_key = KeyPair::generate()?;
-        let params = CertificateParams::new(Vec::new())?;
-        let csr = params.serialize_request(&node_key)?.pem()?;
+        let parameters = CertificateParams::new(Vec::new())?;
+        let certificate_request_pem = parameters.serialize_request(&node_key)?.pem()?;
         let organization = Uuid::now_v7();
         let node = Uuid::now_v7();
-        let issued = ca.issue_node_certificate(&csr, organization, node, "personal_local")?;
+        let issued = ca.issue_node_certificate(
+            &certificate_request_pem,
+            organization,
+            node,
+            "personal_local",
+        )?;
         assert!(issued.spiffe_id.contains(&organization.to_string()));
         assert_eq!(issued.cert_fingerprint.len(), 64);
         let der = pem_parse(&issued.certificate_pem)?;

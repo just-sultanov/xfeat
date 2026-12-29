@@ -34,7 +34,7 @@ pub use ssh_signing::{
 pub use tls::TlsClient;
 
 /// Prefix reserved for Secretless Proxy placeholders (`docs/architecture/api-contracts.md`).
-pub const SECRET_REF_PLACEHOLDER_PREFIX: &str = "__XFEAT_SECRET_REF_";
+pub const SECRET_REFERENCE_PLACEHOLDER_PREFIX: &str = "__XFEAT_SECRET_REFERENCE_";
 /// Environment variable used by Anthropic/Claude Code clients for `base_url_rewrite`.
 pub const ANTHROPIC_BASE_URL_ENV: &str = "ANTHROPIC_BASE_URL";
 /// Environment variable used by OpenAI-compatible clients for `base_url_rewrite`.

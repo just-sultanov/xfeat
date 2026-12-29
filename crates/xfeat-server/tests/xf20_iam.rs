@@ -538,7 +538,7 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
     let server = spawn_api_server("127.0.0.1:0", auth, iam)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let base = format!("http://{}", server.addr());
+    let base = format!("http://{}", server.address());
     let client = http_client()?;
     let fixture = seed_fixture(&owner_pool, &superuser, &client, &base).await?;
     let organization = fixture.organization_id;

@@ -777,7 +777,7 @@ paths:
         Requires `organization_admin+`. Uniqueness of `slug` is checked inside
         the XTDB DML transaction with `ASSERT NOT EXISTS` (`409
         SLUG_ALREADY_EXISTS`). The same transaction creates
-        `dag_versions(project:<id>, version=0)`. The project policy must not
+        `dag_versions(project:<project_id>, version=0)`. The project policy must not
         weaken the parent/organization floor (`422 SANDBOX_POLICY_WEAKENING`).
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
@@ -1761,8 +1761,8 @@ paths:
         escalated) team, or the final escalation level with
         `organization_admin+`, **and** explicit RBAC on `target_project_id`.
         Self-approval is forbidden (`403 SELF_APPROVAL_FORBIDDEN`) unless
-        `organizations.policy.allow_self_approval = true`; a missing team
-        lead role returns `403 APPROVAL_LEAD_REQUIRED` and missing RBAC on the
+        `organizations.policy.allow_self_approval = true`; a missing `team_lead`
+        role returns `403 APPROVAL_TEAM_LEAD_REQUIRED` and missing RBAC on the
         target project returns `403 APPROVAL_PROJECT_ACCESS_DENIED`.
         Approving the last pending approval atomically transitions the run
         `waiting_human -> queued`, bumps `fencing_token`, records

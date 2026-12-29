@@ -177,11 +177,11 @@ mod tests {
             allowed_sandbox_runtimes: vec![SandboxRuntime::Kata],
             ..NodeSelector::default()
         };
-        let project_json = r#"{
+        let project_policy_text = r#"{
             "isolation":{"required_isolation_tier":"microvm"},
             "require_attested_sandbox":true
         }"#;
-        let policy: Result<SandboxPolicy, _> = serde_json::from_str(project_json);
+        let policy: Result<SandboxPolicy, _> = serde_json::from_str(project_policy_text);
         assert!(policy.is_ok());
         let project = if let Ok(policy) = policy {
             NodeSelector::from_sandbox_policy(&policy, true)

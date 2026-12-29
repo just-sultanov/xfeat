@@ -5,6 +5,7 @@ extend-exclude = [
   ".git/**",
   ".agents/**",
   ".opencode/**",
+  ".apm-local/**",
   "apm_modules/**",
   "assets/**",
   ".plans/**",
@@ -13,7 +14,8 @@ extend-exclude = [
   "crates/xfeat-ui/assets/**",
   # This file defines forbidden words as corrections; it must not flag itself.
   "_typos.toml",
-  # Historical decision records and verification evidence quote old names.
+  # Historical decision records and verification evidence quote old names;
+  # docs/adr/** also keeps README.md readable while its index links old filenames.
   "docs/glossary.md",
   "docs/adr/**",
   "docs/spikes/**",
@@ -23,7 +25,8 @@ extend-exclude = [
 # Ignore hostnames and URLs so that .org domains and repository names in
 # references are not treated as domain abbreviations.
 extend-ignore-re = [
-  "(?i)(?:https?|file)://[^\\s<>')]+",
+  "(?i)(?:https?|file|ssh|git)://[^\\s<>')]+",
+  "(?i)\\bgit@[A-Za-z0-9.-]+:[^\\s<>')]+",
   "(?i)\\b[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.org\\b",
 ]
 
@@ -40,6 +43,9 @@ projs = "projects"
 changeset = "change_set"
 changesets = "change_sets"
 cx = "ctx"
+organisation = "organization"
+organisations = "organizations"
+sanitisation = "sanitization"
 
 # RPO/RTO are standard disaster-recovery recovery-point/recovery-time acronyms.
 # EDN is XTDB's Extensible Data Notation serialization format.

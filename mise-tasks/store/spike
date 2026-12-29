@@ -171,16 +171,16 @@ docker run -d --name "$pg_container" --network "$network" --network-alias postgr
   -c listen_addresses='*' >/dev/null
 wait_pg
 
-tmp_dir="$(mktemp -d)"
-trap 'rm -rf "$tmp_dir"; cleanup' EXIT
-: >"$tmp_dir/bootstrap.sql"
-: >"$tmp_dir/migration.sql"
-awk -v boot="$tmp_dir/bootstrap.sql" -v mig="$tmp_dir/migration.sql" '
-  /^-- migration.sql/ { in_migration = 1; print "SET ROLE xfeat_owner;" > mig; next }
-  { if (in_migration) print > mig; else print > boot }
+temporary_directory="$(mktemp -d)"
+trap 'rm -rf "$temporary_directory"; cleanup' EXIT
+: >"$temporary_directory/bootstrap.sql"
+: >"$temporary_directory/migration.sql"
+awk -v bootstrap_sql="$temporary_directory/bootstrap.sql" -v migration_sql="$temporary_directory/migration.sql" '
+  /^-- migration.sql/ { in_migration = 1; print "SET ROLE xfeat_owner;" > migration_sql; next }
+  { if (in_migration) print > migration_sql; else print > bootstrap_sql }
 ' docs/reference/database/postgres-schema.sql
-docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$tmp_dir/bootstrap.sql" >/dev/null
-docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$tmp_dir/migration.sql" >/dev/null
+docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$temporary_directory/bootstrap.sql" >/dev/null
+docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$temporary_directory/migration.sql" >/dev/null
 
 docker run -d --name "$xtdb_container" --network "$network" --network-alias xtdb \
   -p 127.0.0.1:15436:5432 -p 127.0.0.1:18081:8080 \

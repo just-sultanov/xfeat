@@ -1485,8 +1485,11 @@ pub(super) async fn add_task_dependency(
                 false,
                 None,
             )),
-            Ok(IdempotentTaskDependencyOutcome::Replayed { status, body_json }) => {
-                let body: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
+            Ok(IdempotentTaskDependencyOutcome::Replayed {
+                status,
+                response_body,
+            }) => {
+                let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
                 Ok(json_response(
                     u16::try_from(status).unwrap_or(201),
                     body,
@@ -1592,8 +1595,11 @@ pub(super) async fn remove_task_dependency(
             Ok(IdempotentTaskDependencyRemovalOutcome::Removed { tx_id, .. }) => {
                 Ok(json_response(200, response_body, false, Some(tx_id)))
             }
-            Ok(IdempotentTaskDependencyRemovalOutcome::Replayed { status, body_json }) => {
-                let body: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
+            Ok(IdempotentTaskDependencyRemovalOutcome::Replayed {
+                status,
+                response_body,
+            }) => {
+                let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
                 Ok(json_response(
                     u16::try_from(status).unwrap_or(200),
                     body,

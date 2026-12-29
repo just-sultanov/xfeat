@@ -31,7 +31,7 @@ fn usage() -> String {
         .to_string()
 }
 
-async fn init_owner(ttl_seconds: u64) -> Result<(), Box<dyn Error>> {
+async fn initialize_owner(ttl_seconds: u64) -> Result<(), Box<dyn Error>> {
     if !(15 * 60..=30 * 60).contains(&ttl_seconds) {
         return Err(Box::from(std::io::Error::other(
             "bootstrap token TTL must be between 900 and 1800 seconds",
@@ -155,7 +155,7 @@ enum Command {
 #[tokio::main]
 async fn main() {
     let result = match parse_args() {
-        Ok(Command::InitOwner(ttl)) => init_owner(ttl).await,
+        Ok(Command::InitOwner(ttl)) => initialize_owner(ttl).await,
         Ok(Command::ResetPassword { login, password }) => reset_password(&login, password).await,
         Err(error) => Err(error),
     };

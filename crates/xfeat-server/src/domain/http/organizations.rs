@@ -837,7 +837,7 @@ pub(super) async fn update_child_policy_floor(
                 "parent_policy_floor is not a SandboxPolicy: {error}"
             ))
         })?;
-    let proposed_json = serde_json::to_value(&proposed)?;
+    let proposed_policy = serde_json::to_value(&proposed)?;
 
     let (parent_organization_id, child_uuid) = if let Some(child_uuid) =
         request.child_organization_id
@@ -962,7 +962,7 @@ pub(super) async fn update_child_policy_floor(
     })?;
     sqlx::query("SELECT update_child_policy_floor($1::UUID, $2::JSONB)")
         .bind(child_uuid)
-        .bind(sqlx::types::Json(&proposed_json))
+        .bind(sqlx::types::Json(&proposed_policy))
         .execute(tx.connection())
         .await
         .map_err(map_sql_error)?;
@@ -970,7 +970,7 @@ pub(super) async fn update_child_policy_floor(
         status: 200,
         body: json!({
             "child_organization_id": child_uuid,
-            "parent_policy_floor": proposed_json,
+            "parent_policy_floor": proposed_policy,
         }),
     };
     finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;

@@ -46,7 +46,7 @@ VALUES
     ('01900000-0000-7000-8000-000000000108', 'argon2id-hash-local-a'),
     ('01900000-0000-7000-8000-000000000109', 'argon2id-hash-local-disabled-a');
 
-INSERT INTO bff_sessions (session_id_sha256, user_id, csrf_token_sha256, refresh_token_enc, refresh_token_nonce, expires_at)
+INSERT INTO bff_sessions (session_id_sha256, user_id, csrf_token_sha256, refresh_token_encrypted, refresh_token_nonce, expires_at)
 VALUES
     ('session-hash-local-a', '01900000-0000-7000-8000-000000000108', 'csrf-hash-local-a', decode('01', 'hex'), decode('02', 'hex'), now() + interval '1 hour'),
     ('session-hash-local-disabled-a', '01900000-0000-7000-8000-000000000109', 'csrf-hash-local-disabled-a', decode('01', 'hex'), decode('02', 'hex'), now() + interval '1 hour');

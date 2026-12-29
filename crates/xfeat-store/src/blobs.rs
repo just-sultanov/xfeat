@@ -10,26 +10,26 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
 use crate::s3::S3Error;
 
-const NONCE_LEN: usize = 12;
-const DEK_LEN: usize = 32;
+const NONCE_LENGTH: usize = 12;
+const DEK_LENGTH: usize = 32;
 
 /// Generates a fresh 256-bit subject DEK.
-pub fn generate_subject_dek() -> Result<[u8; DEK_LEN], S3Error> {
-    let mut dek = [0_u8; DEK_LEN];
+pub fn generate_subject_dek() -> Result<[u8; DEK_LENGTH], S3Error> {
+    let mut dek = [0_u8; DEK_LENGTH];
     getrandom::fill(&mut dek).map_err(|error| S3Error::Crypto(format!("getrandom: {error}")))?;
     Ok(dek)
 }
 
-fn fresh_nonce() -> Result<[u8; NONCE_LEN], S3Error> {
-    let mut nonce = [0_u8; NONCE_LEN];
+fn fresh_nonce() -> Result<[u8; NONCE_LENGTH], S3Error> {
+    let mut nonce = [0_u8; NONCE_LENGTH];
     getrandom::fill(&mut nonce).map_err(|error| S3Error::Crypto(format!("getrandom: {error}")))?;
     Ok(nonce)
 }
 
 fn seal(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
-    if key.len() != DEK_LEN {
+    if key.len() != DEK_LENGTH {
         return Err(S3Error::Crypto(format!(
-            "expected {DEK_LEN}-byte key, got {} bytes",
+            "expected {DEK_LENGTH}-byte key, got {} bytes",
             key.len()
         )));
     }
@@ -45,25 +45,25 @@ fn seal(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
             },
         )
         .map_err(|_| S3Error::Crypto("encryption failed".to_string()))?;
-    let mut payload = Vec::with_capacity(NONCE_LEN + ciphertext.len());
+    let mut payload = Vec::with_capacity(NONCE_LENGTH + ciphertext.len());
     payload.extend_from_slice(&nonce_bytes);
     payload.extend_from_slice(&ciphertext);
     Ok(payload)
 }
 
 fn open(key: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
-    if key.len() != DEK_LEN {
+    if key.len() != DEK_LENGTH {
         return Err(S3Error::Crypto(format!(
-            "expected {DEK_LEN}-byte key, got {} bytes",
+            "expected {DEK_LENGTH}-byte key, got {} bytes",
             key.len()
         )));
     }
-    if ciphertext.len() < NONCE_LEN + 16 {
+    if ciphertext.len() < NONCE_LENGTH + 16 {
         return Err(S3Error::Crypto(
             "ciphertext is shorter than nonce and tag".to_string(),
         ));
     }
-    let (nonce_bytes, body) = ciphertext.split_at(NONCE_LEN);
+    let (nonce_bytes, body) = ciphertext.split_at(NONCE_LENGTH);
     let nonce = Nonce::from_slice(nonce_bytes);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
     cipher
@@ -92,10 +92,10 @@ pub fn unwrap_subject_dek(
     organization_member_id: uuid::Uuid,
     key_version: i32,
     dek_encrypted: &[u8],
-) -> Result<[u8; DEK_LEN], S3Error> {
+) -> Result<[u8; DEK_LENGTH], S3Error> {
     let aad = subject_aad(organization_id, organization_member_id, key_version);
     let plaintext = open(kek, dek_encrypted, aad.as_bytes())?;
-    let dek: [u8; DEK_LEN] = plaintext
+    let dek: [u8; DEK_LENGTH] = plaintext
         .try_into()
         .map_err(|_| S3Error::Crypto("unwrapped DEK has invalid length".to_string()))?;
     Ok(dek)

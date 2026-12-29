@@ -45,14 +45,14 @@ impl From<std::io::Error> for HttpError {
 }
 
 pub struct HttpServerHandle {
-    addr: SocketAddr,
+    address: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl HttpServerHandle {
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn address(&self) -> SocketAddr {
+        self.address
     }
 
     pub async fn shutdown(self) {
@@ -67,7 +67,7 @@ pub async fn spawn_http_server(
     metrics: Arc<Metrics>,
 ) -> Result<HttpServerHandle, HttpError> {
     let listener = TcpListener::bind(bind).await?;
-    let addr = listener.local_addr()?;
+    let address = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut shutdown_rx = shutdown_rx;
@@ -94,7 +94,7 @@ pub async fn spawn_http_server(
         }
     });
     Ok(HttpServerHandle {
-        addr,
+        address,
         shutdown_tx,
         task,
     })

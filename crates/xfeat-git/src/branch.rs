@@ -5,20 +5,20 @@ use crate::GitError;
 /// Max length of a full refname accepted by the strict gateway policy.
 pub const MAX_REFNAME_BYTES: usize = 255;
 /// Max length of a branch repository token before suffix truncation.
-pub const BRANCH_TOKEN_MAX_LEN: usize = 48;
+pub const BRANCH_TOKEN_MAX_LENGTH: usize = 48;
 /// Suffix length derived from `repository_id` when truncating a branch token.
-pub const BRANCH_TOKEN_SUFFIX_LEN: usize = 8;
+pub const BRANCH_TOKEN_SUFFIX_LENGTH: usize = 8;
 
 /// Computes the branch repository token from a repository slug and UUIDv7 ID.
 pub fn branch_repository_token(slug: &str, repository_id: &str) -> String {
     let slug_token = slug.replace('/', "--");
-    if slug_token.len() > BRANCH_TOKEN_MAX_LEN {
+    if slug_token.len() > BRANCH_TOKEN_MAX_LENGTH {
         let suffix: String = repository_id
             .chars()
             .filter(|character| character.is_ascii_alphanumeric())
-            .take(BRANCH_TOKEN_SUFFIX_LEN)
+            .take(BRANCH_TOKEN_SUFFIX_LENGTH)
             .collect();
-        let mut truncated: String = slug_token.chars().take(BRANCH_TOKEN_MAX_LEN).collect();
+        let mut truncated: String = slug_token.chars().take(BRANCH_TOKEN_MAX_LENGTH).collect();
         truncated.push('-');
         truncated.push_str(&suffix);
         truncated

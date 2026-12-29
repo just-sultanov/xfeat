@@ -212,7 +212,7 @@ async fn rest_json(
 
 async fn spawn_mock_s3() -> TestResult<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
+    let address = listener.local_addr()?;
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -264,7 +264,7 @@ async fn spawn_mock_s3() -> TestResult<SocketAddr> {
             });
         }
     });
-    Ok(addr)
+    Ok(address)
 }
 
 async fn build_router(pools: &PgPools, port: u16) -> TestResult<Arc<XtdbTenantRouter>> {
@@ -304,8 +304,8 @@ struct SeededNode {
 
 fn generate_csr() -> TestResult<(KeyPair, String)> {
     let key = KeyPair::generate()?;
-    let params = CertificateParams::new(Vec::new())?;
-    let csr = params.serialize_request(&key)?.pem()?;
+    let parameters = CertificateParams::new(Vec::new())?;
+    let csr = parameters.serialize_request(&key)?.pem()?;
     Ok((key, csr))
 }
 
@@ -723,7 +723,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     let api_server = spawn_api_server("127.0.0.1:0", auth.clone(), iam.clone())
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let base = format!("http://{}", api_server.addr());
+    let base = format!("http://{}", api_server.address());
     let http = reqwest::Client::builder().build()?;
     let hasher = PasswordHasher::new(1)?;
     let password_hash = hasher.hash_password(PASSWORD.to_string()).await?;
@@ -838,9 +838,9 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
         RunScopedJwtKeyRing::from_seed("xf23-run-k1", JWT_SEED)
             .map_err(|error| test_error(error.to_string()))?,
     );
-    let s3_addr = spawn_mock_s3().await?;
+    let s3_address = spawn_mock_s3().await?;
     let s3_client = S3Client::new(S3Config {
-        endpoint: format!("http://{s3_addr}"),
+        endpoint: format!("http://{s3_address}"),
         region: "us-east-1".to_string(),
         access_key_id: "xf23-access".to_string(),
         secret_access_key: "xf23-secret".to_string(),
@@ -861,7 +861,7 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     let grpc_server = spawn_worker_grpc_server("127.0.0.1:0", grpc_service, &server_cert)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let grpc_port = grpc_server.addr().port();
+    let grpc_port = grpc_server.address().port();
     let token = create_join_token(
         &http,
         &base,
@@ -1974,7 +1974,7 @@ fn openapi_contract_covers_xf23_routes() -> TestResult {
         "operationId: listApprovals",
         "operationId: decideApproval",
         "SELF_APPROVAL_FORBIDDEN",
-        "APPROVAL_LEAD_REQUIRED",
+        "APPROVAL_TEAM_LEAD_REQUIRED",
         "APPROVAL_PROJECT_ACCESS_DENIED",
         "APPROVAL_NOT_PENDING",
         "ApprovalListResponse",

@@ -335,11 +335,11 @@ pub enum IdempotentDomainOutcome {
     Committed {
         tx_id: i64,
         status: u16,
-        body_json: String,
+        response_body: String,
     },
     Replayed {
         status: u16,
-        body_json: String,
+        response_body: String,
     },
     Conflict409,
 }
@@ -419,14 +419,14 @@ pub async fn execute_domain_idempotent(
         } => Ok(IdempotentDomainOutcome::Committed {
             tx_id,
             status: u16::try_from(response_status).unwrap_or(500),
-            body_json: response_body,
+            response_body,
         }),
         DomainMutationOutcome::Replayed {
             response_status,
             response_body,
         } => Ok(IdempotentDomainOutcome::Replayed {
             status: u16::try_from(response_status).unwrap_or(500),
-            body_json: response_body,
+            response_body,
         }),
         DomainMutationOutcome::Conflict409 => Ok(IdempotentDomainOutcome::Conflict409),
     }

@@ -877,13 +877,13 @@ impl WormAuditExporter {
             return Ok(());
         }
         let headers = self.worm_headers();
-        let header_refs: Vec<(&str, &str)> = headers
+        let header_references: Vec<(&str, &str)> = headers
             .iter()
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
         let response = self
             .s3
-            .put_object(key, expected_bytes, &header_refs)
+            .put_object(key, expected_bytes, &header_references)
             .await?;
         if !(200..300).contains(&response.status) {
             return Err(AuditError::S3(S3Error::Http {
@@ -912,13 +912,13 @@ impl WormAuditExporter {
             return Ok(());
         }
         let headers = self.worm_headers();
-        let header_refs: Vec<(&str, &str)> = headers
+        let header_references: Vec<(&str, &str)> = headers
             .iter()
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
         let response = self
             .s3
-            .put_object(key, expected_bytes, &header_refs)
+            .put_object(key, expected_bytes, &header_references)
             .await?;
         if !(200..300).contains(&response.status) {
             return Err(AuditError::S3(S3Error::Http {

@@ -27,14 +27,14 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PageParams {
+pub struct PageParameters {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u16>,
 }
 
-impl PageParams {
+impl PageParameters {
     pub fn effective_limit(&self) -> Result<u16, AppError> {
         let limit = self.limit.unwrap_or(DEFAULT_PAGE_SIZE);
         if limit == 0 || limit > MAX_PAGE_SIZE {
@@ -142,13 +142,13 @@ mod tests {
 
     #[test]
     fn page_limits_are_explicitly_capped() {
-        let params = PageParams {
+        let parameters = PageParameters {
             cursor: None,
             limit: None,
         };
-        assert_eq!(params.effective_limit(), Ok(DEFAULT_PAGE_SIZE));
+        assert_eq!(parameters.effective_limit(), Ok(DEFAULT_PAGE_SIZE));
         assert_eq!(
-            PageParams {
+            PageParameters {
                 cursor: None,
                 limit: Some(MAX_PAGE_SIZE)
             }
@@ -156,7 +156,7 @@ mod tests {
             Ok(MAX_PAGE_SIZE)
         );
         assert!(
-            PageParams {
+            PageParameters {
                 cursor: None,
                 limit: Some(MAX_PAGE_SIZE + 1)
             }
@@ -164,7 +164,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            PageParams {
+            PageParameters {
                 cursor: None,
                 limit: Some(0)
             }

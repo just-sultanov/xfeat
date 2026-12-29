@@ -35,9 +35,9 @@ s3_container='xfeat-xf8-s3'
 pg_container='xfeat-xf8-pg'
 xtdb_container='xfeat-xf8-xtdb'
 
-workdir="$repository_root/target/xf8-spike"
-cache="$workdir/cache"
-mkdir -p "$cache" "$workdir/bin"
+work_directory="$repository_root/target/xf8-spike"
+cache="$work_directory/cache"
+mkdir -p "$cache" "$work_directory/bin"
 
 cleanup() {
   docker rm -f "$xtdb_container" "$pg_container" "$s3_container" >/dev/null 2>&1 || true
@@ -133,24 +133,24 @@ alpine_archive="$cache/alpine-minirootfs-${alpine_version}-x86_64.tar.gz"
 fetch_pinned "$gvisor_url" "$gvisor_sha256" "$gvisor_archive"
 fetch_pinned "$alpine_url" "$alpine_sha256" "$alpine_archive"
 
-if [ ! -x "$workdir/gvisor/runsc" ]; then
-  rm -rf "$workdir/gvisor"
-  mkdir -p "$workdir/gvisor"
-  tar --zstd -xf "$gvisor_archive" -C "$workdir/gvisor"
+if [ ! -x "$work_directory/gvisor/runsc" ]; then
+  rm -rf "$work_directory/gvisor"
+  mkdir -p "$work_directory/gvisor"
+  tar --zstd -xf "$gvisor_archive" -C "$work_directory/gvisor"
 fi
 
-rootfs="$workdir/rootfs"
-rm -rf "$rootfs" "$workdir/sandboxes"
+rootfs="$work_directory/rootfs"
+rm -rf "$rootfs" "$work_directory/sandboxes"
 mkdir -p "$rootfs"
 tar -xzf "$alpine_archive" -C "$rootfs"
 mkdir -p "$rootfs/workspace" "$rootfs/run/xf8-host"
 zig cc -target x86_64-linux-musl -static -Os \
-  -o "$workdir/bin/xf8-session" \
+  -o "$work_directory/bin/xf8-session" \
   crates/xfeat-worker/guest/xf8_session.c
-install -m 0755 "$workdir/bin/xf8-session" "$rootfs/xf8-session"
-file "$workdir/bin/xf8-session"
+install -m 0755 "$work_directory/bin/xf8-session" "$rootfs/xf8-session"
+file "$work_directory/bin/xf8-session"
 
-"$workdir/gvisor/runsc" --version || true
+"$work_directory/gvisor/runsc" --version || true
 rustc --version
 cargo --version
 
@@ -182,21 +182,21 @@ docker run -d --name "$pg_container" --network "$network" --network-alias postgr
   "$pg_image" >/dev/null
 wait_pg
 
-tmp_dir="$(mktemp -d)"
+temporary_directory="$(mktemp -d)"
 # shellcheck disable=SC2329 # invoked by the EXIT trap inside main
-cleanup_tmp() {
-  rm -rf "$tmp_dir"
+cleanup_temporary() {
+  rm -rf "$temporary_directory"
   cleanup
 }
-trap cleanup_tmp EXIT
-: >"$tmp_dir/bootstrap.sql"
-: >"$tmp_dir/migration.sql"
-awk -v boot="$tmp_dir/bootstrap.sql" -v mig="$tmp_dir/migration.sql" '
-  /^-- migration.sql/ { in_migration = 1; print "SET ROLE xfeat_owner;" > mig; next }
-  { if (in_migration) print > mig; else print > boot }
+trap cleanup_temporary EXIT
+: >"$temporary_directory/bootstrap.sql"
+: >"$temporary_directory/migration.sql"
+awk -v bootstrap_sql="$temporary_directory/bootstrap.sql" -v migration_sql="$temporary_directory/migration.sql" '
+  /^-- migration.sql/ { in_migration = 1; print "SET ROLE xfeat_owner;" > migration_sql; next }
+  { if (in_migration) print > migration_sql; else print > bootstrap_sql }
 ' docs/reference/database/postgres-schema.sql
-docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$tmp_dir/bootstrap.sql" >/dev/null
-docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$tmp_dir/migration.sql" >/dev/null
+docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$temporary_directory/bootstrap.sql" >/dev/null
+docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$temporary_directory/migration.sql" >/dev/null
 
 docker run -d --name "$xtdb_container" --network "$network" --network-alias xtdb \
   -p 127.0.0.1:35436:5432 -p 127.0.0.1:38081:8080 \
@@ -211,9 +211,9 @@ export XFEAT_XF8_XTDB_HEALTH_URL='http://127.0.0.1:38081'
 export XFEAT_XF8_PG_PASSWORD="$XFEAT_DEV_POSTGRES_PASSWORD"
 export XFEAT_XF8_S3_ACCESS_KEY="$XFEAT_DEV_S3_ACCESS_KEY"
 export XFEAT_XF8_S3_SECRET_KEY="$XFEAT_DEV_S3_SECRET_KEY"
-export XFEAT_XF8_RUNSC="$workdir/gvisor/runsc"
+export XFEAT_XF8_RUNSC="$work_directory/gvisor/runsc"
 export XFEAT_XF8_ROOTFS="$rootfs"
-export XFEAT_XF8_WORK_DIR="$workdir"
+export XFEAT_XF8_WORK_DIR="$work_directory"
 
 cargo test -p xfeat-worker --test pause_resume_spike -- --ignored --test-threads=1 --nocapture
 }

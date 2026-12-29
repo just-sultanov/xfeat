@@ -278,7 +278,7 @@ pub(super) async fn create_task_run(
         task_layer,
     ])
     .map_err(map_policy_error)?;
-    let effective_json = serde_json::to_value(&effective)?;
+    let effective_selector = serde_json::to_value(&effective)?;
     let run_id = Uuid::now_v7();
     let view = RunView {
         id: run_id,
@@ -289,7 +289,7 @@ pub(super) async fn create_task_run(
         triggered_by_organization_member_id: ctx.organization_member_id.as_uuid(),
         assigned_node_id: None,
         selected_sandbox_runtime: None,
-        effective_node_selector: effective_json.clone(),
+        effective_node_selector: effective_selector.clone(),
         execution_mode: execution_mode.clone(),
         replay_of_run_id: None,
         replay_mode: None,
@@ -327,7 +327,7 @@ pub(super) async fn create_task_run(
         uuid_literal(task_id),
         uuid_literal(agent_id),
         uuid_literal(ctx.organization_member_id.as_uuid()),
-        sql_literal(&serde_json::to_string(&effective_json)?),
+        sql_literal(&serde_json::to_string(&effective_selector)?),
         sql_literal(&execution_mode),
     );
     let event_payload = json!({
@@ -849,7 +849,7 @@ pub(super) struct ContextManifestView {
     sandbox_image_digest: Option<String>,
     memory_references: Value,
     secret_ids_bound: Value,
-    secret_names_bound: Option<String>,
+    secret_names_bound: Value,
     prompt_bundle_s3_key: Option<String>,
     prompt_bundle_sha256: Option<String>,
     prompt_bundle_size_bytes: Option<i64>,
@@ -960,7 +960,10 @@ pub(super) async fn get_run_manifest(
             row_opt_text(row, "secret_ids_bound")?,
             "secret_ids_bound",
         )?,
-        secret_names_bound: row_opt_text(row, "secret_names_bound")?,
+        secret_names_bound: parse_json_or_null(
+            row_opt_text(row, "secret_names_bound")?,
+            "secret_names_bound",
+        )?,
         prompt_bundle_s3_key: row_opt_text(row, "prompt_bundle_s3_key")?,
         prompt_bundle_sha256: row_opt_text(row, "prompt_bundle_sha256")?,
         prompt_bundle_size_bytes,

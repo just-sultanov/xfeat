@@ -431,7 +431,7 @@ pub async fn decide_approval(
     let final_level = approval.escalated_to_team_id.is_none() && approval.escalation_level > 0;
     if !(is_lead || (final_level && approver_final_escalation(&ctx))) {
         return Err(AuthError::forbidden(
-            "APPROVAL_LEAD_REQUIRED",
+            "APPROVAL_TEAM_LEAD_REQUIRED",
             "team_lead role for the owning team (or the final escalation level) is required",
         ));
     }

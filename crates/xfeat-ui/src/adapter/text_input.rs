@@ -291,14 +291,14 @@ impl SpikeTextInput {
         self.content
             .grapheme_indices(true)
             .rev()
-            .find_map(|(idx, _)| (idx < offset).then_some(idx))
+            .find_map(|(index, _)| (index < offset).then_some(index))
             .unwrap_or(0)
     }
 
     fn next_boundary(&self, offset: usize) -> usize {
         self.content
             .grapheme_indices(true)
-            .find_map(|(idx, _)| (idx > offset).then_some(idx))
+            .find_map(|(index, _)| (index > offset).then_some(index))
             .unwrap_or(self.content.len())
     }
 

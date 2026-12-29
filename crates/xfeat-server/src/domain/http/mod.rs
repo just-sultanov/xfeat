@@ -579,13 +579,16 @@ pub(super) async fn execute_domain_mutation_http(
             IdempotentDomainOutcome::Committed {
                 tx_id,
                 status,
-                body_json,
+                response_body,
             } => {
-                let body: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
+                let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
                 Ok(json_response(status, body, false, Some(tx_id)))
             }
-            IdempotentDomainOutcome::Replayed { status, body_json } => {
-                let body: Value = serde_json::from_str(&body_json).unwrap_or(Value::Null);
+            IdempotentDomainOutcome::Replayed {
+                status,
+                response_body,
+            } => {
+                let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
                 Ok(json_response(status, body, true, None))
             }
             IdempotentDomainOutcome::Conflict409 => Err(AuthError::conflict(

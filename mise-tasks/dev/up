@@ -5,12 +5,12 @@ set -euo pipefail
 repository_root="$(git rev-parse --show-toplevel)"
 cd "$repository_root"
 
-dc() {
+docker_compose() {
   fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"
 }
 
 # SeaweedFS must be healthy before XTDB can use the xfeat-xtdb bucket.
-dc up -d --wait --wait-timeout 300 seaweedfs
+docker_compose up -d --wait --wait-timeout 300 seaweedfs
 mise run dev:buckets
-dc up -d --wait --wait-timeout 600
+docker_compose up -d --wait --wait-timeout 600
 mise run dev:health

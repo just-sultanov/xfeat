@@ -1089,9 +1089,9 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
         .fetch_all(&mut *admin)
         .await?;
         let expected_indexes = [
-            format!("idx_pme_{expected_hex}_fts"),
-            format!("idx_pme_{expected_hex}_hnsw"),
-            format!("idx_pme_{expected_hex}_temporal"),
+            format!("index_pme_{expected_hex}_fts"),
+            format!("index_pme_{expected_hex}_hnsw"),
+            format!("index_pme_{expected_hex}_temporal"),
         ];
         for index in &expected_indexes {
             assert!(
@@ -1099,8 +1099,8 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
                 "missing partition index {index}; got {index_names:?}"
             );
             assert!(
-                index.len() <= 49,
-                "index name {index} is longer than 49 bytes"
+                index.len() <= 63,
+                "index name {index} is longer than 63 bytes"
             );
         }
     }

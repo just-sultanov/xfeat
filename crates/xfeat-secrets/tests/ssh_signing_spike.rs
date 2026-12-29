@@ -143,7 +143,7 @@ fn join_server(server: UnixSigningServer, label: &str) -> TestResult {
 fn git_commit_env<'a>(
     socket_path: &'a str,
     stub_path: &'a str,
-    target_ref: &'a str,
+    target_reference: &'a str,
 ) -> Vec<(&'a str, &'a str)> {
     vec![
         ("GIT_AUTHOR_NAME", "XFeat Bot"),
@@ -151,7 +151,7 @@ fn git_commit_env<'a>(
         ("GIT_COMMITTER_NAME", "XFeat Bot"),
         ("GIT_COMMITTER_EMAIL", "bot@xfeat.invalid"),
         ("XFEAT_SSH_PROXY_SOCKET", socket_path),
-        ("XFEAT_TARGET_REF", target_ref),
+        ("XFEAT_TARGET_REFERENCE", target_reference),
         ("XFEAT_GPG_STUB", stub_path),
     ]
 }
@@ -190,8 +190,8 @@ fn git_commit_uses_gpg_ssh_program_stub_over_host_unix_gateway() -> TestResult {
     let socket_path = temp.path().join("ssh.sock");
     let server = start_unix_server(&socket_path)?;
     let socket_text = socket_path.to_string_lossy().into_owned();
-    let target_ref = "refs/heads/agent/task-xf7/run-xf7/1/repository";
-    let envs = git_commit_env(&socket_text, stub, target_ref);
+    let target_reference = "refs/heads/agent/task-xf7/run-xf7/1/repository";
+    let envs = git_commit_env(&socket_text, stub, target_reference);
     let output = Command::new("git")
         .arg("-C")
         .arg(&repository)
@@ -257,8 +257,8 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     let socket_path = temp.path().join("ssh-forged.sock");
     let server = start_unix_server(&socket_path)?;
     let socket_text = socket_path.to_string_lossy().into_owned();
-    let target_ref = "refs/heads/agent/task-xf7/run-xf7/1/repository";
-    let envs = git_commit_env(&socket_text, stub, target_ref);
+    let target_reference = "refs/heads/agent/task-xf7/run-xf7/1/repository";
+    let envs = git_commit_env(&socket_text, stub, target_reference);
     let output = Command::new("git")
         .arg("-C")
         .arg(&repository)
@@ -326,7 +326,7 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     let socket_path = temp.path().join("ssh-tag.sock");
     let server = start_unix_server(&socket_path)?;
     let socket_text = socket_path.to_string_lossy().into_owned();
-    let envs = git_commit_env(&socket_text, stub, target_ref);
+    let envs = git_commit_env(&socket_text, stub, target_reference);
     let output = Command::new("git")
         .arg("-C")
         .arg(&tag_repository)
@@ -373,7 +373,7 @@ author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
 committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\n\
 message\n";
     let request = encode_signing_request(&xfeat_secrets::SigningRequest {
-        target_ref: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
+        target_reference: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
         raw_commit: raw_commit.to_vec(),
     });
     let peer = TransportPeer {

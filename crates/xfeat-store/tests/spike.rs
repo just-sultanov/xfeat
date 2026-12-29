@@ -1090,16 +1090,16 @@ async fn organization_purge_and_async_detach() -> TestResult {
     let marker_b = format!("organization-keep-secret-{organization_b}");
     let task_a = Uuid::now_v7();
     let task_b = Uuid::now_v7();
-    let key_ref_a = format!("kms://xtdb/storage/{organization_a}");
-    let key_ref_b = format!("kms://xtdb/storage/{organization_b}");
-    for (client, organization, member_id, task_id, marker, key_ref) in [
+    let key_reference_a = format!("kms://xtdb/storage/{organization_a}");
+    let key_reference_b = format!("kms://xtdb/storage/{organization_b}");
+    for (client, organization, member_id, task_id, marker, key_reference) in [
         (
             &xtdb_a,
             organization_a,
             member_id_a,
             task_a,
             marker_a.as_str(),
-            key_ref_a.as_str(),
+            key_reference_a.as_str(),
         ),
         (
             &xtdb_b,
@@ -1107,7 +1107,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
             member_id_b,
             task_b,
             marker_b.as_str(),
-            key_ref_b.as_str(),
+            key_reference_b.as_str(),
         ),
     ] {
         client
@@ -1122,7 +1122,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
                  INSERT INTO organization_controls RECORDS {{ _id: {}, organization_id: UUID '{organization}', xtdb_storage_kms_key_reference: {}, worker_cache_kms_key_reference: NULL, cache_epoch: 0::BIGINT }};",
                 sql_literal(marker),
                 sql_literal(&format!("organization:{organization}")),
-                sql_literal(key_ref),
+                sql_literal(key_reference),
             ))
             .await?;
     }
@@ -1243,7 +1243,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     );
 
     // Capture the opaque XTDB storage key reference BEFORE ERASE.
-    let key_ref_row = xtdb_a
+    let key_reference_row = xtdb_a
         .query_one(
             &format!(
                 "SELECT xtdb_storage_kms_key_reference FROM organization_controls WHERE organization_id = UUID '{organization_a}'"
@@ -1251,8 +1251,8 @@ async fn organization_purge_and_async_detach() -> TestResult {
             &[],
         )
         .await?;
-    let captured_key_ref: String = key_ref_row.get(0);
-    if captured_key_ref != key_ref_a {
+    let captured_key_reference: String = key_reference_row.get(0);
+    if captured_key_reference != key_reference_a {
         return Err(test_error("captured the wrong XTDB storage key reference"));
     }
     {
@@ -1270,7 +1270,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
             .await?;
         tx.query(
             "SELECT record_organization_xtdb_storage_kms_key_reference($1::UUID, $2::TEXT)",
-            &[&request_id, &captured_key_ref],
+            &[&request_id, &captured_key_reference],
         )
         .await?;
         tx.commit().await?;
@@ -1653,7 +1653,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         .await?;
     let status: String = request_row.get("status");
     let detached: bool = request_row.get("detached");
-    let stored_key_ref: Option<String> = request_row.get("xtdb_storage_kms_key_reference");
+    let stored_key_reference: Option<String> = request_row.get("xtdb_storage_kms_key_reference");
     let key_destroyed: bool = request_row.get("key_destroyed");
     let worker_cache_state: String = request_row.get("worker_cache_state");
     let ledger_completed: bool = request_row.get("ledger_completed");
@@ -1661,7 +1661,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
         || !detached
         || !key_destroyed
         || !ledger_completed
-        || stored_key_ref.as_deref() != Some(key_ref_a.as_str())
+        || stored_key_reference.as_deref() != Some(key_reference_a.as_str())
         || worker_cache_state != "not_provisioned"
     {
         return Err(test_error(format!(
@@ -1832,7 +1832,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let target_entity = Uuid::now_v7();
     let keep_entity = Uuid::now_v7();
     let keep_member = Uuid::now_v7();
-    let storage_key_ref = format!("kms://xtdb/storage/{organization}");
+    let storage_key_reference = format!("kms://xtdb/storage/{organization}");
     xtdb_organization
         .batch_execute(
             "CREATE TABLE tasks (_id, organization_id, title, created_by_organization_member_id); \
@@ -1849,7 +1849,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
             sql_literal(&subject_marker),
             sql_literal(&keep_marker),
             sql_literal(&format!("organization:{organization}")),
-            sql_literal(&storage_key_ref),
+            sql_literal(&storage_key_reference),
         ))
         .await?;
 
@@ -2548,7 +2548,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         .await?;
     let post_key_destroyed: bool = post_key.get("is_destroyed");
     let post_dek: Option<Vec<u8>> = post_key.get("dek_encrypted");
-    let post_blob_refs: i64 = pg
+    let post_blob_references: i64 = pg
         .query_one(
             "SELECT COUNT(*) AS count FROM s3_blob_references WHERE organization_id = $1 AND s3_key = $2",
             &[&organization, &subject_blob_key],
@@ -2616,7 +2616,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         || post_membership != 0
         || !post_key_destroyed
         || post_dek.is_some()
-        || post_blob_refs != 0
+        || post_blob_references != 0
         || post_tombstone != 1
         || post_projection_target != 0
         || post_projection_keep != 1
@@ -2628,7 +2628,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         || post_keep_blob.body != keep_marker.as_bytes()
     {
         return Err(test_error(format!(
-            "post-replay verification failed: profile erased={post_erased} email={} membership={post_membership} key_destroyed={post_key_destroyed} dek_present={} blob_refs={post_blob_refs} tombstone={post_tombstone} projection_target={post_projection_target} projection_keep={post_projection_keep} request={post_request_status} xtdb_current={post_xtdb_current} xtdb_history={post_xtdb_history} xtdb_keep={post_xtdb_keep} blob_present={} keep_blob_ok={}",
+            "post-replay verification failed: profile erased={post_erased} email={} membership={post_membership} key_destroyed={post_key_destroyed} dek_present={} blob_references={post_blob_references} tombstone={post_tombstone} projection_target={post_projection_target} projection_keep={post_projection_keep} request={post_request_status} xtdb_current={post_xtdb_current} xtdb_history={post_xtdb_history} xtdb_keep={post_xtdb_keep} blob_present={} keep_blob_ok={}",
             post_email.is_some(),
             post_dek.is_some(),
             post_blob_present.is_ok(),

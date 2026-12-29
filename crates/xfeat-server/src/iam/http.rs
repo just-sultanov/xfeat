@@ -84,14 +84,14 @@ pub fn api_router(auth: AuthService, iam: IamService) -> Router {
 }
 
 pub struct ApiServerHandle {
-    addr: SocketAddr,
+    address: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl ApiServerHandle {
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn address(&self) -> SocketAddr {
+        self.address
     }
 
     pub async fn shutdown(self) {
@@ -108,7 +108,7 @@ pub async fn spawn_api_server(
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|error| AuthError::unavailable(error.to_string()))?;
-    let addr = listener
+    let address = listener
         .local_addr()
         .map_err(|error| AuthError::unavailable(error.to_string()))?;
     let router = api_router(auth, iam);
@@ -126,7 +126,7 @@ pub async fn spawn_api_server(
             .await;
     });
     Ok(ApiServerHandle {
-        addr,
+        address,
         shutdown_tx,
         task,
     })

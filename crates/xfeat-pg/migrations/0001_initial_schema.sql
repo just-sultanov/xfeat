@@ -45,7 +45,7 @@ CREATE TABLE organizations (
     CHECK (parent_organization_id IS NULL OR parent_organization_id <> id)
     -- Acyclicity of the organization tree (forbidding cycles A -> B -> C -> A) is enforced by a BEFORE INSERT OR UPDATE trigger
 );
-CREATE INDEX idx_organizations_parent ON organizations (parent_organization_id);
+CREATE INDEX index_organizations_parent ON organizations (parent_organization_id);
 
 -- Global link of an account without direct profile identifiers; oidc_issuer/oidc_subject are stable identity claims and may be pseudonymous PII (for OIDC: oidc_issuer = provider URL; for built-in local login:
 -- oidc_issuer = 'local', oidc_subject = unique login). oidc_issuer and oidc_subject are nullable so that when a
@@ -57,7 +57,7 @@ CREATE TABLE users (
     is_disabled     BOOLEAN NOT NULL DEFAULT false,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE UNIQUE INDEX idx_users_oidc_active ON users (oidc_issuer, oidc_subject) WHERE oidc_subject IS NOT NULL;
+CREATE UNIQUE INDEX index_users_oidc_active ON users (oidc_issuer, oidc_subject) WHERE oidc_subject IS NOT NULL;
 
 -- Signed transaction-scoped tenant context: PostgreSQL custom GUCs are user-settable and MUST NOT
 -- be trusted by RLS or SECURITY DEFINER functions on their own.
@@ -69,7 +69,7 @@ CREATE TABLE tenant_context_keyring (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (octet_length(key_material) >= 32)
 );
-CREATE UNIQUE INDEX idx_tenant_context_one_active_key ON tenant_context_keyring (is_active) WHERE is_active;
+CREATE UNIQUE INDEX index_tenant_context_one_active_key ON tenant_context_keyring (is_active) WHERE is_active;
 REVOKE ALL ON tenant_context_keyring FROM PUBLIC, xfeat_app, xfeat_projector, xfeat_admin;
 
 -- The API/worker service computes HMAC using a secret injected by KMS; the matching verifier key
@@ -176,7 +176,7 @@ CREATE TABLE local_bootstrap_tokens (
     consumed_at     TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_local_bootstrap_tokens_expiry ON local_bootstrap_tokens (expires_at);
+CREATE INDEX index_local_bootstrap_tokens_expiry ON local_bootstrap_tokens (expires_at);
 
 -- Credentials for built-in local login (used only when auth_mode = 'local' for single servers without an OIDC IdP;
 -- direct access for xfeat_app is closed; operation strictly through SECURITY DEFINER)
@@ -198,9 +198,9 @@ CREATE TABLE user_device_tokens (
     revoked_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_user_device_tokens_user ON user_device_tokens (user_id);
-CREATE INDEX idx_user_device_tokens_expiry ON user_device_tokens (expires_at) WHERE expires_at IS NOT NULL;
-CREATE INDEX idx_user_device_tokens_revoked ON user_device_tokens (revoked_at) WHERE revoked_at IS NOT NULL;
+CREATE INDEX index_user_device_tokens_user ON user_device_tokens (user_id);
+CREATE INDEX index_user_device_tokens_expiry ON user_device_tokens (expires_at) WHERE expires_at IS NOT NULL;
+CREATE INDEX index_user_device_tokens_revoked ON user_device_tokens (revoked_at) WHERE revoked_at IS NOT NULL;
 
 -- Minimal global lookup tables for bootstrap endpoints (before a signed TenantTx context is established):
 -- direct SELECT/INSERT/UPDATE/DELETE for xfeat_app is closed;
@@ -243,22 +243,22 @@ CREATE TABLE bootstrap_idempotency_keys (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (principal_id, method, path, idempotency_key)
 );
-CREATE INDEX idx_bootstrap_idempotency_expiry ON bootstrap_idempotency_keys (expires_at);
+CREATE INDEX index_bootstrap_idempotency_expiry ON bootstrap_idempotency_keys (expires_at);
 
 -- Server-side Web BFF sessions (HttpOnly; Secure; SameSite=Strict cookie + CSRF token)
 CREATE TABLE bff_sessions (
     session_id_sha256     TEXT PRIMARY KEY,
     user_id               UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     csrf_token_sha256     TEXT NOT NULL,
-    refresh_token_enc     BYTEA, -- encrypted with KEK (AES-256-GCM with AAD session_id_sha256)
+    refresh_token_encrypted     BYTEA, -- encrypted with KEK (AES-256-GCM with AAD session_id_sha256)
     refresh_token_nonce   BYTEA,
     key_version           INT NOT NULL DEFAULT 1,
     expires_at            TIMESTAMPTZ NOT NULL,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_bff_sessions_expiry ON bff_sessions (expires_at);
-CREATE INDEX idx_bff_sessions_user ON bff_sessions (user_id);
+CREATE INDEX index_bff_sessions_expiry ON bff_sessions (expires_at);
+CREATE INDEX index_bff_sessions_user ON bff_sessions (user_id);
 
 -- Global invitation lookup for the bootstrap endpoint POST /v1/invitations/{token}/accept
 CREATE TABLE invitation_token_lookup (
@@ -312,7 +312,7 @@ CREATE TABLE organization_user_profiles (
     PRIMARY KEY (organization_id, user_id),
     CHECK (is_erased OR (organization_member_id IS NOT NULL AND email IS NOT NULL AND display_name IS NOT NULL))
 );
-CREATE UNIQUE INDEX uq_organization_user_profiles_member
+CREATE UNIQUE INDEX unique_organization_user_profiles_member
     ON organization_user_profiles (organization_id, organization_member_id)
     WHERE organization_member_id IS NOT NULL;
 
@@ -350,7 +350,7 @@ CREATE TABLE organization_invitations (
     accepted_by_user_id         UUID REFERENCES users(id),
     created_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_organization_invitations_expiry ON organization_invitations (organization_id, expires_at) WHERE accepted_at IS NULL;
+CREATE INDEX index_organization_invitations_expiry ON organization_invitations (organization_id, expires_at) WHERE accepted_at IS NULL;
 
 -- User membership in teams (SSoT for allowed_team_ids, visibility = 'team_scoped' and team_role = 'team_lead' in approvals).
 -- IMPORTANT: ACL checks read strictly direct team_memberships rows WITHOUT traversing team_closure (permissions are NOT inherited along the team tree).
@@ -363,8 +363,8 @@ CREATE TABLE team_memberships (
     PRIMARY KEY (organization_id, team_id, user_id),
     FOREIGN KEY (organization_id, user_id) REFERENCES organization_memberships(organization_id, user_id) ON DELETE CASCADE
 );
-CREATE INDEX idx_team_memberships_user ON team_memberships (organization_id, user_id);
-CREATE INDEX idx_team_memberships_leads ON team_memberships (organization_id, team_id) WHERE team_role = 'team_lead';
+CREATE INDEX index_team_memberships_user ON team_memberships (organization_id, user_id);
+CREATE INDEX index_team_memberships_leads ON team_memberships (organization_id, team_id) WHERE team_role = 'team_lead';
 
 CREATE TABLE node_join_tokens (
     id                  UUID PRIMARY KEY,
@@ -427,7 +427,7 @@ CREATE TABLE worker_nodes (
     -- The server computes supported_isolation_tiers from sandbox_runtimes using a fixed matrix (os, runtime) -> tier:
     -- kata/libkrun/docker_sandbox/podman_microvm/windows_whp -> microvm; gvisor -> userspace_kernel.
 );
-CREATE INDEX idx_worker_nodes_match ON worker_nodes (organization_id, scope, project_id, status);
+CREATE INDEX index_worker_nodes_match ON worker_nodes (organization_id, scope, project_id, status);
 
 CREATE TABLE agent_grants (
     id                  UUID PRIMARY KEY,
@@ -521,13 +521,13 @@ CREATE TABLE run_queue (
     FOREIGN KEY (organization_id, target_node_id) REFERENCES worker_nodes(organization_id, id),
     FOREIGN KEY (organization_id, claiming_node_id) REFERENCES worker_nodes(organization_id, id)
 );
-CREATE INDEX idx_run_queue_claim
+CREATE INDEX index_run_queue_claim
     ON run_queue (organization_id, required_scope, project_id, priority DESC, created_at ASC)
     WHERE status = 'ready';
-CREATE INDEX idx_run_queue_claiming_node
+CREATE INDEX index_run_queue_claiming_node
     ON run_queue (organization_id, claiming_node_id, claim_expires_at)
     WHERE status = 'claiming';
-CREATE INDEX idx_run_queue_human_wait
+CREATE INDEX index_run_queue_human_wait
     ON run_queue (organization_id, human_wait_expires_at)
     WHERE status = 'paused_waiting_human';
 
@@ -545,8 +545,8 @@ CREATE TABLE run_leases (
     FOREIGN KEY (organization_id, run_id) REFERENCES run_queue(organization_id, run_id) ON DELETE CASCADE,
     FOREIGN KEY (organization_id, node_id) REFERENCES worker_nodes(organization_id, id)
 );
-CREATE INDEX idx_run_leases_expiry ON run_leases (organization_id, lease_expires_at);
-CREATE INDEX idx_run_leases_node ON run_leases (organization_id, node_id);
+CREATE INDEX index_run_leases_expiry ON run_leases (organization_id, lease_expires_at);
+CREATE INDEX index_run_leases_node ON run_leases (organization_id, node_id);
 
 CREATE TABLE sync_watermarks (
     organization_id       UUID PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
@@ -589,7 +589,7 @@ CREATE TABLE idempotency_keys (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (organization_id, principal_id, method, path, idempotency_key)
 );
-CREATE INDEX idx_idempotency_keys_expiry ON idempotency_keys (organization_id, expires_at);
+CREATE INDEX index_idempotency_keys_expiry ON idempotency_keys (organization_id, expires_at);
 
 CREATE TABLE budgets (
     id               UUID PRIMARY KEY,
@@ -630,7 +630,7 @@ CREATE TABLE usage_events (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (organization_id, run_id, attempt, request_id)
 );
-CREATE INDEX idx_usage_events_reserved_expiry
+CREATE INDEX index_usage_events_reserved_expiry
     ON usage_events (organization_id, expires_at)
     WHERE status = 'reserved';
 
@@ -643,7 +643,7 @@ CREATE TABLE team_closure (
     depth              INT NOT NULL CHECK (depth >= 0 AND depth <= 4), -- up to 5 levels (0 = the node itself, 4 edges to a leaf)
     PRIMARY KEY (organization_id, ancestor_team_id, descendant_team_id)
 );
-CREATE INDEX idx_team_closure_descendant ON team_closure (organization_id, descendant_team_id);
+CREATE INDEX index_team_closure_descendant ON team_closure (organization_id, descendant_team_id);
 
 CREATE TABLE webhooks (
     id                     UUID PRIMARY KEY,
@@ -685,7 +685,7 @@ CREATE TABLE webhook_deliveries (
     UNIQUE (organization_id, webhook_id, event_id),
     FOREIGN KEY (organization_id, webhook_id) REFERENCES webhooks(organization_id, id) ON DELETE CASCADE
 );
-CREATE INDEX idx_webhook_deliveries_retry
+CREATE INDEX index_webhook_deliveries_retry
     ON webhook_deliveries (organization_id, status, next_retry_at)
     WHERE status = 'pending';
 
@@ -701,7 +701,7 @@ CREATE TABLE trusted_surfaces (
     UNIQUE (organization_id, surface_id),
     UNIQUE (organization_id, approval_id)
 );
-CREATE INDEX idx_trusted_surfaces_approval ON trusted_surfaces (organization_id, approval_id);
+CREATE INDEX index_trusted_surfaces_approval ON trusted_surfaces (organization_id, approval_id);
 
 -- Deduplication and idempotency of interactive A2UI actions (bound to user, surface and stored result;
 -- the FK to trusted_surfaces is intentionally absent so that dedup records survive TTL cleanup of trusted_surfaces)
@@ -793,7 +793,7 @@ CREATE TABLE s3_blob_references (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (organization_id, s3_key, entity_type, entity_id)
 );
-CREATE INDEX idx_s3_blob_references_key ON s3_blob_references (organization_id, s3_key);
+CREATE INDEX index_s3_blob_references_key ON s3_blob_references (organization_id, s3_key);
 
 -- Envelope encryption keys for subject S3 blobs (for crypto-shredding PII on GDPR ERASE, incl. old S3 backups)
 CREATE TABLE subject_s3_keys (
@@ -843,7 +843,7 @@ CREATE TABLE projection_tasks (
     source_system_from TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (organization_id, id)
 );
-CREATE INDEX idx_projection_tasks_organization_status ON projection_tasks (organization_id, project_id, status);
+CREATE INDEX index_projection_tasks_organization_status ON projection_tasks (organization_id, project_id, status);
 
 -- Read contract: lists/filters/run statuses in the REST API and UI are read from projection_runs (PG);
 -- full context_manifests, context_manifest_events, time-travel and audit are read directly from XTDB.
@@ -871,7 +871,7 @@ CREATE TABLE projection_runs (
     source_system_from                  TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (organization_id, id)
 );
-CREATE INDEX idx_projection_runs_task ON projection_runs (organization_id, task_id, source_system_from DESC);
+CREATE INDEX index_projection_runs_task ON projection_runs (organization_id, task_id, source_system_from DESC);
 
 -- Versioned memory projection partitioned by organization_id (a separate HNSW index per organization partition)
 CREATE TABLE projection_memory_entries (
@@ -895,7 +895,7 @@ CREATE TABLE projection_memory_entries (
     system_from     TIMESTAMPTZ NOT NULL,
     system_to       TIMESTAMPTZ, -- NULL for the current version; populated when a new version appears
     source_tx_id    BIGINT NOT NULL,
-    fts_doc         TSVECTOR GENERATED ALWAYS AS (
+    fts_document         TSVECTOR GENERATED ALWAYS AS (
                         setweight(to_tsvector('russian', coalesce(title, '')), 'A') ||
                         setweight(to_tsvector('russian', coalesce(content, '')), 'B')
                     ) STORED,
@@ -905,7 +905,7 @@ CREATE TABLE projection_memory_entries (
 ) PARTITION BY LIST (organization_id);
 -- On organization provisioning the partition is created via the SECURITY DEFINER function
 -- provision_organization_memory_partition(UUID) on behalf of the migration role (xfeat_app does not own the table!):
--- it creates projection_memory_entries_<organization_hex>, local GIN(fts_doc) indexes,
+-- it creates projection_memory_entries_<organization_hex>, local GIN(fts_document) indexes,
 -- HNSW(embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64), btree, and enables ENABLE/FORCE RLS
 -- on the partition itself (no default partition is created). Target scale of LIST partitions in v1.0: up to 200 organizations;
 -- above 200 organizations or > 5–10 million vectors — planned move behind the MemoryIndex trait to Qdrant.
@@ -924,7 +924,7 @@ CREATE TABLE projection_repositories (
     tags                TEXT[] NOT NULL DEFAULT '{}',
     description         TEXT NOT NULL DEFAULT '',
     source_tx_id        BIGINT NOT NULL,
-    fts_doc             TSVECTOR GENERATED ALWAYS AS (
+    fts_document             TSVECTOR GENERATED ALWAYS AS (
                             setweight(to_tsvector('simple', coalesce(slug, '')), 'A') ||
                             setweight(to_tsvector('simple', coalesce(immutable_text_array_to_string(tags, ' '), '')), 'B') ||
                             setweight(to_tsvector('russian', coalesce(description, '')), 'C')
@@ -932,9 +932,9 @@ CREATE TABLE projection_repositories (
     PRIMARY KEY (organization_id, id),
     UNIQUE (organization_id, slug)
 );
-CREATE INDEX idx_projection_repositories_fts ON projection_repositories USING GIN (fts_doc);
-CREATE INDEX idx_projection_repositories_products ON projection_repositories USING GIN (product_ids);
-CREATE INDEX idx_projection_repositories_allowed_projects ON projection_repositories USING GIN (allowed_project_ids);
+CREATE INDEX index_projection_repositories_fts ON projection_repositories USING GIN (fts_document);
+CREATE INDEX index_projection_repositories_products ON projection_repositories USING GIN (product_ids);
+CREATE INDEX index_projection_repositories_allowed_projects ON projection_repositories USING GIN (allowed_project_ids);
 
 CREATE TABLE projection_agent_profiles (
     id                         UUID NOT NULL,
@@ -957,9 +957,9 @@ CREATE TABLE projection_agent_profiles (
     source_tx_id               BIGINT NOT NULL,
     PRIMARY KEY (organization_id, id)
 );
-CREATE INDEX idx_projection_agent_profiles_route ON projection_agent_profiles (organization_id, owner_team_id, is_active);
-CREATE INDEX idx_projection_agent_profiles_repositories ON projection_agent_profiles USING GIN (owned_repository_ids);
-CREATE INDEX idx_projection_agent_profiles_callers ON projection_agent_profiles USING GIN (allowed_caller_project_ids);
+CREATE INDEX index_projection_agent_profiles_route ON projection_agent_profiles (organization_id, owner_team_id, is_active);
+CREATE INDEX index_projection_agent_profiles_repositories ON projection_agent_profiles USING GIN (owned_repository_ids);
+CREATE INDEX index_projection_agent_profiles_callers ON projection_agent_profiles USING GIN (allowed_caller_project_ids);
 
 -- =====================================================================
 -- 4. FORCE ROW LEVEL SECURITY (RLS) FOR ALL 32 TENANT TABLES
@@ -994,7 +994,7 @@ END $$;
 -- =====================================================================
 
 -- 5.1. Forbid cycles in the organization hierarchy (A -> B -> C -> A)
-CREATE FUNCTION trg_fn_organizations_no_cycle() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_organizations_no_cycle() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     has_cycle BOOLEAN;
@@ -1028,12 +1028,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_organizations_no_cycle
+CREATE TRIGGER trigger_organizations_no_cycle
     BEFORE INSERT OR UPDATE OF parent_organization_id ON organizations
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_organizations_no_cycle();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_organizations_no_cycle();
 
 -- 5.2. Synchronize user_organization_lookup and clear project roles when role is organization_auditor
-CREATE FUNCTION trg_fn_sync_user_organization_lookup() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_sync_user_organization_lookup() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -1060,13 +1060,13 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_user_organization_lookup
+CREATE TRIGGER trigger_sync_user_organization_lookup
     AFTER INSERT OR UPDATE OR DELETE ON organization_memberships
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_sync_user_organization_lookup();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_sync_user_organization_lookup();
 
 -- Forbid direct INSERT/UPDATE of project and team roles for a user with the organization_auditor role.
 -- FOR SHARE on the membership row serializes the check with a concurrent UPDATE role='organization_auditor'.
-CREATE FUNCTION trg_fn_membership_projects_no_auditor() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_membership_projects_no_auditor() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     v_role TEXT;
@@ -1083,11 +1083,11 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_membership_projects_no_auditor
+CREATE TRIGGER trigger_membership_projects_no_auditor
     BEFORE INSERT OR UPDATE ON organization_membership_projects
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_membership_projects_no_auditor();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_membership_projects_no_auditor();
 
-CREATE FUNCTION trg_fn_team_memberships_no_auditor() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_team_memberships_no_auditor() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     v_role TEXT;
@@ -1104,12 +1104,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_team_memberships_no_auditor
+CREATE TRIGGER trigger_team_memberships_no_auditor
     BEFORE INSERT OR UPDATE ON team_memberships
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_team_memberships_no_auditor();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_team_memberships_no_auditor();
 
 -- 5.3. Synchronization of node_join_token_lookup
-CREATE FUNCTION trg_fn_sync_node_join_token_lookup() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_sync_node_join_token_lookup() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -1131,12 +1131,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_node_join_token_lookup
+CREATE TRIGGER trigger_sync_node_join_token_lookup
     AFTER INSERT OR UPDATE OR DELETE ON node_join_tokens
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_sync_node_join_token_lookup();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_sync_node_join_token_lookup();
 
 -- 5.4. Synchronization of webhook_inbound_lookup
-CREATE FUNCTION trg_fn_sync_webhook_inbound_lookup() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_sync_webhook_inbound_lookup() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -1161,12 +1161,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_webhook_inbound_lookup
+CREATE TRIGGER trigger_sync_webhook_inbound_lookup
     AFTER INSERT OR UPDATE OR DELETE ON webhooks
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_sync_webhook_inbound_lookup();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_sync_webhook_inbound_lookup();
 
 -- 5.5. Synchronization of invitation_token_lookup
-CREATE FUNCTION trg_fn_sync_invitation_token_lookup() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_sync_invitation_token_lookup() RETURNS TRIGGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
     IF TG_OP = 'DELETE' THEN
@@ -1188,12 +1188,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_sync_invitation_token_lookup
+CREATE TRIGGER trigger_sync_invitation_token_lookup
     AFTER INSERT OR UPDATE OR DELETE ON organization_invitations
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_sync_invitation_token_lookup();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_sync_invitation_token_lookup();
 
 -- 5.6. Two-way verification of project_id between webhooks and secrets
-CREATE FUNCTION trg_fn_webhooks_secret_project_check() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_webhooks_secret_project_check() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 DECLARE
     s_project_id UUID;
@@ -1219,11 +1219,11 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_webhooks_secret_project_check
+CREATE TRIGGER trigger_webhooks_secret_project_check
     BEFORE INSERT OR UPDATE OF project_id, signing_secret_id, is_active ON webhooks
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_webhooks_secret_project_check();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_webhooks_secret_project_check();
 
-CREATE FUNCTION trg_fn_secrets_protect_webhooks() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_secrets_protect_webhooks() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 BEGIN
     IF EXISTS (
@@ -1240,12 +1240,12 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_secrets_protect_webhooks
+CREATE TRIGGER trigger_secrets_protect_webhooks
     BEFORE UPDATE OF project_id, shareable_with_project_ids ON secrets
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_secrets_protect_webhooks();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_secrets_protect_webhooks();
 
 -- 5.7. Auto-update of updated_at
-CREATE FUNCTION trg_fn_touch_updated_at() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_touch_updated_at() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 BEGIN
     NEW.updated_at := now();
@@ -1253,15 +1253,15 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_touch_organization_user_profiles BEFORE UPDATE ON organization_user_profiles FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_secrets BEFORE UPDATE ON secrets FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_user_provider_credentials BEFORE UPDATE ON user_provider_credentials FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_budgets BEFORE UPDATE ON budgets FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_sync_watermarks BEFORE UPDATE ON sync_watermarks FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
-CREATE TRIGGER trg_touch_local_user_credentials BEFORE UPDATE ON local_user_credentials FOR EACH ROW EXECUTE FUNCTION trg_fn_touch_updated_at();
+CREATE TRIGGER trigger_touch_organization_user_profiles BEFORE UPDATE ON organization_user_profiles FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_secrets BEFORE UPDATE ON secrets FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_user_provider_credentials BEFORE UPDATE ON user_provider_credentials FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_budgets BEFORE UPDATE ON budgets FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_sync_watermarks BEFORE UPDATE ON sync_watermarks FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
+CREATE TRIGGER trigger_touch_local_user_credentials BEFORE UPDATE ON local_user_credentials FOR EACH ROW EXECUTE FUNCTION trigger_function_touch_updated_at();
 
 -- 5.8. Revocation of personal_local nodes before membership deletion (otherwise the FK blocks member deletion and GDPR ERASE)
-CREATE FUNCTION trg_fn_membership_revoke_local_nodes() RETURNS TRIGGER
+CREATE FUNCTION trigger_function_membership_revoke_local_nodes() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public AS $$
 BEGIN
     UPDATE worker_nodes
@@ -1272,9 +1272,9 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trg_membership_revoke_local_nodes
+CREATE TRIGGER trigger_membership_revoke_local_nodes
     BEFORE DELETE ON organization_memberships
-    FOR EACH ROW EXECUTE FUNCTION trg_fn_membership_revoke_local_nodes();
+    FOR EACH ROW EXECUTE FUNCTION trigger_function_membership_revoke_local_nodes();
 
 -- =====================================================================
 -- 6. SECURITY DEFINER FUNCTIONS FOR BOOTSTRAP AND CONTROLLED ACCESS
@@ -1458,10 +1458,10 @@ $$;
 CREATE FUNCTION get_active_bff_session(p_session_id_sha256 TEXT)
 RETURNS TABLE (
     session_id_sha256 TEXT, user_id UUID, csrf_token_sha256 TEXT,
-    refresh_token_enc BYTEA, refresh_token_nonce BYTEA, key_version INT, expires_at TIMESTAMPTZ
+    refresh_token_encrypted BYTEA, refresh_token_nonce BYTEA, key_version INT, expires_at TIMESTAMPTZ
 ) LANGUAGE sql STRICT SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     SELECT s.session_id_sha256, s.user_id, s.csrf_token_sha256,
-           s.refresh_token_enc, s.refresh_token_nonce, s.key_version, s.expires_at
+           s.refresh_token_encrypted, s.refresh_token_nonce, s.key_version, s.expires_at
     FROM bff_sessions s
     JOIN users u ON u.id = s.user_id
     WHERE s.session_id_sha256 = p_session_id_sha256
@@ -1662,7 +1662,7 @@ END;
 $$;
 
 -- 6.7. Provisioning of the memory partition for an organization (enables ENABLE/FORCE RLS and the policy on the partition itself;
--- index names are strictly <= 49 bytes to avoid truncation at NAMEDATALEN = 63 bytes!)
+-- index names are strictly <= 63 bytes to stay within PostgreSQL's NAMEDATALEN identifier limit!)
 CREATE FUNCTION provision_organization_memory_partition(p_organization_id UUID)
 RETURNS TEXT LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, extensions AS $$
 DECLARE
@@ -1692,9 +1692,9 @@ BEGIN
             v_part
         );
     END IF;
-    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I USING GIN (fts_doc);', 'idx_pme_' || v_hex || '_fts', v_part);
-    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I USING HNSW (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);', 'idx_pme_' || v_hex || '_hnsw', v_part);
-    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (organization_id, project_id, status, system_from, system_to);', 'idx_pme_' || v_hex || '_temporal', v_part);
+    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I USING GIN (fts_document);', 'index_pme_' || v_hex || '_fts', v_part);
+    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I USING HNSW (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);', 'index_pme_' || v_hex || '_hnsw', v_part);
+    EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (organization_id, project_id, status, system_from, system_to);', 'index_pme_' || v_hex || '_temporal', v_part);
     EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON %I TO xfeat_projector;', v_part);
     EXECUTE format('GRANT SELECT ON %I TO xfeat_app;', v_part);
     RETURN v_part;

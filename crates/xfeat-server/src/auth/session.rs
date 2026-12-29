@@ -45,7 +45,7 @@ pub struct BffSessionRecord {
     pub session_id_sha256: String,
     pub user_id: UserId,
     pub csrf_token_sha256: String,
-    pub refresh_token_enc: Option<Vec<u8>>,
+    pub refresh_token_encrypted: Option<Vec<u8>>,
     pub refresh_token_nonce: Option<Vec<u8>>,
     pub key_version: i32,
     pub expires_at: DateTime<Utc>,
@@ -54,7 +54,7 @@ pub struct BffSessionRecord {
 
 impl BffSessionRecord {
     pub fn has_refresh_token(&self) -> bool {
-        self.refresh_token_enc.is_some()
+        self.refresh_token_encrypted.is_some()
     }
 }
 
@@ -200,7 +200,7 @@ fn row_to_session(
     session_id_sha256: String,
     user_id: Uuid,
     csrf_token_sha256: String,
-    refresh_token_enc: Option<Vec<u8>>,
+    refresh_token_encrypted: Option<Vec<u8>>,
     refresh_token_nonce: Option<Vec<u8>>,
     key_version: i32,
     expires_at: DateTime<Utc>,
@@ -212,7 +212,7 @@ fn row_to_session(
         session_id_sha256,
         user_id,
         csrf_token_sha256,
-        refresh_token_enc,
+        refresh_token_encrypted,
         refresh_token_nonce,
         key_version,
         expires_at,
@@ -237,7 +237,7 @@ pub async fn fetch_active_bff_session(
 ) -> Result<Option<BffSessionRecord>, AuthError> {
     let row: Option<SessionRow> = sqlx::query_as(
         "SELECT session_id_sha256, user_id, csrf_token_sha256, \
-                    refresh_token_enc, refresh_token_nonce, key_version, expires_at, user_email \
+                    refresh_token_encrypted, refresh_token_nonce, key_version, expires_at, user_email \
              FROM get_active_bff_session($1)",
     )
     .bind(session_id_sha256)
@@ -248,7 +248,7 @@ pub async fn fetch_active_bff_session(
             session_id_sha256,
             user_id,
             csrf_token_sha256,
-            refresh_token_enc,
+            refresh_token_encrypted,
             refresh_token_nonce,
             key_version,
             expires_at,
@@ -257,7 +257,7 @@ pub async fn fetch_active_bff_session(
             session_id_sha256,
             user_id,
             csrf_token_sha256,
-            refresh_token_enc,
+            refresh_token_encrypted,
             refresh_token_nonce,
             key_version,
             expires_at,
@@ -275,20 +275,20 @@ pub async fn insert_bff_session(
     expires_at: DateTime<Utc>,
     user_email: Option<&str>,
 ) -> Result<(), AuthError> {
-    let (enc, nonce, key_version) = match refresh_token_encrypted {
-        Some((enc, nonce, key_version)) => (Some(enc), Some(nonce), key_version),
+    let (encrypted, nonce, key_version) = match refresh_token_encrypted {
+        Some((encrypted, nonce, key_version)) => (Some(encrypted), Some(nonce), key_version),
         None => (None, None, REFRESH_TOKEN_KEY_VERSION),
     };
     sqlx::query(
         "INSERT INTO bff_sessions \
-         (session_id_sha256, user_id, csrf_token_sha256, refresh_token_enc, \
+         (session_id_sha256, user_id, csrf_token_sha256, refresh_token_encrypted, \
           refresh_token_nonce, key_version, expires_at, user_email) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(&material.session_id_sha256)
     .bind(user_id.as_uuid())
     .bind(&material.csrf_token_sha256)
-    .bind(enc)
+    .bind(encrypted)
     .bind(nonce)
     .bind(key_version)
     .bind(expires_at)
@@ -301,7 +301,7 @@ pub async fn insert_bff_session(
 pub struct RotatedSessionUpdate<'a> {
     pub old_session_id_sha256: &'a str,
     pub new_session_id_sha256: &'a str,
-    pub refresh_token_enc: Option<&'a [u8]>,
+    pub refresh_token_encrypted: Option<&'a [u8]>,
     pub refresh_token_nonce: Option<&'a [u8]>,
     pub key_version: i32,
     pub expires_at: DateTime<Utc>,
@@ -316,7 +316,7 @@ pub async fn rotate_bff_session(
     )
     .bind(update.old_session_id_sha256)
     .bind(update.new_session_id_sha256)
-    .bind(update.refresh_token_enc)
+    .bind(update.refresh_token_encrypted)
     .bind(update.refresh_token_nonce)
     .bind(update.key_version)
     .bind(update.expires_at)

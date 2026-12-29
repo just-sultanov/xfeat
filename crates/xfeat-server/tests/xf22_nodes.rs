@@ -209,7 +209,7 @@ async fn rest_json(
 
 async fn spawn_mock_s3() -> TestResult<SocketAddr> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
+    let address = listener.local_addr()?;
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -261,7 +261,7 @@ async fn spawn_mock_s3() -> TestResult<SocketAddr> {
             });
         }
     });
-    Ok(addr)
+    Ok(address)
 }
 
 async fn build_router(pools: &PgPools, port: u16) -> TestResult<Arc<XtdbTenantRouter>> {
@@ -301,8 +301,8 @@ struct SeededNode {
 
 fn generate_csr() -> TestResult<(KeyPair, String)> {
     let key = KeyPair::generate()?;
-    let params = CertificateParams::new(Vec::new())?;
-    let csr = params.serialize_request(&key)?.pem()?;
+    let parameters = CertificateParams::new(Vec::new())?;
+    let csr = parameters.serialize_request(&key)?.pem()?;
     Ok((key, csr))
 }
 
@@ -565,7 +565,7 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
     let api_server = spawn_api_server("127.0.0.1:0", auth.clone(), iam.clone())
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let base = format!("http://{}", api_server.addr());
+    let base = format!("http://{}", api_server.address());
     let http = reqwest::Client::builder().build()?;
 
     let password_hash = PasswordHasher::new(1)?
@@ -689,9 +689,9 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
         RunScopedJwtKeyRing::from_seed("xf22-run-k1", JWT_SEED)
             .map_err(|error| test_error(error.to_string()))?,
     );
-    let s3_addr = spawn_mock_s3().await?;
+    let s3_address = spawn_mock_s3().await?;
     let s3_client = S3Client::new(S3Config {
-        endpoint: format!("http://{s3_addr}"),
+        endpoint: format!("http://{s3_address}"),
         region: "us-east-1".to_string(),
         access_key_id: "xf22-access".to_string(),
         secret_access_key: "xf22-secret".to_string(),
@@ -712,7 +712,7 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
     let grpc_server = spawn_worker_grpc_server("127.0.0.1:0", grpc_service, &server_cert)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let grpc_port = grpc_server.addr().port();
+    let grpc_port = grpc_server.address().port();
 
     // Invalid join token: single UNAUTHENTICATED error.
     {
@@ -1135,7 +1135,7 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
         .ok_or_else(|| test_error("project_dedicated node did not claim own project run"))?;
     assert_eq!(dedicated_claim.run_id, dedicated_run.to_string());
 
-    // PrepareRunContext idempotency: snapshot valid time preserved and S3 refs pinned.
+    // PrepareRunContext idempotency: snapshot valid time preserved and S3 references pinned.
     sqlx::query(
         "UPDATE sync_watermarks SET last_observed_tx_id = 1000000, \
          last_applied_tx_id = 1000000, blocked_at_tx_id = NULL WHERE organization_id = $1",
@@ -1181,7 +1181,7 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
         retry_manifest.snapshot_system_time,
         manifest.snapshot_system_time
     );
-    let refs: Vec<(String, String)> = sqlx::query_as(
+    let references: Vec<(String, String)> = sqlx::query_as(
         "SELECT s3_key, state FROM s3_blob_references \
          WHERE organization_id = $1 AND entity_type = 'context_manifest' AND entity_id = $2",
     )
@@ -1189,9 +1189,9 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
     .bind(kata_run)
     .fetch_all(&superuser)
     .await?;
-    assert_eq!(refs.len(), 3);
-    assert!(refs.iter().all(|(_, state)| state == "pinned"));
-    assert!(refs.iter().any(|(key, _)| key == &first_prompt_key));
+    assert_eq!(references.len(), 3);
+    assert!(references.iter().all(|(_, state)| state == "pinned"));
+    assert!(references.iter().any(|(key, _)| key == &first_prompt_key));
 
     // Zombie worker: bump authoritative XTDB token while leave lease active.
     xtdb.batch_execute(&format!(

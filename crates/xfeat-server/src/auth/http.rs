@@ -142,14 +142,14 @@ pub fn auth_router(service: AuthService) -> Router {
 }
 
 pub struct AuthServerHandle {
-    addr: SocketAddr,
+    address: SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
 impl AuthServerHandle {
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
+    pub fn address(&self) -> SocketAddr {
+        self.address
     }
 
     pub async fn shutdown(self) {
@@ -165,7 +165,7 @@ pub async fn spawn_auth_server(
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|error| AuthError::unavailable(error.to_string()))?;
-    let addr = listener
+    let address = listener
         .local_addr()
         .map_err(|error| AuthError::unavailable(error.to_string()))?;
     let router = auth_router(service);
@@ -183,7 +183,7 @@ pub async fn spawn_auth_server(
             .await;
     });
     Ok(AuthServerHandle {
-        addr,
+        address,
         shutdown_tx,
         task,
     })

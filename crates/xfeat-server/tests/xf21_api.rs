@@ -423,11 +423,11 @@ async fn spawn_mock_jwks(seed: [u8; 32]) -> TestResult<(String, tokio::task::Joi
             seed,
         });
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
+    let address = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
-    Ok((format!("http://{addr}/jwks"), handle))
+    Ok((format!("http://{address}/jwks"), handle))
 }
 
 async fn build_router(service_pools: &PgPools) -> TestResult<Arc<XtdbTenantRouter>> {
@@ -516,7 +516,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     let server = spawn_api_server("127.0.0.1:0", auth, iam)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let base = format!("http://{}", server.addr());
+    let base = format!("http://{}", server.address());
     let client = http_client()?;
 
     let password_hash = PasswordHasher::new(1)?
@@ -863,7 +863,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     let oidc_server = spawn_api_server("127.0.0.1:0", oidc_auth, oidc_iam)
         .await
         .map_err(|error| test_error(error.to_string()))?;
-    let oidc_base = format!("http://{}", oidc_server.addr());
+    let oidc_base = format!("http://{}", oidc_server.address());
     let now = chrono::Utc::now().timestamp();
     let wrong_claims = json!({
         "iss": OIDC_ISSUER,
@@ -1498,7 +1498,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
          effective_sandbox_policy_s3_key: 'organizations/{head_organization}/manifests/{run_id}/policy.yaml', \
          sandbox_policy_sha256: 'sha', workspace_repositories: '[]', \
          sandbox_image_digest: 'sha256:00', memory_references: '[]', \
-         secret_ids_bound: '[]', secret_names_bound: '[]', \
+         secret_ids_bound: '[]', secret_names_bound: [], \
          prompt_bundle_s3_key: 'organizations/{head_organization}/manifests/{run_id}/prompt.json', \
          prompt_bundle_sha256: 'sha', prompt_bundle_size_bytes: 10::BIGINT }};"
     );
@@ -1516,6 +1516,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     assert_eq!(manifest.body["run_id"], json!(run_id));
     assert_eq!(manifest.body["required_isolation_tier"], json!("microvm"));
     assert_eq!(manifest.body["prompt_bundle_size_bytes"], json!(10));
+    assert_eq!(manifest.body["secret_names_bound"], json!([]));
 
     let cancelled = send_post_json(
         &client,

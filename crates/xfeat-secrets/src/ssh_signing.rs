@@ -4,7 +4,7 @@
 //! object over a host transport (`vsock` or the gVisor host Unix gateway).
 //! The host proxy holds the bot key, checks the transport peer and fencing
 //! epoch, parses the raw commit, enforces the trusted author/committer,
-//! parent, target-ref and `ChangeSet` policy, and only then computes a
+//! parent, target-reference and `ChangeSet` policy, and only then computes a
 //! `SSHSIG` signature in the `git` namespace. The key never enters the guest.
 
 use std::fmt;
@@ -25,8 +25,8 @@ pub const SIGN_RESPONSE_MAGIC: &[u8] = b"XFSIG1\n";
 pub const SIGN_ERROR_MAGIC: &[u8] = b"XFERR1\n";
 /// Upper bound for one raw commit object accepted by the proxy.
 pub const MAX_COMMIT_OBJECT_BYTES: usize = 1024 * 1024;
-/// Upper bound for the target ref carried in a signing request.
-pub const MAX_TARGET_REF_BYTES: usize = 512;
+/// Upper bound for the target reference carried in a signing request.
+pub const MAX_TARGET_REFERENCE_BYTES: usize = 512;
 
 /// Errors returned by the SSH signing proxy and its SSHSIG helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,7 +40,7 @@ pub enum SshSigningError {
     ExistingSignature,
     InvalidCommit(&'static str),
     ParentMismatch,
-    TargetRefMismatch,
+    TargetReferenceMismatch,
     IdentityMismatch(&'static str),
     ChangeSetNotOpen,
     SignatureInvalid,
@@ -61,7 +61,9 @@ impl fmt::Display for SshSigningError {
             Self::ExistingSignature => formatter.write_str("commit already carries a signature"),
             Self::InvalidCommit(reason) => write!(formatter, "invalid commit object: {reason}"),
             Self::ParentMismatch => formatter.write_str("commit parent does not match policy"),
-            Self::TargetRefMismatch => formatter.write_str("target ref does not match policy"),
+            Self::TargetReferenceMismatch => {
+                formatter.write_str("target reference does not match policy")
+            }
             Self::IdentityMismatch(role) => {
                 write!(formatter, "{role} identity does not match trusted policy")
             }
@@ -347,10 +349,10 @@ pub fn verify_ssh_git_signature(
         .map_err(|_| SshSigningError::SignatureInvalid)
 }
 
-/// Guest-to-host signing request. `target_ref` is verified against the trusted binding.
+/// Guest-to-host signing request. `target_reference` is verified against the trusted binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigningRequest {
-    pub target_ref: String,
+    pub target_reference: String,
     pub raw_commit: Vec<u8>,
 }
 
@@ -495,8 +497,8 @@ impl SshSigningProxy {
         if self.binding.policy.change_set_state != ChangeSetState::Open {
             return Err(SshSigningError::ChangeSetNotOpen);
         }
-        if request.target_ref != self.binding.expected_branch {
-            return Err(SshSigningError::TargetRefMismatch);
+        if request.target_reference != self.binding.expected_branch {
+            return Err(SshSigningError::TargetReferenceMismatch);
         }
         if request.raw_commit.len() > MAX_COMMIT_OBJECT_BYTES {
             return Err(SshSigningError::RequestTooLarge);
@@ -567,9 +569,9 @@ fn read_signing_request<S: Read>(stream: &mut S) -> Result<SigningRequest, SshSi
     }
     let mut buffer = Vec::new();
     stream
-        .take((MAX_COMMIT_OBJECT_BYTES + MAX_TARGET_REF_BYTES + 8) as u64)
+        .take((MAX_COMMIT_OBJECT_BYTES + MAX_TARGET_REFERENCE_BYTES + 8) as u64)
         .read_to_end(&mut buffer)?;
-    if buffer.len() > MAX_COMMIT_OBJECT_BYTES + MAX_TARGET_REF_BYTES {
+    if buffer.len() > MAX_COMMIT_OBJECT_BYTES + MAX_TARGET_REFERENCE_BYTES {
         return Err(SshSigningError::RequestTooLarge);
     }
     let newline =
@@ -577,20 +579,20 @@ fn read_signing_request<S: Read>(stream: &mut S) -> Result<SigningRequest, SshSi
             .iter()
             .position(|byte| *byte == b'\n')
             .ok_or(SshSigningError::InvalidRequest(
-                "missing target ref separator",
+                "missing target reference separator",
             ))?;
-    let target_ref = std::str::from_utf8(&buffer[..newline])
-        .map_err(|_| SshSigningError::InvalidRequest("target ref is not UTF-8"))?
+    let target_reference = std::str::from_utf8(&buffer[..newline])
+        .map_err(|_| SshSigningError::InvalidRequest("target reference is not UTF-8"))?
         .to_string();
-    if target_ref.is_empty() || target_ref.len() > MAX_TARGET_REF_BYTES {
-        return Err(SshSigningError::InvalidRequest("invalid target ref"));
+    if target_reference.is_empty() || target_reference.len() > MAX_TARGET_REFERENCE_BYTES {
+        return Err(SshSigningError::InvalidRequest("invalid target reference"));
     }
     let raw_commit = buffer[newline + 1..].to_vec();
     if raw_commit.is_empty() {
         return Err(SshSigningError::InvalidRequest("empty commit object"));
     }
     Ok(SigningRequest {
-        target_ref,
+        target_reference,
         raw_commit,
     })
 }
@@ -599,7 +601,7 @@ fn read_signing_request<S: Read>(stream: &mut S) -> Result<SigningRequest, SshSi
 pub fn encode_signing_request(request: &SigningRequest) -> Vec<u8> {
     let mut output = Vec::new();
     output.extend_from_slice(SIGN_REQUEST_MAGIC);
-    output.extend_from_slice(request.target_ref.as_bytes());
+    output.extend_from_slice(request.target_reference.as_bytes());
     output.push(b'\n');
     output.extend_from_slice(&request.raw_commit);
     output
@@ -828,12 +830,12 @@ mod tests {
         );
         let proxy = proxy()?;
         let request = SigningRequest {
-            target_ref: "refs/tags/v1".to_string(),
+            target_reference: "refs/tags/v1".to_string(),
             raw_commit: tag.to_vec(),
         };
         assert_eq!(
             proxy.sign_commit(&peer(), &request),
-            Err(SshSigningError::TargetRefMismatch)
+            Err(SshSigningError::TargetReferenceMismatch)
         );
         Ok(())
     }
@@ -845,7 +847,7 @@ mod tests {
         let forged = "Eve <eve@evil.invalid>";
         for raw in [root_commit(forged, trusted), root_commit(trusted, forged)] {
             let request = SigningRequest {
-                target_ref: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
+                target_reference: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
                 raw_commit: raw,
             };
             assert!(matches!(
@@ -857,23 +859,24 @@ mod tests {
     }
 
     #[test]
-    fn wrong_parent_ref_fence_and_closed_change_set_rejected() -> Result<(), SshSigningError> {
+    fn wrong_parent_reference_fence_and_closed_change_set_rejected() -> Result<(), SshSigningError>
+    {
         let proxy = proxy()?;
         let trusted = "XFeat Bot <bot@xfeat.invalid>";
-        let good_ref = "refs/heads/agent/task-xf7/run-xf7/1/repository";
-        let mut wrong_ref = SigningRequest {
-            target_ref: "refs/heads/main".to_string(),
+        let good_reference = "refs/heads/agent/task-xf7/run-xf7/1/repository";
+        let mut wrong_reference = SigningRequest {
+            target_reference: "refs/heads/main".to_string(),
             raw_commit: root_commit(trusted, trusted),
         };
         assert_eq!(
-            proxy.sign_commit(&peer(), &wrong_ref),
-            Err(SshSigningError::TargetRefMismatch)
+            proxy.sign_commit(&peer(), &wrong_reference),
+            Err(SshSigningError::TargetReferenceMismatch)
         );
-        wrong_ref.target_ref = good_ref.to_string();
+        wrong_reference.target_reference = good_reference.to_string();
 
         let wrong_parent_raw = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nparent 1111111111111111111111111111111111111111\nauthor XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\ncommitter XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n".to_vec();
         let wrong_parent = SigningRequest {
-            target_ref: good_ref.to_string(),
+            target_reference: good_reference.to_string(),
             raw_commit: wrong_parent_raw,
         };
         assert_eq!(
@@ -886,7 +889,7 @@ mod tests {
             fencing_token: "fence-6".to_string(),
         };
         let good = SigningRequest {
-            target_ref: good_ref.to_string(),
+            target_reference: good_reference.to_string(),
             raw_commit: root_commit(trusted, trusted),
         };
         assert_eq!(

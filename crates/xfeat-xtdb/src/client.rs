@@ -400,7 +400,7 @@ impl XtdbClient {
     pub async fn query(
         &self,
         sql: &str,
-        params: &[&(dyn ToSql + Sync)],
+        parameters: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, XtdbError> {
         self.validator.validate(sql)?;
         let client = self
@@ -408,13 +408,13 @@ impl XtdbClient {
             .get()
             .await
             .map_err(|error| XtdbError::Pool(error.to_string()))?;
-        client.query(sql, params).await.map_err(Into::into)
+        client.query(sql, parameters).await.map_err(Into::into)
     }
 
     pub async fn execute(
         &self,
         sql: &str,
-        params: &[&(dyn ToSql + Sync)],
+        parameters: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, XtdbError> {
         self.validator.validate(sql)?;
         let client = self
@@ -422,7 +422,7 @@ impl XtdbClient {
             .get()
             .await
             .map_err(|error| XtdbError::Pool(error.to_string()))?;
-        client.execute(sql, params).await.map_err(Into::into)
+        client.execute(sql, parameters).await.map_err(Into::into)
     }
 
     pub async fn batch_execute(&self, sql: &str) -> Result<(), XtdbError> {

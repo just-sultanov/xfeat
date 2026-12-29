@@ -1,5 +1,5 @@
 -- ============================================================================
--- XFeat canonical XTDB 2.2.1 schema (database organization_<organization_id>)
+-- XFeat canonical XTDB 2.2.1 schema (database organization_<uuid_with_underscores>)
 -- Reference SQL/record schema extracted from the technical specification, §5.3.
 -- Source: XFeat technical specification v1, revision 7 (2026-12-26).
 --

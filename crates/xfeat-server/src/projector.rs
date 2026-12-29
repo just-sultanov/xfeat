@@ -994,8 +994,8 @@ impl ProjectionHandler for S3BlobReferencePinHandler {
                     keys.push(value);
                 }
             }
-            if let Some(skill_json) = row_optional_text(&row, "skill_bundles_pinned")?
-                && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&skill_json)
+            if let Some(skill_bundles_text) = row_optional_text(&row, "skill_bundles_pinned")?
+                && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&skill_bundles_text)
             {
                 for item in items {
                     if let Some(key) = item.get("bundle_s3_key").and_then(Value::as_str) {

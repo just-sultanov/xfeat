@@ -11,11 +11,11 @@ DROP FUNCTION get_active_bff_session(TEXT);
 CREATE FUNCTION get_active_bff_session(p_session_id_sha256 TEXT)
 RETURNS TABLE (
     session_id_sha256 TEXT, user_id UUID, csrf_token_sha256 TEXT,
-    refresh_token_enc BYTEA, refresh_token_nonce BYTEA, key_version INT,
+    refresh_token_encrypted BYTEA, refresh_token_nonce BYTEA, key_version INT,
     expires_at TIMESTAMPTZ, user_email TEXT
 ) LANGUAGE sql STRICT SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     SELECT s.session_id_sha256, s.user_id, s.csrf_token_sha256,
-           s.refresh_token_enc, s.refresh_token_nonce, s.key_version,
+           s.refresh_token_encrypted, s.refresh_token_nonce, s.key_version,
            s.expires_at, s.user_email
     FROM bff_sessions s
     JOIN users u ON u.id = s.user_id

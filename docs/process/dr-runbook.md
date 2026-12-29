@@ -18,7 +18,7 @@ The external Erasure Ledger and the WORM audit bucket are outside the restorable
 
 - **`team` profile:** target `RPO <= 5 min` and `RTO <= 30 min` require continuous PostgreSQL WAL archiving, replicated Kafka topics with `acks=all` and correct `min.insync.replicas`/replication factor, S3 versioning and a confirmed cross-store checkpoint. Measure and record the actual recovery point and restore duration during the drill; do not promise the target without these controls.
 - **`single-node` profile:** `RPO <= 5 min` is promised only with active continuous backup of PostgreSQL WAL and the XTDB `!Local` log to an independent medium or remote backup target, with a control snapshot at least every 5 minutes. Without an independent medium the profile must display the actual point of the last successful backup and state that loss of the host or disk is not recoverable. An hourly local snapshot is not sufficient for the 5-minute RPO.
-- **Backup retention:** `backup_retention_days <= 30`; in the base `PgEnvelope` perimeter, old PostgreSQL backups are not crypto-shredded at the KEK level and rely on hard retention, access control and mandatory Erasure Ledger replay on every restore. Enterprise OpenBao per-subject Transit KEKs (`XF-55`) add physical key destruction for old backups.
+- **Backup retention:** `backup_retention_days <= 30`; in the base `PgEnvelopeSecretBackend` perimeter, old PostgreSQL backups are not crypto-shredded at the KEK level and rely on hard retention, access control and mandatory Erasure Ledger replay on every restore. Enterprise OpenBao per-subject Transit KEKs (`XF-55`) add physical key destruction for old backups.
 
 ## Backup procedure
 

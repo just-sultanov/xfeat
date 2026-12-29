@@ -368,7 +368,7 @@ mod tests {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    fn init_repository(directory: &Path) -> Result<(), GitError> {
+    fn initialize_repository(directory: &Path) -> Result<(), GitError> {
         fs::create_dir_all(directory)?;
         git(directory, &["init", "-q"])?;
         git(directory, &["config", "user.name", "Test User"])?;
@@ -386,7 +386,7 @@ mod tests {
     fn materializes_without_checkout_filters_or_hooks() -> Result<(), GitError> {
         let temp = tempfile::tempdir()?;
         let repository = temp.path().join("repository");
-        init_repository(&repository)?;
+        initialize_repository(&repository)?;
         fs::write(repository.join("file.txt"), "hello\n")?;
         fs::create_dir_all(repository.join("sub"))?;
         fs::write(repository.join("sub/inside.txt"), "inside\n")?;
@@ -458,7 +458,7 @@ mod tests {
     fn rejects_symlink_escaping_workspace_root() -> Result<(), GitError> {
         let temp = tempfile::tempdir()?;
         let repository = temp.path().join("repository");
-        init_repository(&repository)?;
+        initialize_repository(&repository)?;
         fs::write(repository.join("safe.txt"), "safe\n")?;
         symlink("../outside-secret", repository.join("escape"))?;
         let commit = commit_all(&repository, "escaping symlink")?;
@@ -481,7 +481,7 @@ mod tests {
     fn rejects_absolute_symlink_and_nested_symlink_entries() -> Result<(), GitError> {
         let temp = tempfile::tempdir()?;
         let repository = temp.path().join("repository1");
-        init_repository(&repository)?;
+        initialize_repository(&repository)?;
         symlink("/etc/passwd", repository.join("absolute"))?;
         let commit = commit_all(&repository, "absolute symlink")?;
         let destination = temp.path().join("materialized1");
@@ -496,7 +496,7 @@ mod tests {
         ));
 
         let repository2 = temp.path().join("repository2");
-        init_repository(&repository2)?;
+        initialize_repository(&repository2)?;
         symlink("target", repository2.join("dir"))?;
         git(&repository2, &["add", "dir"])?;
         git(&repository2, &["commit", "-q", "-m", "symlink root"])?;
@@ -568,7 +568,7 @@ mod tests {
     fn refuses_non_empty_destination() -> Result<(), GitError> {
         let temp = tempfile::tempdir()?;
         let repository = temp.path().join("repository");
-        init_repository(&repository)?;
+        initialize_repository(&repository)?;
         fs::write(repository.join("a"), "a")?;
         let commit = commit_all(&repository, "initial")?;
         let destination = temp.path().join("existing");

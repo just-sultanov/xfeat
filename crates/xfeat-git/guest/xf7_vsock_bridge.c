@@ -7,10 +7,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-static int send_all(int fd, const char *buffer, size_t length) {
+static int send_all(int descriptor, const char *buffer, size_t length) {
     size_t offset = 0;
     while (offset < length) {
-        ssize_t sent = send(fd, buffer + offset, length - offset, 0);
+        ssize_t sent = send(descriptor, buffer + offset, length - offset, 0);
         if (sent < 0) {
             if (errno == EINTR) {
                 continue;
@@ -23,66 +23,66 @@ static int send_all(int fd, const char *buffer, size_t length) {
 }
 
 static int relay_to_unix(int vsock, const char *socket_path) {
-    int unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (unix_fd < 0) {
+    int unix_descriptor = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (unix_descriptor < 0) {
         perror("xf7-vsock-bridge: unix socket");
         return 1;
     }
-    struct sockaddr_un addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    if (strlen(socket_path) >= sizeof(addr.sun_path)) {
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof(address));
+    address.sun_family = AF_UNIX;
+    if (strlen(socket_path) >= sizeof(address.sun_path)) {
         fprintf(stderr, "xf7-vsock-bridge: unix socket path too long\n");
-        close(unix_fd);
+        close(unix_descriptor);
         return 1;
     }
-    strcpy(addr.sun_path, socket_path);
-    if (connect(unix_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    strcpy(address.sun_path, socket_path);
+    if (connect(unix_descriptor, (struct sockaddr *)&address, sizeof(address)) != 0) {
         perror("xf7-vsock-bridge: connect unix");
-        close(unix_fd);
+        close(unix_descriptor);
         return 1;
     }
     char buffer[4096];
     for (;;) {
-        ssize_t n = recv(vsock, buffer, sizeof(buffer), 0);
-        if (n < 0) {
+        ssize_t read_count = recv(vsock, buffer, sizeof(buffer), 0);
+        if (read_count < 0) {
             if (errno == EINTR) {
                 continue;
             }
             perror("xf7-vsock-bridge: recv vsock");
-            close(unix_fd);
+            close(unix_descriptor);
             return 1;
         }
-        if (n == 0) {
+        if (read_count == 0) {
             break;
         }
-        if (send_all(unix_fd, buffer, (size_t)n) != 0) {
+        if (send_all(unix_descriptor, buffer, (size_t)read_count) != 0) {
             perror("xf7-vsock-bridge: send unix");
-            close(unix_fd);
+            close(unix_descriptor);
             return 1;
         }
     }
-    shutdown(unix_fd, SHUT_WR);
+    shutdown(unix_descriptor, SHUT_WR);
     for (;;) {
-        ssize_t n = recv(unix_fd, buffer, sizeof(buffer), 0);
-        if (n < 0) {
+        ssize_t read_count = recv(unix_descriptor, buffer, sizeof(buffer), 0);
+        if (read_count < 0) {
             if (errno == EINTR) {
                 continue;
             }
             perror("xf7-vsock-bridge: recv unix");
-            close(unix_fd);
+            close(unix_descriptor);
             return 1;
         }
-        if (n == 0) {
+        if (read_count == 0) {
             break;
         }
-        if (send_all(vsock, buffer, (size_t)n) != 0) {
+        if (send_all(vsock, buffer, (size_t)read_count) != 0) {
             perror("xf7-vsock-bridge: send vsock");
-            close(unix_fd);
+            close(unix_descriptor);
             return 1;
         }
     }
-    close(unix_fd);
+    close(unix_descriptor);
     return 0;
 }
 
@@ -107,12 +107,12 @@ int main(int argc, char **argv) {
     }
     int reuse = 1;
     setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    struct sockaddr_vm addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.svm_family = AF_VSOCK;
-    addr.svm_port = port;
-    addr.svm_cid = VMADDR_CID_ANY;
-    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    struct sockaddr_vm address;
+    memset(&address, 0, sizeof(address));
+    address.svm_family = AF_VSOCK;
+    address.svm_port = port;
+    address.svm_cid = VMADDR_CID_ANY;
+    if (bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0) {
         perror("xf7-vsock-bridge: bind");
         close(listener);
         return 1;
@@ -127,10 +127,10 @@ int main(int argc, char **argv) {
     int failures = 0;
     while (accepted < connections) {
         struct sockaddr_vm peer;
-        socklen_t peer_len = sizeof(peer);
+        socklen_t peer_length = sizeof(peer);
         memset(&peer, 0, sizeof(peer));
-        int conn = accept(listener, (struct sockaddr *)&peer, &peer_len);
-        if (conn < 0) {
+        int connection = accept(listener, (struct sockaddr *)&peer, &peer_length);
+        if (connection < 0) {
             if (errno == EINTR) {
                 continue;
             }
@@ -142,16 +142,16 @@ int main(int argc, char **argv) {
         if (peer.svm_cid != expected_cid) {
             printf("xf7: vsock_bridge accept=%d peer_cid=%u expected_cid=%u -> REJECTED\n",
                    accepted, peer.svm_cid, expected_cid);
-            close(conn);
+            close(connection);
             failures++;
             continue;
         }
         printf("xf7: vsock_bridge accept=%d peer_cid=%u expected_cid=%u -> ALLOWED\n",
                accepted, peer.svm_cid, expected_cid);
-        if (relay_to_unix(conn, socket_path) != 0) {
+        if (relay_to_unix(connection, socket_path) != 0) {
             failures++;
         }
-        close(conn);
+        close(connection);
     }
     close(listener);
     printf("xf7: vsock_bridge done accepts=%d failures=%d\n", accepted, failures);

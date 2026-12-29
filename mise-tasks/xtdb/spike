@@ -17,17 +17,17 @@ recovery_container='xfeat-xtdb-spike-recovery'
 recovery_volume='xfeat-xtdb-spike-recovery-data'
 fixtures="$repository_root/crates/xfeat-xtdb/tests/fixtures"
 
-dc() {
+docker_compose() {
   fnox exec -- docker compose -f deploy/docker-compose.dev.yml "$@"
 }
 
 cleanup_spike_data() {
   local topics
-  topics="$(dc exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list 2>/dev/null | grep '^xtdb-spike-' || true)"
+  topics="$(docker_compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list 2>/dev/null | grep '^xtdb-spike-' || true)"
   if [ -n "$topics" ]; then
     while IFS= read -r topic; do
       [ -n "$topic" ] || continue
-      dc exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic "$topic" >/dev/null 2>&1 || true
+      docker_compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --delete --topic "$topic" >/dev/null 2>&1 || true
     done <<<"$topics"
   fi
   curl -sS -X DELETE 'http://127.0.0.1:8888/buckets/xfeat-xtdb/spike?recursive=true' >/dev/null 2>&1 || true

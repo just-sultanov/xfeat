@@ -786,7 +786,7 @@ pub enum IdempotentTaskDependencyOutcome {
     },
     Replayed {
         status: i32,
-        body_json: String,
+        response_body: String,
     },
     Conflict409,
 }
@@ -797,7 +797,7 @@ async fn replay_idempotency(
     idempotency: &IdempotencyRequest,
 ) -> Result<Option<IdempotentTaskDependencyOutcome>, XtdbError> {
     let record_id = idempotency.record_id(organization_id);
-    let Some((stored_hash, status, body_json)) =
+    let Some((stored_hash, status, response_body)) =
         lookup_idempotency_record(client, &record_id).await?
     else {
         return Ok(None);
@@ -807,7 +807,7 @@ async fn replay_idempotency(
     }
     Ok(Some(IdempotentTaskDependencyOutcome::Replayed {
         status,
-        body_json,
+        response_body,
     }))
 }
 
@@ -1034,7 +1034,7 @@ pub async fn remove_task_dependency(
 pub enum IdempotentTaskDependencyRemovalOutcome {
     Removed { tx_id: i64, resulting_version: i64 },
     NotFound,
-    Replayed { status: i32, body_json: String },
+    Replayed { status: i32, response_body: String },
     Conflict409,
 }
 
@@ -1044,7 +1044,7 @@ async fn removal_replay(
     idempotency: &IdempotencyRequest,
 ) -> Result<Option<IdempotentTaskDependencyRemovalOutcome>, XtdbError> {
     let record_id = idempotency.record_id(organization_id);
-    let Some((stored_hash, status, body_json)) =
+    let Some((stored_hash, status, response_body)) =
         lookup_idempotency_record(client, &record_id).await?
     else {
         return Ok(None);
@@ -1054,7 +1054,7 @@ async fn removal_replay(
     }
     Ok(Some(IdempotentTaskDependencyRemovalOutcome::Replayed {
         status,
-        body_json,
+        response_body,
     }))
 }
 

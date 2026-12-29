@@ -21,7 +21,7 @@ use super::local::{
     DeviceTokenView, IssuedDeviceToken, LocalAuthProvider, login_rate_limit_key, normalize_login,
 };
 use super::oidc::OidcAuthProvider;
-use super::password::PasswordStatsSnapshot;
+use super::password::PasswordStatisticsSnapshot;
 use super::provider::{AuthMethod, AuthProvider, AuthenticatedIdentity};
 use super::rate_limit::{AuthRateLimiter, RateLimitPolicy};
 use super::session::{
@@ -236,8 +236,8 @@ impl AuthService {
         self.oidc.as_ref()
     }
 
-    pub fn password_stats(&self) -> Option<PasswordStatsSnapshot> {
-        self.local.as_ref().map(|local| local.password_stats())
+    pub fn password_statistics(&self) -> Option<PasswordStatisticsSnapshot> {
+        self.local.as_ref().map(|local| local.password_statistics())
     }
 
     pub fn rate_limit_policy(&self) -> &RateLimitPolicy {
@@ -312,7 +312,7 @@ impl AuthService {
         user_email: Option<&str>,
     ) -> Result<SessionMaterial, AuthError> {
         let material = SessionMaterial::generate()?;
-        let encrypted = match refresh_token.filter(|token| !token.is_empty()) {
+        let encrypted_refresh_token = match refresh_token.filter(|token| !token.is_empty()) {
             Some(token) => {
                 let (ciphertext, nonce) = self
                     .refresh_cipher
@@ -321,14 +321,17 @@ impl AuthService {
             }
             None => None,
         };
-        let encrypted_refs = encrypted.as_ref().map(|(ciphertext, nonce, version)| {
-            (ciphertext.as_slice(), nonce.as_slice(), *version)
-        });
+        let encrypted_references =
+            encrypted_refresh_token
+                .as_ref()
+                .map(|(ciphertext, nonce, version)| {
+                    (ciphertext.as_slice(), nonce.as_slice(), *version)
+                });
         insert_bff_session(
             connection,
             user_id,
             &material,
-            encrypted_refs,
+            encrypted_references,
             expires_at,
             user_email,
         )
@@ -839,10 +842,13 @@ impl AuthService {
     }
 
     /// POST /v1/auth/refresh: rotates `session_id_sha256` and extends expiry;
-    /// local sessions have `refresh_token_enc IS NULL` and only rotate.
+    /// local sessions have `refresh_token_encrypted IS NULL` and only rotate.
     pub async fn refresh_session(&self, headers: &HeaderMap) -> Result<RefreshResponse, AuthError> {
         let (session, _) = self.authenticate_cookie_mutation(headers).await?;
-        let old_refresh_token = match (&session.refresh_token_enc, &session.refresh_token_nonce) {
+        let old_refresh_token = match (
+            &session.refresh_token_encrypted,
+            &session.refresh_token_nonce,
+        ) {
             (Some(ciphertext), Some(nonce)) => {
                 let plaintext =
                     self.refresh_cipher
@@ -869,7 +875,8 @@ impl AuthService {
         let new_refresh_token = refreshed.refresh_token.or(old_refresh_token);
         let new_session_token = random_token()?;
         let new_session_id_sha256 = sha256_hex(new_session_token.as_bytes());
-        let (new_refresh_enc, new_refresh_nonce, key_version) = match new_refresh_token {
+        let (new_refresh_token_encrypted, new_refresh_nonce, key_version) = match new_refresh_token
+        {
             Some(token) if self.config.mode == AuthMode::Oidc => {
                 let (ciphertext, nonce) = self
                     .refresh_cipher
@@ -889,7 +896,7 @@ impl AuthService {
             RotatedSessionUpdate {
                 old_session_id_sha256: &session.session_id_sha256,
                 new_session_id_sha256: &new_session_id_sha256,
-                refresh_token_enc: new_refresh_enc.as_deref(),
+                refresh_token_encrypted: new_refresh_token_encrypted.as_deref(),
                 refresh_token_nonce: new_refresh_nonce.as_deref(),
                 key_version,
                 expires_at,

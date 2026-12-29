@@ -31,11 +31,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if namespace != "git" {
         return Err("only the SSHSIG namespace `git` is allowed".into());
     }
-    let target_ref = env::var("XFEAT_TARGET_REF")
-        .map_err(|_| "XFEAT_TARGET_REF is required for the signing request")?;
+    let target_reference = env::var("XFEAT_TARGET_REFERENCE")
+        .map_err(|_| "XFEAT_TARGET_REFERENCE is required for the signing request")?;
     let raw_commit = fs::read(&buffer_path)?;
     let request = encode_signing_request(&xfeat_secrets::SigningRequest {
-        target_ref,
+        target_reference,
         raw_commit,
     });
 
