@@ -457,7 +457,7 @@ fn idempotent_domain_outcome_response(
         } => Ok(DomainMutationHttpOutcome::Response(
             replayed_idempotency_response(status, &response_body),
         )),
-        IdempotentDomainOutcome::Conflict409 => Err(idempotency_key_mismatch_error()),
+        IdempotentDomainOutcome::IdempotencyKeyMismatch => Err(idempotency_key_mismatch_error()),
     }
 }
 

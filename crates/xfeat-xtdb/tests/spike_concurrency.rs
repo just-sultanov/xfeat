@@ -382,7 +382,7 @@ enum IdempotencyOutcome {
         response_status: i64,
         response_body: String,
     },
-    Conflict409,
+    IdempotencyKeyMismatch,
     Unexpected(String),
 }
 
@@ -467,7 +467,7 @@ async fn run_idempotent_request(
                 })
             } else {
                 // request_hash mismatch -> HTTP 409 Conflict, body is not returned.
-                Ok(IdempotencyOutcome::Conflict409)
+                Ok(IdempotencyOutcome::IdempotencyKeyMismatch)
             }
         }
         AttemptResult::Unexpected(text) => Ok(IdempotencyOutcome::Unexpected(text)),
@@ -589,7 +589,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
                         "round {round}: losing client must read the winner's saved response"
                     );
                 }
-                IdempotencyOutcome::Conflict409 => {
+                IdempotencyOutcome::IdempotencyKeyMismatch => {
                     panic!("round {round}: same request_hash must not return 409");
                 }
                 IdempotencyOutcome::Unexpected(text) => {
@@ -672,7 +672,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
                         "only matching request_hash may replay the saved response"
                     );
                 }
-                IdempotencyOutcome::Conflict409 => {
+                IdempotencyOutcome::IdempotencyKeyMismatch => {
                     conflicts += 1;
                     assert_ne!(
                         &original_hashes[index], winner_hash,
@@ -751,7 +751,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
                     assert_eq!(*response_status, 201);
                     assert_eq!(response_body, &winner_body);
                 }
-                IdempotencyOutcome::Conflict409 => {
+                IdempotencyOutcome::IdempotencyKeyMismatch => {
                     panic!("expired round {round}: same request_hash must not yield 409");
                 }
                 IdempotencyOutcome::Unexpected(text) => {

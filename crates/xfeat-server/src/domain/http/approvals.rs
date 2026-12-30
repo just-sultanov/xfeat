@@ -378,7 +378,9 @@ async fn execute_approval_mutation(
                 let body: serde_json::Value = stored_idempotency_body(&response_body);
                 Ok(ApprovalMutationOutcome::Replayed { status, body })
             }
-            IdempotentDomainOutcome::Conflict409 => Err(idempotency_key_mismatch_error()),
+            IdempotentDomainOutcome::IdempotencyKeyMismatch => {
+                Err(idempotency_key_mismatch_error())
+            }
         };
     }
     match xfeat_xtdb::execute_domain_operation(

@@ -1519,7 +1519,7 @@ pub(super) async fn add_task_dependency(
                 u16::try_from(status).unwrap_or(201),
                 &response_body,
             )),
-            Ok(IdempotentTaskDependencyOutcome::Conflict409) => {
+            Ok(IdempotentTaskDependencyOutcome::IdempotencyKeyMismatch) => {
                 Err(idempotency_key_mismatch_error())
             }
             Err(error) => Err(map_xtdb_error(error)),
@@ -1624,7 +1624,7 @@ pub(super) async fn remove_task_dependency(
                 u16::try_from(status).unwrap_or(200),
                 &response_body,
             )),
-            Ok(IdempotentTaskDependencyRemovalOutcome::Conflict409) => {
+            Ok(IdempotentTaskDependencyRemovalOutcome::IdempotencyKeyMismatch) => {
                 Err(idempotency_key_mismatch_error())
             }
             Ok(IdempotentTaskDependencyRemovalOutcome::NotFound) => {
