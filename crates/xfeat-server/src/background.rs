@@ -3,14 +3,15 @@
 
 use std::error::Error;
 use std::fmt;
+use std::future::{Future, pending};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::http::{HttpError, HttpServerHandle, spawn_http_server};
-use crate::leader::LeaderLeaseController;
+use crate::leader::{LeaderFence, LeaderLease, LeaderLeaseController};
 use crate::metrics::Metrics;
 use crate::projector::Projector;
 use crate::reaper::{LEASE_REAPER_INTERVAL, LeaseReaper};
@@ -78,6 +79,48 @@ impl BackgroundRuntimeHandle {
     }
 }
 
+async fn wait_for_state_change(
+    leader_rx: &mut watch::Receiver<Option<LeaderLease>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        changed = leader_rx.changed() => changed.is_err(),
+        changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+    }
+}
+
+async fn wait_for_leader_fence(
+    leader: &LeaderLeaseController,
+    leader_rx: &mut watch::Receiver<Option<LeaderLease>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<LeaderFence> {
+    loop {
+        if *shutdown_rx.borrow() {
+            return None;
+        }
+        if let Some(fence) = leader.fence() {
+            return Some(fence);
+        }
+        if wait_for_state_change(leader_rx, shutdown_rx).await {
+            return None;
+        }
+    }
+}
+
+async fn wait_for_next_pass<W: Future<Output = ()>>(
+    leader_rx: &mut watch::Receiver<Option<LeaderLease>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    interval: Duration,
+    wakeup_future: W,
+) -> bool {
+    tokio::select! {
+        _ = wakeup_future => false,
+        _ = tokio::time::sleep(interval) => false,
+        changed = leader_rx.changed() => changed.is_err(),
+        changed = shutdown_rx.changed() => changed.is_err() || *shutdown_rx.borrow(),
+    }
+}
+
 impl BackgroundRuntime {
     pub async fn start(self) -> Result<BackgroundRuntimeHandle, BackgroundError> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -103,38 +146,21 @@ impl BackgroundRuntime {
             tokio::spawn(async move {
                 let poll_interval = projector.config().poll_interval;
                 loop {
-                    if *shutdown_rx.borrow() {
+                    let Some(fence) =
+                        wait_for_leader_fence(&leader_loop, &mut leader_rx, &mut shutdown_rx).await
+                    else {
                         break;
-                    }
-                    let Some(fence) = leader_loop.fence() else {
-                        tokio::select! {
-                            changed = leader_rx.changed() => {
-                                if changed.is_err() {
-                                    break;
-                                }
-                            }
-                            changed = shutdown_rx.changed() => {
-                                if changed.is_err() || *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                        }
-                        continue;
                     };
                     let _ = projector.process_cycle(&fence).await;
-                    tokio::select! {
-                        _ = projector.wakeup_notified() => {}
-                        _ = tokio::time::sleep(poll_interval) => {}
-                        changed = leader_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        changed = shutdown_rx.changed() => {
-                            if changed.is_err() || *shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
+                    if wait_for_next_pass(
+                        &mut leader_rx,
+                        &mut shutdown_rx,
+                        poll_interval,
+                        projector.wakeup_notified(),
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             })
@@ -150,23 +176,10 @@ impl BackgroundRuntime {
                 let daily_interval = reconciler.config().daily_interval;
                 let mut last_daily: Option<Instant> = None;
                 loop {
-                    if *shutdown_rx.borrow() {
+                    let Some(fence) =
+                        wait_for_leader_fence(&leader_loop, &mut leader_rx, &mut shutdown_rx).await
+                    else {
                         break;
-                    }
-                    let Some(fence) = leader_loop.fence() else {
-                        tokio::select! {
-                            changed = leader_rx.changed() => {
-                                if changed.is_err() {
-                                    break;
-                                }
-                            }
-                            changed = shutdown_rx.changed() => {
-                                if changed.is_err() || *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                        }
-                        continue;
                     };
                     let _ = reconciler.reconcile_once(&fence).await;
                     let run_daily =
@@ -175,18 +188,15 @@ impl BackgroundRuntime {
                         let _ = reconciler.run_daily_pass().await;
                         last_daily = Some(Instant::now());
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval) => {}
-                        changed = leader_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        changed = shutdown_rx.changed() => {
-                            if changed.is_err() || *shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
+                    if wait_for_next_pass(
+                        &mut leader_rx,
+                        &mut shutdown_rx,
+                        interval,
+                        pending::<()>(),
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             })
@@ -205,37 +215,21 @@ impl BackgroundRuntime {
             let mut leader_rx = leader.subscribe();
             tokio::spawn(async move {
                 loop {
-                    if *shutdown_rx.borrow() {
+                    let Some(fence) =
+                        wait_for_leader_fence(&leader_loop, &mut leader_rx, &mut shutdown_rx).await
+                    else {
                         break;
-                    }
-                    let Some(fence) = leader_loop.fence() else {
-                        tokio::select! {
-                            changed = leader_rx.changed() => {
-                                if changed.is_err() {
-                                    break;
-                                }
-                            }
-                            changed = shutdown_rx.changed() => {
-                                if changed.is_err() || *shutdown_rx.borrow() {
-                                    break;
-                                }
-                            }
-                        }
-                        continue;
                     };
                     let _ = reaper.reap_once(&fence).await;
-                    tokio::select! {
-                        _ = tokio::time::sleep(LEASE_REAPER_INTERVAL) => {}
-                        changed = leader_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        changed = shutdown_rx.changed() => {
-                            if changed.is_err() || *shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
+                    if wait_for_next_pass(
+                        &mut leader_rx,
+                        &mut shutdown_rx,
+                        LEASE_REAPER_INTERVAL,
+                        pending::<()>(),
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             })
@@ -254,18 +248,15 @@ impl BackgroundRuntime {
                     if leader_loop.fence().is_some() {
                         let _ = exporter.run_pass().await;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval) => {}
-                        changed = leader_rx.changed() => {
-                            if changed.is_err() {
-                                break;
-                            }
-                        }
-                        changed = shutdown_rx.changed() => {
-                            if changed.is_err() || *shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
+                    if wait_for_next_pass(
+                        &mut leader_rx,
+                        &mut shutdown_rx,
+                        interval,
+                        pending::<()>(),
+                    )
+                    .await
+                    {
+                        break;
                     }
                 }
             })
@@ -286,5 +277,175 @@ impl BackgroundRuntime {
             tasks,
             http,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_leader_controller() -> LeaderLeaseController {
+        let Ok(pool) =
+            sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://localhost/xfeat_test")
+        else {
+            panic!("lazy test pool configuration must parse");
+        };
+        LeaderLeaseController::new(pool, "test-replica", Arc::new(Metrics::new()))
+    }
+
+    #[tokio::test]
+    async fn wait_for_state_change_stops_on_shutdown_true_or_close() {
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _ = shutdown_tx.send(true);
+        assert!(wait_for_state_change(&mut leader_rx, &mut shutdown_rx).await);
+
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        drop(shutdown_tx);
+        assert!(wait_for_state_change(&mut leader_rx, &mut shutdown_rx).await);
+    }
+
+    #[tokio::test]
+    async fn wait_for_state_change_continues_on_leader_or_false_shutdown_change() {
+        let (leader_tx, mut leader_rx) = watch::channel(None);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _ = leader_tx.send(None);
+        assert!(!wait_for_state_change(&mut leader_rx, &mut shutdown_rx).await);
+
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _ = shutdown_tx.send(false);
+        assert!(!wait_for_state_change(&mut leader_rx, &mut shutdown_rx).await);
+    }
+
+    #[tokio::test]
+    async fn wait_for_leader_fence_returns_none_when_shutdown_already_true() {
+        let leader = test_leader_controller();
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _ = shutdown_tx.send(true);
+        assert!(
+            wait_for_leader_fence(&leader, &mut leader_rx, &mut shutdown_rx)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_leader_fence_returns_none_when_shutdown_sender_closes() {
+        let leader = test_leader_controller();
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        drop(shutdown_tx);
+        assert!(
+            wait_for_leader_fence(&leader, &mut leader_rx, &mut shutdown_rx)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_leader_fence_keeps_waiting_until_later_shutdown() {
+        let leader = test_leader_controller();
+        let (leader_tx, mut leader_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let shutdown_signal = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = leader_tx.send(None);
+            tokio::task::yield_now().await;
+            let _ = shutdown_tx.send(true);
+        });
+        assert!(
+            wait_for_leader_fence(&leader, &mut leader_rx, &mut shutdown_rx)
+                .await
+                .is_none()
+        );
+        let _ = shutdown_signal.await;
+    }
+
+    #[tokio::test]
+    async fn wait_for_next_pass_continues_on_wakeup_or_interval() {
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        assert!(
+            !wait_for_next_pass(
+                &mut leader_rx,
+                &mut shutdown_rx,
+                Duration::from_secs(60),
+                std::future::ready(()),
+            )
+            .await
+        );
+
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        assert!(
+            !wait_for_next_pass(
+                &mut leader_rx,
+                &mut shutdown_rx,
+                Duration::from_millis(10),
+                pending::<()>(),
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_next_pass_continues_on_routine_leader_change() {
+        let (leader_tx, mut leader_rx) = watch::channel(None);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _ = leader_tx.send(None);
+        assert!(
+            !wait_for_next_pass(
+                &mut leader_rx,
+                &mut shutdown_rx,
+                Duration::from_millis(10),
+                pending::<()>(),
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_next_pass_stops_on_shutdown_true_close_or_leader_close() {
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let _ = shutdown_tx.send(true);
+        assert!(
+            wait_for_next_pass(
+                &mut leader_rx,
+                &mut shutdown_rx,
+                Duration::from_secs(60),
+                pending::<()>(),
+            )
+            .await
+        );
+
+        let (_leader_tx, mut leader_rx) = watch::channel(None);
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        drop(shutdown_tx);
+        assert!(
+            wait_for_next_pass(
+                &mut leader_rx,
+                &mut shutdown_rx,
+                Duration::from_secs(60),
+                pending::<()>(),
+            )
+            .await
+        );
+
+        let (leader_tx, mut leader_rx) = watch::channel(None);
+        let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        drop(leader_tx);
+        assert!(
+            wait_for_next_pass(
+                &mut leader_rx,
+                &mut shutdown_rx,
+                Duration::from_secs(60),
+                pending::<()>(),
+            )
+            .await
+        );
     }
 }
