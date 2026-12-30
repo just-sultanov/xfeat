@@ -11,28 +11,36 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use crate::s3::S3Error;
 
 const NONCE_LENGTH: usize = 12;
+const TAG_LENGTH: usize = 16;
 const DEK_LENGTH: usize = 32;
 
-/// Generates a fresh 256-bit subject DEK.
-pub fn generate_subject_dek() -> Result<[u8; DEK_LENGTH], S3Error> {
-    let mut dek = [0_u8; DEK_LENGTH];
-    getrandom::fill(&mut dek).map_err(|error| S3Error::Crypto(format!("getrandom: {error}")))?;
-    Ok(dek)
+fn random_array<const N: usize>() -> Result<[u8; N], S3Error> {
+    let mut bytes = [0_u8; N];
+    getrandom::fill(&mut bytes).map_err(|error| S3Error::Crypto(format!("getrandom: {error}")))?;
+    Ok(bytes)
 }
 
-fn fresh_nonce() -> Result<[u8; NONCE_LENGTH], S3Error> {
-    let mut nonce = [0_u8; NONCE_LENGTH];
-    getrandom::fill(&mut nonce).map_err(|error| S3Error::Crypto(format!("getrandom: {error}")))?;
-    Ok(nonce)
-}
-
-fn seal(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
+fn validate_key_length(key: &[u8]) -> Result<(), S3Error> {
     if key.len() != DEK_LENGTH {
         return Err(S3Error::Crypto(format!(
             "expected {DEK_LENGTH}-byte key, got {} bytes",
             key.len()
         )));
     }
+    Ok(())
+}
+
+/// Generates a fresh 256-bit subject DEK.
+pub fn generate_subject_dek() -> Result<[u8; DEK_LENGTH], S3Error> {
+    random_array::<DEK_LENGTH>()
+}
+
+fn fresh_nonce() -> Result<[u8; NONCE_LENGTH], S3Error> {
+    random_array::<NONCE_LENGTH>()
+}
+
+fn seal(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
+    validate_key_length(key)?;
     let nonce_bytes = fresh_nonce()?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
@@ -52,13 +60,8 @@ fn seal(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
 }
 
 fn open(key: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
-    if key.len() != DEK_LENGTH {
-        return Err(S3Error::Crypto(format!(
-            "expected {DEK_LENGTH}-byte key, got {} bytes",
-            key.len()
-        )));
-    }
-    if ciphertext.len() < NONCE_LENGTH + 16 {
+    validate_key_length(key)?;
+    if ciphertext.len() < NONCE_LENGTH + TAG_LENGTH {
         return Err(S3Error::Crypto(
             "ciphertext is shorter than nonce and tag".to_string(),
         ));
@@ -124,27 +127,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn envelope_roundtrip_and_aad_binding() {
+    fn envelope_roundtrip_and_aad_binding() -> Result<(), S3Error> {
         let kek = [7_u8; 32];
         let organization_id = uuid::Uuid::now_v7();
         let member_id = uuid::Uuid::now_v7();
-        let dek = generate_subject_dek();
-        assert!(dek.is_ok());
-        let dek = match dek {
-            Ok(dek) => dek,
-            Err(error) => panic!("dek generation failed: {error}"),
-        };
-        let wrapped = wrap_subject_dek(&kek, organization_id, member_id, 1, &dek);
-        assert!(wrapped.is_ok());
-        let wrapped = match wrapped {
-            Ok(wrapped) => wrapped,
-            Err(error) => panic!("wrap failed: {error}"),
-        };
-        let unwrapped = unwrap_subject_dek(&kek, organization_id, member_id, 1, &wrapped);
-        assert!(unwrapped.is_ok());
-        if let Ok(unwrapped) = unwrapped {
-            assert_eq!(unwrapped, dek);
-        }
+        let dek = generate_subject_dek()?;
+        let wrapped = wrap_subject_dek(&kek, organization_id, member_id, 1, &dek)?;
+        let unwrapped = unwrap_subject_dek(&kek, organization_id, member_id, 1, &wrapped)?;
+        assert_eq!(unwrapped, dek);
         assert!(
             unwrap_subject_dek(&kek, organization_id, member_id, 2, &wrapped).is_err(),
             "wrong key version must fail"
@@ -152,21 +142,14 @@ mod tests {
 
         let plaintext = b"pty transcript with personal data";
         let aad = b"s3:organizations/example/pty.record";
-        let ciphertext = encrypt_blob(&dek, plaintext, aad);
-        assert!(ciphertext.is_ok());
-        let ciphertext = match ciphertext {
-            Ok(ciphertext) => ciphertext,
-            Err(error) => panic!("encrypt failed: {error}"),
-        };
+        let ciphertext = encrypt_blob(&dek, plaintext, aad)?;
         assert_ne!(ciphertext, plaintext);
-        let decrypted = decrypt_blob(&dek, &ciphertext, aad);
-        assert!(decrypted.is_ok());
-        if let Ok(decrypted) = decrypted {
-            assert_eq!(decrypted, plaintext);
-        }
+        let decrypted = decrypt_blob(&dek, &ciphertext, aad)?;
+        assert_eq!(decrypted, plaintext);
         assert!(
             decrypt_blob(&dek, &ciphertext, b"other-aad").is_err(),
             "wrong AAD must fail"
         );
+        Ok(())
     }
 }

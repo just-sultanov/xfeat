@@ -8083,6 +8083,7 @@ dependencies = [
  "xfeat-core",
  "xfeat-pg",
  "xfeat-xtdb",
+ "zeroize",
 ]
 
 [[package]]
