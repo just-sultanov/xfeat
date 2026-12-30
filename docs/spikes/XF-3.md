@@ -70,7 +70,7 @@ COMMIT;
 Result (`spike-run.log`):
 
 ```text
-idempotency_records concurrent: rounds=10 same_hash + 10 mixed_hash, clients=10, created=22, replayed=148, conflict_409=50, deterministic=100%
+idempotency_records concurrent: rounds=10 same_hash + 10 mixed_hash, clients=10, created=22, replayed=148, idempotency_key_mismatch=50, deterministic=100%
 ```
 
 - 10 same-hash rounds: exactly 1 commit and 9 `xtdb/assert-failed` conflicts per round; all 9 losers read the single winning record and replay the winner's `response_body`/`response_status` (each client proposed a distinct candidate body, so the replay proves the stored winner response was read, not a local copy).

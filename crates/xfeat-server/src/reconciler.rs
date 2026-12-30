@@ -71,7 +71,7 @@ pub struct ReconcilerReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DailyReconcileReport {
+pub struct DailyOrganizationReconciliationReport {
     pub organization_id: Uuid,
     pub sections: u64,
     pub compared_entities: u64,
@@ -79,8 +79,8 @@ pub struct DailyReconcileReport {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DailyReconcilerReport {
-    pub organizations: Vec<DailyReconcileReport>,
+pub struct DailyReconciliationPassReport {
+    pub organizations: Vec<DailyOrganizationReconciliationReport>,
     pub errors: Vec<(Uuid, String)>,
 }
 
@@ -519,7 +519,7 @@ impl Reconciler {
         &self,
         organization: &OrganizationRow,
         cutoff: DateTime<Utc>,
-    ) -> Result<DailyReconcileReport, ProjectorError> {
+    ) -> Result<DailyOrganizationReconciliationReport, ProjectorError> {
         self.router.register_organization(
             organization.id,
             &organization.xtdb_cluster_id,
@@ -554,7 +554,7 @@ impl Reconciler {
             self.metrics
                 .add_reconciler_mismatches(mismatches.len() as u64);
         }
-        Ok(DailyReconcileReport {
+        Ok(DailyOrganizationReconciliationReport {
             organization_id: organization.id,
             sections,
             compared_entities: compared,
@@ -564,10 +564,10 @@ impl Reconciler {
 
     /// The daily pass walks historical transaction ranges older than the 24 h
     /// window section by section using a per-organization tx_id cursor.
-    pub async fn run_daily_pass(&self) -> Result<DailyReconcilerReport, ProjectorError> {
+    pub async fn run_daily_pass(&self) -> Result<DailyReconciliationPassReport, ProjectorError> {
         let cutoff = self.reconcile_cutoff().await?;
         let organizations = self.load_organizations().await?;
-        let mut report = DailyReconcilerReport::default();
+        let mut report = DailyReconciliationPassReport::default();
         for organization in organizations {
             match self
                 .reconcile_organization_daily(&organization, cutoff)

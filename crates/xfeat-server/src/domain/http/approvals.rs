@@ -18,9 +18,9 @@ use xfeat_pg::TenantPrincipal;
 use super::projects::is_team_lead;
 use super::{
     RecordTable, audit_ip_hmac, find_record_organization_in_table, idempotency_key_header,
-    idempotency_key_mismatch_error, idempotency_ttl_chrono, json_response, load_context_snapshot,
+    idempotency_key_mismatch_error, idempotency_ttl_duration, json_response, load_context_snapshot,
     map_xtdb_error, parse_json_body, parse_optional_i64_text, parse_optional_uuid_text,
-    parse_uuid_text, row_i64, row_opt_text, row_text, sql_literal, stored_idempotency_body,
+    parse_uuid_text, row_i64, row_optional_text, row_text, sql_literal, stored_idempotency_body,
     uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
@@ -88,28 +88,28 @@ fn approval_from_row(row: &tokio_postgres::Row) -> Result<ApprovalView, AuthErro
         approval_kind: row_text(row, "approval_kind")?,
         target_resource_type: row_text(row, "target_resource_type")?,
         target_resource_id: parse_optional_uuid_text(
-            row_opt_text(row, "target_resource_id")?,
+            row_optional_text(row, "target_resource_id")?,
             "target_resource_id",
         )?,
         owner_team_id: parse_uuid_text(&row_text(row, "owner_team_id")?, "owner_team_id")?,
         escalated_to_team_id: parse_optional_uuid_text(
-            row_opt_text(row, "escalated_to_team_id")?,
+            row_optional_text(row, "escalated_to_team_id")?,
             "escalated_to_team_id",
         )?,
         escalation_level: parse_optional_i64_text(
-            row_opt_text(row, "escalation_level")?,
+            row_optional_text(row, "escalation_level")?,
             "escalation_level",
         )?
         .unwrap_or(0),
-        context_sha256: row_opt_text(row, "context_sha256")?.unwrap_or_default(),
+        context_sha256: row_optional_text(row, "context_sha256")?.unwrap_or_default(),
         status: row_text(row, "status")?,
-        created_at: row_opt_text(row, "created_at")?,
-        escalated_at: row_opt_text(row, "escalated_at")?,
+        created_at: row_optional_text(row, "created_at")?,
+        escalated_at: row_optional_text(row, "escalated_at")?,
         decided_by_organization_member_id: parse_optional_uuid_text(
-            row_opt_text(row, "decided_by_organization_member_id")?,
+            row_optional_text(row, "decided_by_organization_member_id")?,
             "decided_by_organization_member_id",
         )?,
-        expires_at: row_opt_text(row, "expires_at")?,
+        expires_at: row_optional_text(row, "expires_at")?,
     })
 }
 
@@ -318,7 +318,7 @@ struct ApprovalDecisionMutation<'a> {
     service: &'a IamService,
     client: &'a xfeat_xtdb::XtdbClient,
     organization_id: Uuid,
-    actor_member_id: Uuid,
+    actor_organization_member_id: Uuid,
     approval_id: Uuid,
     idempotency_key: Option<&'a str>,
     request_body: &'a [u8],
@@ -334,10 +334,10 @@ async fn execute_approval_mutation(
     mutation: ApprovalDecisionMutation<'_>,
 ) -> Result<ApprovalMutationOutcome, AuthError> {
     if let Some(key) = mutation.idempotency_key {
-        let expires_at = Utc::now() + idempotency_ttl_chrono(mutation.service)?;
+        let expires_at = Utc::now() + idempotency_ttl_duration(mutation.service)?;
         let path = format!("/v1/approvals/{}/decide", mutation.approval_id);
         let request = build_domain_idempotency_request(
-            format!("member:{}", mutation.actor_member_id),
+            format!("member:{}", mutation.actor_organization_member_id),
             "POST",
             path,
             key,
@@ -378,7 +378,9 @@ async fn execute_approval_mutation(
                 let body: serde_json::Value = stored_idempotency_body(&response_body);
                 Ok(ApprovalMutationOutcome::Replayed { status, body })
             }
-            IdempotentDomainOutcome::Conflict409 => Err(idempotency_key_mismatch_error()),
+            IdempotentDomainOutcome::IdempotencyKeyMismatch => {
+                Err(idempotency_key_mismatch_error())
+            }
         };
     }
     match xfeat_xtdb::execute_domain_operation(
@@ -553,13 +555,13 @@ pub async fn decide_approval(
         ));
     }
 
-    let actor_member_id = ctx.organization_member_id.as_uuid();
-    let client_ip = audit_ip_hmac(&service, &peer);
+    let actor_organization_member_id = ctx.organization_member_id.as_uuid();
+    let client_ip_hmac = audit_ip_hmac(&service, &peer);
     let approval_payload = json!({
         "approval_id": approval_id,
         "run_id": approval.run_id,
         "decision": if decision == Decision::Approve { "approved" } else { "rejected" },
-        "decided_by_organization_member_id": actor_member_id,
+        "decided_by_organization_member_id": actor_organization_member_id,
         "reason": request.reason,
         "comment": request.comment,
     })
@@ -571,7 +573,7 @@ pub async fn decide_approval(
         Decision::Reject => "rejected",
     }
     .to_string();
-    updated_approval.decided_by_organization_member_id = Some(actor_member_id);
+    updated_approval.decided_by_organization_member_id = Some(actor_organization_member_id);
     let response_body = serde_json::to_value(&updated_approval)?;
 
     match decision {
@@ -588,15 +590,15 @@ pub async fn decide_approval(
                 "approval",
                 approval_id,
                 "approval.approved",
-                actor_member_id,
+                actor_organization_member_id,
                 approval_payload.clone(),
             )];
             let mut audits = vec![xfeat_xtdb::AuditEventInput::allow(
-                actor_member_id,
+                actor_organization_member_id,
                 "approval.decide",
                 "approval",
                 approval_id,
-                client_ip.clone(),
+                client_ip_hmac.clone(),
                 approval_payload.clone(),
             )];
             let mut new_token = None;
@@ -627,15 +629,15 @@ pub async fn decide_approval(
                     "run",
                     approval.run_id,
                     "run.resumed",
-                    actor_member_id,
+                    actor_organization_member_id,
                     resume_payload.clone(),
                 ));
                 audits.push(xfeat_xtdb::AuditEventInput::allow(
-                    actor_member_id,
+                    actor_organization_member_id,
                     "run.resume",
                     "run",
                     approval.run_id,
-                    client_ip.clone(),
+                    client_ip_hmac.clone(),
                     resume_payload,
                 ));
                 format!(
@@ -651,7 +653,7 @@ pub async fn decide_approval(
                     run_token,
                     uuid_literal(approval.run_id),
                     uuid_literal(approval_id),
-                    uuid_literal(actor_member_id),
+                    uuid_literal(actor_organization_member_id),
                     uuid_literal(approval_id),
                     token,
                     uuid_literal(approval.run_id),
@@ -668,7 +670,7 @@ pub async fn decide_approval(
                      UPDATE approvals SET status = 'approved', decided_by_organization_member_id = {} WHERE _id = {};",
                     uuid_literal(approval_id),
                     uuid_literal(approval.run_id),
-                    uuid_literal(actor_member_id),
+                    uuid_literal(actor_organization_member_id),
                     uuid_literal(approval_id),
                 )
             };
@@ -688,7 +690,7 @@ pub async fn decide_approval(
                 service: &service,
                 client: &client,
                 organization_id: organization_id.as_uuid(),
-                actor_member_id,
+                actor_organization_member_id,
                 approval_id,
                 idempotency_key: idempotency_key.as_deref(),
                 request_body: &body,
@@ -741,7 +743,7 @@ pub async fn decide_approval(
                     uuid_literal(approval.run_id),
                     uuid_literal(approval.run_id),
                     run_token,
-                    uuid_literal(actor_member_id),
+                    uuid_literal(actor_organization_member_id),
                     uuid_literal(approval_id),
                     uuid_literal(approval.run_id),
                     uuid_literal(approval_id),
@@ -770,21 +772,21 @@ pub async fn decide_approval(
                         "approval",
                         approval_id,
                         "approval.rejected",
-                        actor_member_id,
+                        actor_organization_member_id,
                         approval_payload.clone(),
                     ),
                     xfeat_xtdb::DomainEventInput::for_organization_member(
                         "run",
                         approval.run_id,
                         "run.failed",
-                        actor_member_id,
+                        actor_organization_member_id,
                         failed_payload.clone(),
                     ),
                     xfeat_xtdb::DomainEventInput::for_organization_member(
                         "task",
                         task_id,
                         "task.failed",
-                        actor_member_id,
+                        actor_organization_member_id,
                         failed_payload.clone(),
                     ),
                 ];
@@ -799,25 +801,25 @@ pub async fn decide_approval(
                         "approval",
                         *expired_id,
                         "approval.expired",
-                        actor_member_id,
+                        actor_organization_member_id,
                         expired_payload,
                     ));
                 }
                 let audits = vec![
                     xfeat_xtdb::AuditEventInput::allow(
-                        actor_member_id,
+                        actor_organization_member_id,
                         "approval.decide",
                         "approval",
                         approval_id,
-                        client_ip.clone(),
+                        client_ip_hmac.clone(),
                         approval_payload,
                     ),
                     xfeat_xtdb::AuditEventInput::allow(
-                        actor_member_id,
+                        actor_organization_member_id,
                         "run.transition.failed",
                         "run",
                         approval.run_id,
-                        client_ip,
+                        client_ip_hmac,
                         failed_payload,
                     ),
                 ];
@@ -825,7 +827,7 @@ pub async fn decide_approval(
                     service: &service,
                     client: &client,
                     organization_id: organization_id.as_uuid(),
-                    actor_member_id,
+                    actor_organization_member_id,
                     approval_id,
                     idempotency_key: idempotency_key.as_deref(),
                     request_body: &body,
@@ -855,29 +857,29 @@ pub async fn decide_approval(
                      UPDATE approvals SET status = 'rejected', decided_by_organization_member_id = {} WHERE _id = {};",
                     uuid_literal(approval_id),
                     uuid_literal(approval.run_id),
-                    uuid_literal(actor_member_id),
+                    uuid_literal(actor_organization_member_id),
                     uuid_literal(approval_id),
                 );
                 let events = vec![xfeat_xtdb::DomainEventInput::for_organization_member(
                     "approval",
                     approval_id,
                     "approval.rejected",
-                    actor_member_id,
+                    actor_organization_member_id,
                     approval_payload.clone(),
                 )];
                 let audits = vec![xfeat_xtdb::AuditEventInput::allow(
-                    actor_member_id,
+                    actor_organization_member_id,
                     "approval.decide",
                     "approval",
                     approval_id,
-                    client_ip,
+                    client_ip_hmac,
                     approval_payload,
                 )];
                 let outcome = execute_approval_mutation(ApprovalDecisionMutation {
                     service: &service,
                     client: &client,
                     organization_id: organization_id.as_uuid(),
-                    actor_member_id,
+                    actor_organization_member_id,
                     approval_id,
                     idempotency_key: idempotency_key.as_deref(),
                     request_body: &body,

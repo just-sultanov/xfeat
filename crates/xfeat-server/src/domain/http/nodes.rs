@@ -14,7 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use xfeat_core::WorkerNodeScope;
 
-use super::{map_policy_error, parse_json_body, parse_organization_uuid};
+use super::{map_app_error, parse_json_body, parse_organization_uuid};
 use crate::auth::AuthError;
 use crate::auth::crypto::{hex_lower, random_bytes, sha256_hex};
 use crate::auth_context::{AuthContext, list_user_organizations};
@@ -333,7 +333,7 @@ pub(super) async fn create_node_join_token(
         super::resolve_single_organization(&service, identity.user_id, request.organization_id)
             .await?;
     let ctx = super::load_context_snapshot(&service, identity.user_id, organization_id).await?;
-    let scope = WorkerNodeScope::parse(&request.scope).map_err(map_policy_error)?;
+    let scope = WorkerNodeScope::parse(&request.scope).map_err(map_app_error)?;
     let grant = authorize_join_token_request(&ctx, scope, request.project_id)?;
     let ttl = request
         .expires_in_seconds

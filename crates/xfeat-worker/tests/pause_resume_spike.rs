@@ -667,7 +667,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         work_root: sandboxes_dir.clone(),
         container_id: container_a.clone(),
         role: GuestRole::Agent,
-        node_id: "node-a".to_string(),
+        node_label: "node-a".to_string(),
         session_id: session_id.clone(),
         initial_turns: 3,
         uid,
@@ -927,7 +927,7 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         work_root: sandboxes_dir.clone(),
         container_id: container_b.clone(),
         role: GuestRole::Restore,
-        node_id: "node-b".to_string(),
+        node_label: "node-b".to_string(),
         session_id: session_id.clone(),
         initial_turns: 0,
         uid,
@@ -955,13 +955,13 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
     assert_eq!(restored.session.node, "node-b");
     let transcript = restored
         .final_snapshot
-        .transcript_jsonl()
+        .transcript()
         .ok_or_else(|| test_error("restored transcript is missing"))?;
     assert!(transcript.contains("\"turn\":4"));
     assert!(transcript.contains("\"node\":\"node-b\""));
     let acp_state = restored
         .final_snapshot
-        .acp_state_json()
+        .acp_state()
         .ok_or_else(|| test_error("restored ACP state is missing"))?;
     let acp_value: serde_json::Value = serde_json::from_str(acp_state)?;
     assert_eq!(acp_value["session_id"], session_id);

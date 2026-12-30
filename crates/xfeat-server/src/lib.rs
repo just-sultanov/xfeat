@@ -73,9 +73,10 @@ pub use reaper::{
     CLAIM_RECONCILE_BATCH_LIMIT, LEASE_REAPER_INTERVAL, LeaseReaper, ReaperError, ReaperReport,
 };
 pub use reconciler::{
-    DailyReconcileReport, DailyReconcilerReport, RECONCILER_DAILY_INTERVAL,
-    RECONCILER_DAILY_SECTION_TXS, RECONCILER_INTERVAL, RECONCILER_WINDOW, ReconcileMismatch,
-    Reconciler, ReconcilerConfig, ReconcilerReport, WindowReconcileCheck,
+    DailyOrganizationReconciliationReport, DailyReconciliationPassReport,
+    RECONCILER_DAILY_INTERVAL, RECONCILER_DAILY_SECTION_TXS, RECONCILER_INTERVAL,
+    RECONCILER_WINDOW, ReconcileMismatch, Reconciler, ReconcilerConfig, ReconcilerReport,
+    WindowReconcileCheck,
 };
 pub use run_jwt::{
     RUN_SCOPED_JWT_ALGORITHM, RUN_SCOPED_JWT_AUDIENCE, RUN_SCOPED_JWT_ISSUER, RunJwtError,

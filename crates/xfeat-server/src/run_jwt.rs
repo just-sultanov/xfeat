@@ -26,7 +26,7 @@ pub enum RunJwtError {
     InvalidAlgorithm(String),
     InvalidSignature,
     Expired,
-    RunMismatch,
+    RunIdMismatch,
     FencingMismatch { expected: u64, actual: u64 },
     Crypto(String),
 }
@@ -43,7 +43,7 @@ impl fmt::Display for RunJwtError {
             }
             Self::InvalidSignature => write!(formatter, "invalid run-scoped JWT signature"),
             Self::Expired => write!(formatter, "run-scoped JWT is expired"),
-            Self::RunMismatch => write!(formatter, "run-scoped JWT belongs to another run"),
+            Self::RunIdMismatch => write!(formatter, "run-scoped JWT belongs to another run"),
             Self::FencingMismatch { expected, actual } => write!(
                 formatter,
                 "run-scoped JWT fencing token mismatch: expected {expected}, got {actual}"
@@ -442,7 +442,7 @@ impl RunScopedJwtKeyRing {
     ) -> Result<VerifiedRunScopedJwt, RunJwtError> {
         let verified = self.verify(token)?;
         if verified.claims.run_id != run_id {
-            return Err(RunJwtError::RunMismatch);
+            return Err(RunJwtError::RunIdMismatch);
         }
         if verified.claims.fencing_token != expected_fencing_token {
             return Err(RunJwtError::FencingMismatch {
@@ -750,11 +750,11 @@ mod tests {
         let other_run = RunId::generate();
         assert_eq!(
             ring.verify_for_run(&token, other_run, 7),
-            Err(RunJwtError::RunMismatch)
+            Err(RunJwtError::RunIdMismatch)
         );
         assert_eq!(
             ring.verify_for_run(&token, other_run, 8),
-            Err(RunJwtError::RunMismatch)
+            Err(RunJwtError::RunIdMismatch)
         );
         Ok(())
     }

@@ -47,7 +47,7 @@ pub struct GvisorStartSpec {
     pub work_root: PathBuf,
     pub container_id: String,
     pub role: GuestRole,
-    pub node_id: String,
+    pub node_label: String,
     pub session_id: String,
     pub initial_turns: u32,
     pub uid: u32,
@@ -64,12 +64,12 @@ pub struct GvisorGuestSandbox {
 }
 
 pub fn current_uid_gid() -> Result<(u32, u32), SandboxError> {
-    let uid = run_id_flag("-u", "uid")?;
-    let gid = run_id_flag("-g", "gid")?;
+    let uid = read_id_command_flag("-u", "uid")?;
+    let gid = read_id_command_flag("-g", "gid")?;
     Ok((uid, gid))
 }
 
-fn run_id_flag(flag: &str, field: &str) -> Result<u32, SandboxError> {
+fn read_id_command_flag(flag: &str, field: &str) -> Result<u32, SandboxError> {
     let output = Command::new("id").arg(flag).output()?;
     if !output.status.success() {
         return Err(SandboxError::Process("id -u / id -g failed".to_string()));
@@ -171,7 +171,7 @@ impl GvisorGuestSandbox {
             work_root,
             container_id,
             role,
-            node_id,
+            node_label,
             session_id,
             initial_turns,
             uid,
@@ -193,7 +193,7 @@ impl GvisorGuestSandbox {
             "/xf8-session".to_string(),
             role.as_str().to_string(),
             "/run/xf8-host/host.sock".to_string(),
-            node_id.to_string(),
+            node_label.to_string(),
             session_id.to_string(),
             initial_turns.to_string(),
         ];

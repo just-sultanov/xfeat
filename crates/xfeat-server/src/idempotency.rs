@@ -374,21 +374,21 @@ pub enum IdempotentDomainOutcome {
         status: u16,
         response_body: String,
     },
-    Conflict409,
+    IdempotencyKeyMismatch,
 }
 
 impl IdempotentDomainOutcome {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Committed { status, .. } | Self::Replayed { status, .. } => *status,
-            Self::Conflict409 => 409,
+            Self::IdempotencyKeyMismatch => 409,
         }
     }
 
     pub fn tx_id(&self) -> Option<i64> {
         match self {
             Self::Committed { tx_id, .. } => Some(*tx_id),
-            Self::Replayed { .. } | Self::Conflict409 => None,
+            Self::Replayed { .. } | Self::IdempotencyKeyMismatch => None,
         }
     }
 
@@ -464,7 +464,9 @@ pub async fn execute_domain_idempotent(
             status: http_status_from_i32(response_status),
             response_body,
         }),
-        DomainMutationOutcome::Conflict409 => Ok(IdempotentDomainOutcome::Conflict409),
+        DomainMutationOutcome::IdempotencyKeyMismatch => {
+            Ok(IdempotentDomainOutcome::IdempotencyKeyMismatch)
+        }
     }
 }
 

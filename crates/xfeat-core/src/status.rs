@@ -381,7 +381,7 @@ impl RunStatus {
 }
 
 impl RunQueueStatus {
-    pub const fn as_run_status_mapping(self) -> Option<RunStatus> {
+    pub const fn to_run_status(self) -> Option<RunStatus> {
         match self {
             Self::Ready => Some(RunStatus::Queued),
             Self::Claiming => Some(RunStatus::Queued),

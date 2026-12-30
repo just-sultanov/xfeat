@@ -26,11 +26,11 @@ use super::{
     DomainMutation, DomainMutationHttpOutcome, RecordTable, audit_ip_hmac,
     execute_domain_mutation_http, execute_domain_mutation_http_attempt,
     find_record_organization_in_table, idempotency_key_header, idempotency_key_mismatch_error,
-    idempotency_ttl_chrono, json_response, load_context_snapshot, load_organization_snapshot,
-    map_policy_error, map_xtdb_error, optional_uuid_literal, organization_sandbox_policy,
+    idempotency_ttl_duration, json_response, load_context_snapshot, load_organization_snapshot,
+    map_app_error, map_xtdb_error, optional_uuid_literal, organization_sandbox_policy,
     parse_bool_text, parse_json_body, parse_json_text, parse_optional_uuid_text,
     parse_sandbox_policy, parse_uuid_text, policy_floor, replayed_idempotency_response,
-    resolve_single_organization, row_i64, row_opt_text, row_text, sql_literal, uuid_literal,
+    resolve_single_organization, row_i64, row_optional_text, row_text, sql_literal, uuid_literal,
     xtdb_client_for,
 };
 use crate::auth::AuthError;
@@ -112,17 +112,17 @@ fn agent_from_row(row: &tokio_postgres::Row) -> Result<AgentView, AuthError> {
         id: parse_uuid_text(&row_text(row, "id")?, "agent id")?,
         organization_id: parse_uuid_text(&row_text(row, "organization_id")?, "organization_id")?,
         owner_team_id: parse_uuid_text(&row_text(row, "owner_team_id")?, "owner_team_id")?,
-        project_id: parse_optional_uuid_text(row_opt_text(row, "project_id")?, "project_id")?,
+        project_id: parse_optional_uuid_text(row_optional_text(row, "project_id")?, "project_id")?,
         name: row_text(row, "name")?,
         profile_version: row_i64(row, "profile_version")?,
-        gitops_source_url: row_opt_text(row, "gitops_source_url")?,
+        gitops_source_url: row_optional_text(row, "gitops_source_url")?,
         agent_runtime_kind: row_text(row, "agent_runtime_kind")?,
-        model_id: row_opt_text(row, "model_id")?,
-        sandbox_image: row_opt_text(row, "sandbox_image")?,
+        model_id: row_optional_text(row, "model_id")?,
+        sandbox_image: row_optional_text(row, "sandbox_image")?,
         node_selector: parse_json_text(&row_text(row, "node_selector")?, "node_selector")?,
         sandbox_policy: parse_json_text(&row_text(row, "sandbox_policy")?, "sandbox_policy")?,
         skill_references: parse_json_text(&row_text(row, "skill_references")?, "skill_references")?,
-        skills_lock_sha256: row_opt_text(row, "skills_lock_sha256")?,
+        skills_lock_sha256: row_optional_text(row, "skills_lock_sha256")?,
         default_repositories: parse_json_text(
             &row_text(row, "default_repositories")?,
             "default_repositories",
@@ -133,7 +133,7 @@ fn agent_from_row(row: &tokio_postgres::Row) -> Result<AgentView, AuthError> {
             &row_text(row, "allowed_caller_project_ids")?,
             "allowed_caller_project_ids",
         )?,
-        system_prompt_sha256: row_opt_text(row, "system_prompt_sha256")?,
+        system_prompt_sha256: row_optional_text(row, "system_prompt_sha256")?,
         is_active: parse_bool_text(&row_text(row, "is_active")?, "is_active")?,
     })
 }
@@ -305,7 +305,7 @@ pub(super) async fn create_agent(
     floor
         .merge_floor(&organization_policy)
         .and_then(|base| base.merge_floor(&agent_policy))
-        .map_err(map_policy_error)?;
+        .map_err(map_app_error)?;
     let (node_selector, _selector) =
         validate_agent_node_selector(request.node_selector, runtime_kind)?;
     let default_repositories = request.default_repositories.unwrap_or_else(|| json!([]));
@@ -576,7 +576,7 @@ pub(super) async fn update_agent(
     floor
         .merge_floor(&organization_policy)
         .and_then(|base| base.merge_floor(&agent_policy))
-        .map_err(map_policy_error)?;
+        .map_err(map_app_error)?;
     let sandbox_policy = serde_json::to_value(&agent_policy)?;
     let view = AgentView {
         id: agent_id,
@@ -788,16 +788,16 @@ pub(super) fn task_from_row(row: &tokio_postgres::Row) -> Result<TaskView, AuthE
         organization_id: parse_uuid_text(&row_text(row, "organization_id")?, "organization_id")?,
         project_id: parse_uuid_text(&row_text(row, "project_id")?, "project_id")?,
         parent_task_id: parse_optional_uuid_text(
-            row_opt_text(row, "parent_task_id")?,
+            row_optional_text(row, "parent_task_id")?,
             "parent_task_id",
         )?,
         title: row_text(row, "title")?,
-        description: row_opt_text(row, "description")?,
+        description: row_optional_text(row, "description")?,
         status: row_text(row, "status")?,
         priority: i32::try_from(row_i64(row, "priority")?)
             .map_err(|_| AuthError::internal("task priority overflow"))?,
         assigned_agent_id: parse_optional_uuid_text(
-            row_opt_text(row, "assigned_agent_id")?,
+            row_optional_text(row, "assigned_agent_id")?,
             "assigned_agent_id",
         )?,
         node_selector: parse_json_text(&row_text(row, "node_selector")?, "node_selector")?,
@@ -1366,8 +1366,8 @@ pub(super) async fn delete_task(
             uuid_literal(task_id),
             uuid_literal(task_id)
         );
-        let dep_rows = client.query(&sql, &[]).await.map_err(map_xtdb_error)?;
-        let (version, mut domain_sql) = if dep_rows.is_empty() {
+        let dependency_rows = client.query(&sql, &[]).await.map_err(map_xtdb_error)?;
+        let (version, mut domain_sql) = if dependency_rows.is_empty() {
             (
                 None,
                 format!(
@@ -1392,7 +1392,7 @@ pub(super) async fn delete_task(
                 ),
             )
         };
-        for row in &dep_rows {
+        for row in &dependency_rows {
             let dependency_id = row_text(row, "id")?;
             domain_sql.push_str(&format!(
                 " DELETE FROM task_dependencies WHERE _id = {};",
@@ -1480,7 +1480,7 @@ pub(super) async fn add_task_dependency(
     });
     if let Some(key) = idempotency_key_header(&headers)? {
         validate_idempotency_key(&key)?;
-        let expires_at = Utc::now() + idempotency_ttl_chrono(&service)?;
+        let expires_at = Utc::now() + idempotency_ttl_duration(&service)?;
         let idempotency = build_domain_idempotency_request(
             format!("member:{}", ctx.organization_member_id.as_uuid()),
             "POST",
@@ -1519,7 +1519,7 @@ pub(super) async fn add_task_dependency(
                 u16::try_from(status).unwrap_or(201),
                 &response_body,
             )),
-            Ok(IdempotentTaskDependencyOutcome::Conflict409) => {
+            Ok(IdempotentTaskDependencyOutcome::IdempotencyKeyMismatch) => {
                 Err(idempotency_key_mismatch_error())
             }
             Err(error) => Err(map_xtdb_error(error)),
@@ -1600,7 +1600,7 @@ pub(super) async fn remove_task_dependency(
     });
     if let Some(key) = idempotency_key_header(&headers)? {
         validate_idempotency_key(&key)?;
-        let expires_at = Utc::now() + idempotency_ttl_chrono(&service)?;
+        let expires_at = Utc::now() + idempotency_ttl_duration(&service)?;
         let idempotency = build_domain_idempotency_request(
             format!("member:{}", ctx.organization_member_id.as_uuid()),
             "DELETE",
@@ -1624,7 +1624,7 @@ pub(super) async fn remove_task_dependency(
                 u16::try_from(status).unwrap_or(200),
                 &response_body,
             )),
-            Ok(IdempotentTaskDependencyRemovalOutcome::Conflict409) => {
+            Ok(IdempotentTaskDependencyRemovalOutcome::IdempotencyKeyMismatch) => {
                 Err(idempotency_key_mismatch_error())
             }
             Ok(IdempotentTaskDependencyRemovalOutcome::NotFound) => {

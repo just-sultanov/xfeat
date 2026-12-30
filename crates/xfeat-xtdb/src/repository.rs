@@ -378,7 +378,7 @@ pub enum DomainMutationOutcome {
         response_status: i32,
         response_body: String,
     },
-    Conflict409,
+    IdempotencyKeyMismatch,
 }
 
 /// Atomic domain mutation with mandatory `domain_events`, append-only
@@ -413,7 +413,7 @@ pub async fn execute_domain_mutation(
                     .await?;
             match replay {
                 Replay::Missing => Err(XtdbError::AssertConflict(xtdb_error_message(&error))),
-                Replay::Mismatch => Ok(DomainMutationOutcome::Conflict409),
+                Replay::RequestHashMismatch => Ok(DomainMutationOutcome::IdempotencyKeyMismatch),
                 Replay::Replayed {
                     status: response_status,
                     response_body,
@@ -730,7 +730,7 @@ struct StoredIdempotency {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Replay {
     Missing,
-    Mismatch,
+    RequestHashMismatch,
     Replayed { status: i32, response_body: String },
 }
 
@@ -742,7 +742,7 @@ const IDEMPOTENCY_LOOKUP_SQL: &str = "SELECT CAST(request_hash AS VARCHAR) AS re
 fn classify_replay(stored: Option<StoredIdempotency>, expected_request_hash: &str) -> Replay {
     match stored {
         None => Replay::Missing,
-        Some(stored) if stored.request_hash != expected_request_hash => Replay::Mismatch,
+        Some(stored) if stored.request_hash != expected_request_hash => Replay::RequestHashMismatch,
         Some(stored) => Replay::Replayed {
             status: stored.response_status,
             response_body: stored.response_body,
@@ -779,7 +779,7 @@ async fn lookup_stored_idempotency(
 }
 
 /// Checks `request_hash` before decoding response fields so a mismatched
-/// corrupt record still classifies as `Conflict409` for domain mutations.
+/// corrupt record still classifies as `IdempotencyKeyMismatch` for domain mutations.
 async fn lookup_mutation_replay(
     client: &XtdbClient,
     record_id: &str,
@@ -790,7 +790,7 @@ async fn lookup_mutation_replay(
     };
     let request_hash = first_string(&row, "request_hash")?;
     if request_hash != expected_request_hash {
-        return Ok(Replay::Mismatch);
+        return Ok(Replay::RequestHashMismatch);
     }
     let response_status = row.try_get::<_, i64>("response_status")? as i32;
     let response_body = first_string(&row, "response_body")?;
@@ -878,7 +878,7 @@ enum DagCasOutcome {
         status: i32,
         response_body: String,
     },
-    Conflict409,
+    IdempotencyKeyMismatch,
 }
 
 fn dag_operation_domain_sql(
@@ -970,7 +970,7 @@ fn dag_convergence_error(attempts: u32, error: &tokio_postgres::Error) -> XtdbEr
 fn dag_replay_outcome(replay: Replay) -> Option<DagCasOutcome> {
     match replay {
         Replay::Missing => None,
-        Replay::Mismatch => Some(DagCasOutcome::Conflict409),
+        Replay::RequestHashMismatch => Some(DagCasOutcome::IdempotencyKeyMismatch),
         Replay::Replayed {
             status,
             response_body,
@@ -1096,7 +1096,9 @@ pub async fn add_task_dependency(
         DagCasOutcome::AlreadyExists { version } => {
             Ok(TaskDependencyOutcome::AlreadyExists { version })
         }
-        DagCasOutcome::NotFound | DagCasOutcome::Replayed { .. } | DagCasOutcome::Conflict409 => {
+        DagCasOutcome::NotFound
+        | DagCasOutcome::Replayed { .. }
+        | DagCasOutcome::IdempotencyKeyMismatch => {
             unreachable!("non-idempotent add returned an incompatible DAG CAS outcome")
         }
     }
@@ -1117,13 +1119,13 @@ pub enum IdempotentTaskDependencyOutcome {
         status: i32,
         response_body: String,
     },
-    Conflict409,
+    IdempotencyKeyMismatch,
 }
 
 /// Idempotent variant of `add_task_dependency`: the `idempotency_records`
 /// row is written in the same XTDB transaction as the DAG edge and version
 /// CAS. Replays return the stored response and a different request hash
-/// returns `Conflict409`.
+/// returns `IdempotencyKeyMismatch`.
 pub async fn add_task_dependency_idempotent(
     client: &XtdbClient,
     request: &TaskDependencyRequest,
@@ -1152,7 +1154,9 @@ pub async fn add_task_dependency_idempotent(
             status,
             response_body,
         }),
-        DagCasOutcome::Conflict409 => Ok(IdempotentTaskDependencyOutcome::Conflict409),
+        DagCasOutcome::IdempotencyKeyMismatch => {
+            Ok(IdempotentTaskDependencyOutcome::IdempotencyKeyMismatch)
+        }
         DagCasOutcome::NotFound => {
             unreachable!("idempotent add returned an incompatible DAG CAS outcome")
         }
@@ -1194,7 +1198,7 @@ pub async fn remove_task_dependency(
         DagCasOutcome::NotFound => Ok(TaskDependencyRemovalOutcome::NotFound),
         DagCasOutcome::AlreadyExists { .. }
         | DagCasOutcome::Replayed { .. }
-        | DagCasOutcome::Conflict409 => {
+        | DagCasOutcome::IdempotencyKeyMismatch => {
             unreachable!("non-idempotent removal returned an incompatible DAG CAS outcome")
         }
     }
@@ -1205,7 +1209,7 @@ pub enum IdempotentTaskDependencyRemovalOutcome {
     Removed { tx_id: i64, resulting_version: i64 },
     NotFound,
     Replayed { status: i32, response_body: String },
-    Conflict409,
+    IdempotencyKeyMismatch,
 }
 
 pub async fn remove_task_dependency_idempotent(
@@ -1238,7 +1242,9 @@ pub async fn remove_task_dependency_idempotent(
             status,
             response_body,
         }),
-        DagCasOutcome::Conflict409 => Ok(IdempotentTaskDependencyRemovalOutcome::Conflict409),
+        DagCasOutcome::IdempotencyKeyMismatch => {
+            Ok(IdempotentTaskDependencyRemovalOutcome::IdempotencyKeyMismatch)
+        }
         DagCasOutcome::AlreadyExists { .. } => {
             unreachable!("idempotent removal returned an incompatible DAG CAS outcome")
         }
@@ -1537,7 +1543,7 @@ mod tests {
         };
         assert_eq!(
             classify_replay(Some(mismatched), expected_request_hash),
-            Replay::Mismatch
+            Replay::RequestHashMismatch
         );
         let matching = StoredIdempotency {
             request_hash: expected_request_hash.to_string(),
@@ -1557,8 +1563,8 @@ mod tests {
     fn dag_replay_outcome_maps_missing_mismatch_and_replayed() {
         assert_eq!(dag_replay_outcome(Replay::Missing), None);
         assert_eq!(
-            dag_replay_outcome(Replay::Mismatch),
-            Some(DagCasOutcome::Conflict409)
+            dag_replay_outcome(Replay::RequestHashMismatch),
+            Some(DagCasOutcome::IdempotencyKeyMismatch)
         );
         let replayed = Replay::Replayed {
             status: 200,

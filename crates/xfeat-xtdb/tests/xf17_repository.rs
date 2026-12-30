@@ -623,7 +623,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
         ..replay_request
     };
     let conflict = execute_domain_mutation(&client_a, &conflict_request).await?;
-    assert_eq!(conflict, DomainMutationOutcome::Conflict409);
+    assert_eq!(conflict, DomainMutationOutcome::IdempotencyKeyMismatch);
     assert_eq!(count_rows_xtdb(&client_a, "tasks").await?, 1);
     assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 3);
     assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 3);
@@ -750,7 +750,10 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
         ),
     };
     let corrupt_outcome = execute_domain_mutation(&client_a, &corrupt_request).await?;
-    assert_eq!(corrupt_outcome, DomainMutationOutcome::Conflict409);
+    assert_eq!(
+        corrupt_outcome,
+        DomainMutationOutcome::IdempotencyKeyMismatch
+    );
     assert_eq!(count_rows_xtdb(&client_a, "tasks").await?, 2);
     assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 4);
     assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 4);
@@ -997,7 +1000,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
             &add_conflict_idempotency,
         )
         .await,
-        Ok(IdempotentTaskDependencyOutcome::Conflict409)
+        Ok(IdempotentTaskDependencyOutcome::IdempotencyKeyMismatch)
     ));
     assert_eq!(dag_version_xtdb(&client_c, &idempotent_add_scope).await?, 1);
     assert_eq!(
@@ -1244,7 +1247,7 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
             &removal_conflict_idempotency,
         )
         .await,
-        Ok(IdempotentTaskDependencyRemovalOutcome::Conflict409)
+        Ok(IdempotentTaskDependencyRemovalOutcome::IdempotencyKeyMismatch)
     ));
     assert_eq!(
         dag_version_xtdb(&client_c, &idempotent_removal_scope).await?,
