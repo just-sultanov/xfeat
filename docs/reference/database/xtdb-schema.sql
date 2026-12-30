@@ -35,6 +35,11 @@
 -- diskCache is node-level (required for storage: !Remote, shared across databases, not removed by DETACH).
 -- DETACH is asynchronous and does not delete S3 objects or Kafka topics; purge must delete the prefix and topics after confirmed teardown.
 -- A failed open during ATTACH is a fatal ingestion error on the primary source log; preflight storage/log reachability before ATTACH.
+-- DEVELOPMENT-ONLY CAVEAT: autoCreateTopic: true (below) is valid only for the single-broker development stack
+-- (deploy/xtdb/config.yaml, Kafka 4.4.0); auto-created topics are unreplicated (replication factor 1).
+-- Production (XF-60) must pre-create the source and replica topics with exactly one partition each,
+-- replication factor >= 3, min.insync.replicas > 1, unclean.leader.election.enable=false, LogAppendTime,
+-- and retention sized for backups. Do not use this dev-only topic setting as a production-ready configuration (D9).
 ATTACH DATABASE organization_0193f1a0_0000_7000_8000_000000000001 WITH $$
   log: !Kafka
     cluster: 'kafkaCluster'
