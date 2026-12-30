@@ -36,6 +36,97 @@ pub struct RunOptions {
 
 const FONT_LATIN: &[u8] = include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf");
 
+enum BenchmarkPhase {
+    Disabled,
+    Running { started_at: Instant },
+    Finished,
+}
+
+impl BenchmarkPhase {
+    fn is_running(&self) -> bool {
+        matches!(self, Self::Running { .. })
+    }
+
+    fn is_finished(&self) -> bool {
+        matches!(self, Self::Finished)
+    }
+
+    fn has_started(&self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        match self {
+            Self::Running { started_at } => started_at.elapsed().as_millis() as u64,
+            Self::Finished | Self::Disabled => BENCHMARK_DURATION_MS,
+        }
+    }
+}
+
+fn benchmark_fps(frames: u64, elapsed_ms: u64) -> f64 {
+    let seconds = elapsed_ms as f64 / 1000.0;
+    if seconds > 0.0 {
+        frames as f64 / seconds
+    } else {
+        0.0
+    }
+}
+
+fn benchmark_snapshot_state(
+    phase: &BenchmarkPhase,
+    frames: u64,
+    elapsed_ms: u64,
+    fps: f64,
+    last_index: usize,
+) -> BenchmarkSnapshot {
+    BenchmarkSnapshot {
+        active: phase.is_running(),
+        done: phase.is_finished(),
+        frames,
+        elapsed_ms,
+        fps,
+        last_index,
+        row_count: ROW_COUNT,
+        min_fps: BENCHMARK_MIN_FPS,
+        passed: phase.is_finished() && fps >= BENCHMARK_MIN_FPS,
+    }
+}
+
+fn status_summary(
+    focus: FocusSlot,
+    selected_row: usize,
+    activated_row: Option<usize>,
+    reset_count: u64,
+) -> String {
+    format!(
+        "focus={} | selected={} | activated={} | reset_count={}",
+        focus.as_str(),
+        selected_row + 1,
+        activated_row.map_or_else(|| "none".to_owned(), |row| (row + 1).to_string()),
+        reset_count,
+    )
+}
+
+fn benchmark_summary(
+    has_started: bool,
+    fps: f64,
+    frames: u64,
+    elapsed_ms: u64,
+    min_fps: f64,
+) -> String {
+    if has_started {
+        format!(
+            "500-row list benchmark: {:.1} FPS ({} frames / {} ms, min {:.0} FPS)",
+            fps, frames, elapsed_ms, min_fps
+        )
+    } else {
+        format!(
+            "{} rows available; Tab / Shift-Tab focus, Enter activates, Esc clears",
+            ROW_COUNT
+        )
+    }
+}
+
 fn bind_spike_keys(ctx: &mut App) {
     ctx.bind_keys([
         KeyBinding::new("tab", Tab, None),
@@ -90,9 +181,7 @@ pub(crate) struct SpikeScreen {
     scroll_handle: UniformListScrollHandle,
     focus: FocusSlot,
     render_count: u64,
-    benchmark_active: bool,
-    benchmark_done: bool,
-    benchmark_started: Option<Instant>,
+    benchmark_phase: BenchmarkPhase,
     benchmark_frames: u64,
     benchmark_elapsed_ms: u64,
     benchmark_fps: f64,
@@ -113,6 +202,13 @@ impl SpikeScreen {
         let text_input = ctx.new(|_ctx| SpikeTextInput::new(text_input_focus));
         window.focus(&list_focus, ctx);
 
+        let benchmark_phase = if benchmark {
+            BenchmarkPhase::Running {
+                started_at: Instant::now(),
+            }
+        } else {
+            BenchmarkPhase::Disabled
+        };
         let mut screen = Self {
             model: SpikeModel::default(),
             text_input,
@@ -122,9 +218,7 @@ impl SpikeScreen {
             scroll_handle: UniformListScrollHandle::new(),
             focus: FocusSlot::List,
             render_count: 0,
-            benchmark_active: benchmark,
-            benchmark_done: false,
-            benchmark_started: benchmark.then(Instant::now),
+            benchmark_phase,
             benchmark_frames: 0,
             benchmark_elapsed_ms: 0,
             benchmark_fps: 0.0,
@@ -133,72 +227,65 @@ impl SpikeScreen {
         screen.publish(window, ctx);
 
         if benchmark {
-            ctx.spawn(async move |this, ctx| {
-                loop {
-                    ctx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                    let finished = this
-                        .update(ctx, |this, ctx| {
-                            if !this.benchmark_active {
-                                return true;
-                            }
-                            let elapsed_ms = this
-                                .benchmark_started
-                                .map(|started| started.elapsed().as_millis() as u64)
-                                .unwrap_or(BENCHMARK_DURATION_MS);
-                            let next = (this.model.selected_row() + 17) % ROW_COUNT;
-                            this.model.select_row(next);
-                            this.scroll_handle
-                                .scroll_to_item(next, ScrollStrategy::Nearest);
-                            this.benchmark_elapsed_ms = elapsed_ms;
-                            ctx.notify();
-                            if elapsed_ms >= BENCHMARK_DURATION_MS {
-                                this.benchmark_active = false;
-                                this.benchmark_done = true;
-                                let seconds = elapsed_ms as f64 / 1000.0;
-                                this.benchmark_fps = if seconds > 0.0 {
-                                    this.benchmark_frames as f64 / seconds
-                                } else {
-                                    0.0
-                                };
-                                let snapshot = this.snapshot(ctx);
-                                publish_snapshot(snapshot);
-                                if this.exit_after_benchmark {
-                                    use std::io::Write as _;
-                                    println!("{}", snapshot_json());
-                                    let _ = std::io::stdout().flush();
-                                    ctx.quit();
-                                }
-                                true
-                            } else {
-                                false
-                            }
-                        })
-                        .unwrap_or(true);
-                    if finished {
-                        break;
-                    }
-                }
-            })
-            .detach();
+            screen.start_benchmark(ctx);
         }
 
         screen
     }
 
-    fn benchmark_snapshot(&self) -> BenchmarkSnapshot {
-        BenchmarkSnapshot {
-            active: self.benchmark_active,
-            done: self.benchmark_done,
-            frames: self.benchmark_frames,
-            elapsed_ms: self.benchmark_elapsed_ms,
-            fps: self.benchmark_fps,
-            last_index: self.model.selected_row(),
-            row_count: ROW_COUNT,
-            min_fps: BENCHMARK_MIN_FPS,
-            passed: self.benchmark_done && self.benchmark_fps >= BENCHMARK_MIN_FPS,
+    fn start_benchmark(&mut self, ctx: &mut Context<Self>) {
+        ctx.spawn(async move |this, ctx| {
+            loop {
+                ctx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let finished = this
+                    .update(ctx, |this, ctx| this.advance_benchmark(ctx))
+                    .unwrap_or(true);
+                if finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn advance_benchmark(&mut self, ctx: &mut Context<Self>) -> bool {
+        if !self.benchmark_phase.is_running() {
+            return true;
         }
+        let elapsed_ms = self.benchmark_phase.elapsed_ms();
+        let next = (self.model.selected_row() + 17) % ROW_COUNT;
+        self.model.select_row(next);
+        self.scroll_handle
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        self.benchmark_elapsed_ms = elapsed_ms;
+        ctx.notify();
+        if elapsed_ms >= BENCHMARK_DURATION_MS {
+            self.benchmark_phase = BenchmarkPhase::Finished;
+            self.benchmark_fps = benchmark_fps(self.benchmark_frames, elapsed_ms);
+            let snapshot = self.snapshot(ctx);
+            publish_snapshot(snapshot);
+            if self.exit_after_benchmark {
+                use std::io::Write as _;
+                println!("{}", snapshot_json());
+                let _ = std::io::stdout().flush();
+                ctx.quit();
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn benchmark_snapshot(&self) -> BenchmarkSnapshot {
+        benchmark_snapshot_state(
+            &self.benchmark_phase,
+            self.benchmark_frames,
+            self.benchmark_elapsed_ms,
+            self.benchmark_fps,
+            self.model.selected_row(),
+        )
     }
 
     fn snapshot(&self, ctx: &App) -> SpikeSnapshot {
@@ -221,6 +308,45 @@ impl SpikeScreen {
         };
     }
 
+    fn publish_and_notify(&mut self, window: &Window, ctx: &mut Context<Self>) {
+        self.publish(window, ctx);
+        ctx.notify();
+    }
+
+    fn notify_text_input(&mut self, ctx: &mut Context<Self>) {
+        self.text_input.update(ctx, |_, ctx| ctx.notify());
+    }
+
+    fn focus_list(&mut self, window: &mut Window, ctx: &mut Context<Self>) {
+        window.focus(&self.list_focus, ctx);
+        self.notify_text_input(ctx);
+    }
+
+    fn change_focus(
+        &mut self,
+        window: &Window,
+        ctx: &mut Context<Self>,
+        focus: FocusSlot,
+        label: &str,
+    ) {
+        self.focus = focus;
+        self.model
+            .set_status(format!("{label}: focus {}", self.focus.as_str()));
+        self.notify_text_input(ctx);
+        self.publish_and_notify(window, ctx);
+    }
+
+    fn move_selection(&mut self, window: &Window, ctx: &mut Context<Self>, delta: isize) {
+        if !self.list_focus.is_focused(window) {
+            return;
+        }
+        self.model.move_selection(delta);
+        let selected_row = self.model.selected_row();
+        self.scroll_handle
+            .scroll_to_item(selected_row, ScrollStrategy::Nearest);
+        self.publish_and_notify(window, ctx);
+    }
+
     fn publish(&mut self, window: &Window, ctx: &App) {
         self.update_focus(window);
         let snapshot = self.snapshot(ctx);
@@ -229,22 +355,14 @@ impl SpikeScreen {
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, ctx: &mut Context<Self>) {
         window.focus_next(ctx);
-        self.focus = self.focus.next();
-        self.model
-            .set_status(format!("tab: focus {}", self.focus.as_str()));
-        self.text_input.update(ctx, |_, ctx| ctx.notify());
-        self.publish(window, ctx);
-        ctx.notify();
+        let focus = self.focus.next();
+        self.change_focus(window, ctx, focus, "tab");
     }
 
     fn on_tab_prev(&mut self, _: &TabPrev, window: &mut Window, ctx: &mut Context<Self>) {
         window.focus_prev(ctx);
-        self.focus = self.focus.previous();
-        self.model
-            .set_status(format!("shift-tab: focus {}", self.focus.as_str()));
-        self.text_input.update(ctx, |_, ctx| ctx.notify());
-        self.publish(window, ctx);
-        ctx.notify();
+        let focus = self.focus.previous();
+        self.change_focus(window, ctx, focus, "shift-tab");
     }
 
     fn on_activate(&mut self, _: &Activate, window: &mut Window, ctx: &mut Context<Self>) {
@@ -257,53 +375,36 @@ impl SpikeScreen {
         } else {
             self.model.activate_selected();
         }
-        self.publish(window, ctx);
-        ctx.notify();
+        self.publish_and_notify(window, ctx);
     }
 
     fn on_cancel(&mut self, _: &Cancel, window: &mut Window, ctx: &mut Context<Self>) {
         self.model.cancel();
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-        self.publish(window, ctx);
-        ctx.notify();
+        self.publish_and_notify(window, ctx);
     }
 
     fn on_move_up(&mut self, _: &MoveUp, window: &mut Window, ctx: &mut Context<Self>) {
-        if self.list_focus.is_focused(window) {
-            self.model.move_selection(-1);
-            let selected = self.model.selected_row();
-            self.scroll_handle
-                .scroll_to_item(selected, ScrollStrategy::Nearest);
-            self.publish(window, ctx);
-            ctx.notify();
-        }
+        self.move_selection(window, ctx, -1);
     }
 
     fn on_move_down(&mut self, _: &MoveDown, window: &mut Window, ctx: &mut Context<Self>) {
-        if self.list_focus.is_focused(window) {
-            self.model.move_selection(1);
-            let selected = self.model.selected_row();
-            self.scroll_handle
-                .scroll_to_item(selected, ScrollStrategy::Nearest);
-            self.publish(window, ctx);
-            ctx.notify();
-        }
+        self.move_selection(window, ctx, 1);
     }
 
     fn reset(&mut self, window: &mut Window, ctx: &mut Context<Self>) {
         self.model.reset();
-        let input = self.text_input.clone();
-        input.update(ctx, |input, ctx| input.reset_from_parent(window, ctx));
+        self.text_input
+            .update(ctx, |input, ctx| input.reset_from_parent(window, ctx));
         self.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
-        self.publish(window, ctx);
-        ctx.notify();
+        self.publish_and_notify(window, ctx);
     }
 }
 
 impl Render for SpikeScreen {
     fn render(&mut self, window: &mut Window, ctx: &mut Context<Self>) -> impl IntoElement {
         self.render_count = self.render_count.wrapping_add(1);
-        if self.benchmark_active {
+        if self.benchmark_phase.is_running() {
             self.benchmark_frames = self.benchmark_frames.wrapping_add(1);
         }
         self.update_focus(window);
@@ -312,27 +413,19 @@ impl Render for SpikeScreen {
 
         let selected_row = self.model.selected_row();
         let activated_row = self.model.activated_row();
-        let status = format!(
-            "focus={} | selected={} | activated={} | reset_count={}",
-            self.focus.as_str(),
-            selected_row + 1,
-            activated_row.map_or_else(|| "none".to_owned(), |row| (row + 1).to_string()),
+        let status = status_summary(
+            self.focus,
+            selected_row,
+            activated_row,
             self.model.reset_count(),
         );
-        let benchmark_text = if self.benchmark_started.is_some() {
-            format!(
-                "500-row list benchmark: {:.1} FPS ({} frames / {} ms, min {:.0} FPS)",
-                self.benchmark_fps,
-                self.benchmark_frames,
-                self.benchmark_elapsed_ms,
-                BENCHMARK_MIN_FPS
-            )
-        } else {
-            format!(
-                "{} rows available; Tab / Shift-Tab focus, Enter activates, Esc clears",
-                ROW_COUNT
-            )
-        };
+        let benchmark_text = benchmark_summary(
+            self.benchmark_phase.has_started(),
+            self.benchmark_fps,
+            self.benchmark_frames,
+            self.benchmark_elapsed_ms,
+            BENCHMARK_MIN_FPS,
+        );
 
         let reset_focus = self.reset_focus.clone();
 
@@ -409,10 +502,8 @@ impl Render for SpikeScreen {
                     .track_focus(&self.list_focus)
                     .focus(|style| style.border_2().border_color(rgb(0x2563eb)))
                     .on_click(ctx.listener(|this, _event, window, ctx| {
-                        window.focus(&this.list_focus, ctx);
-                        this.text_input.update(ctx, |_, ctx| ctx.notify());
-                        this.publish(window, ctx);
-                        ctx.notify();
+                        this.focus_list(window, ctx);
+                        this.publish_and_notify(window, ctx);
                     }))
                     .h(px(390.))
                     .w_full()
@@ -432,10 +523,11 @@ impl Render for SpikeScreen {
                                     .map(|index| {
                                         let is_selected = index == selected;
                                         let is_activated = activated == Some(index);
+                                        let label = row_label(index);
                                         div()
                                             .id(("spike-row", index))
                                             .role(Role::ListItem)
-                                            .aria_label(row_label(index))
+                                            .aria_label(label.clone())
                                             .aria_position_in_set(index + 1)
                                             .aria_size_of_set(ROW_COUNT)
                                             .aria_selected(is_selected)
@@ -451,13 +543,11 @@ impl Render for SpikeScreen {
                                             .hover(|style| style.bg(rgb(0xe5e7eb)))
                                             .cursor_pointer()
                                             .on_click(ctx.listener(move |this, _event, window, ctx| {
-                                                window.focus(&this.list_focus, ctx);
-                                                this.text_input.update(ctx, |_, ctx| ctx.notify());
+                                                this.focus_list(window, ctx);
                                                 this.model.select_row(index);
-                                                this.publish(window, ctx);
-                                                ctx.notify();
+                                                this.publish_and_notify(window, ctx);
                                             }))
-                                            .child(row_label(index))
+                                            .child(label)
                                             .into_any_element()
                                     })
                                     .collect()
@@ -520,10 +610,21 @@ impl Focusable for SpikeScreen {
 /// `visual-test` feature and a macOS main thread (for example via an example).
 #[cfg(feature = "visual-test")]
 pub fn render_desktop_screenshot(path: &str) -> Result<(), String> {
-    use gpui::VisualTestAppContext;
+    let (mut ctx, handle) = open_desktop_visual_window()?;
+    dispatch_desktop_visual_keystrokes(&mut ctx, handle)?;
+    assert_desktop_visual_snapshot()?;
+    let image = capture_desktop_screenshot(&mut ctx, handle)?;
+    ensure_screenshot_directory(path)?;
+    validate_desktop_dark_pixels(&image)?;
+    save_desktop_screenshot(&image, path)?;
+    Ok(())
+}
 
+#[cfg(feature = "visual-test")]
+fn open_desktop_visual_window()
+-> Result<(gpui::VisualTestAppContext, gpui::AnyWindowHandle), String> {
     let platform = gpui_platform::current_platform(false);
-    let mut ctx = VisualTestAppContext::new(platform);
+    let mut ctx = gpui::VisualTestAppContext::new(platform);
     ctx.update(bind_spike_keys);
     let window = ctx
         .open_offscreen_window_default(|window, ctx| {
@@ -531,7 +632,14 @@ pub fn render_desktop_screenshot(path: &str) -> Result<(), String> {
         })
         .map_err(|error| format!("failed to open visual offscreen window: {error:#}"))?;
     let handle: gpui::AnyWindowHandle = window.into();
+    Ok((ctx, handle))
+}
 
+#[cfg(feature = "visual-test")]
+fn dispatch_desktop_visual_keystrokes(
+    ctx: &mut gpui::VisualTestAppContext,
+    handle: gpui::AnyWindowHandle,
+) -> Result<(), String> {
     ctx.update_window(handle, |_, window, ctx| {
         window.activate_window();
         window.draw(ctx).clear(ctx);
@@ -552,7 +660,11 @@ pub fn render_desktop_screenshot(path: &str) -> Result<(), String> {
         Ok::<(), String>(())
     })
     .map_err(|error| format!("update window failed: {error:#}"))??;
+    Ok(())
+}
 
+#[cfg(feature = "visual-test")]
+fn assert_desktop_visual_snapshot() -> Result<(), String> {
     let snapshot = crate::model::snapshot();
     if snapshot.focus != "input" || snapshot.input_text != "Привет, XFeat" {
         return Err(format!(
@@ -560,14 +672,29 @@ pub fn render_desktop_screenshot(path: &str) -> Result<(), String> {
             snapshot.focus, snapshot.input_text
         ));
     }
+    Ok(())
+}
 
-    let image = ctx
-        .capture_screenshot(handle)
-        .map_err(|error| format!("capture screenshot failed: {error:#}"))?;
+#[cfg(feature = "visual-test")]
+fn capture_desktop_screenshot(
+    ctx: &mut gpui::VisualTestAppContext,
+    handle: gpui::AnyWindowHandle,
+) -> Result<image::RgbaImage, String> {
+    ctx.capture_screenshot(handle)
+        .map_err(|error| format!("capture screenshot failed: {error:#}"))
+}
+
+#[cfg(feature = "visual-test")]
+fn ensure_screenshot_directory(path: &str) -> Result<(), String> {
     if let Some(parent) = std::path::Path::new(path).parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("create screenshot directory failed: {error}"))?;
     }
+    Ok(())
+}
+
+#[cfg(feature = "visual-test")]
+fn validate_desktop_dark_pixels(image: &image::RgbaImage) -> Result<(), String> {
     let dark_pixels = image
         .pixels()
         .filter(|pixel| pixel[0] < 90 && pixel[1] < 90 && pixel[2] < 90)
@@ -577,10 +704,109 @@ pub fn render_desktop_screenshot(path: &str) -> Result<(), String> {
             "desktop visual screenshot has too few dark text pixels: {dark_pixels}"
         ));
     }
+    Ok(())
+}
+
+#[cfg(feature = "visual-test")]
+fn save_desktop_screenshot(image: &image::RgbaImage, path: &str) -> Result<(), String> {
     image
         .save(path)
         .map_err(|error| format!("save screenshot failed: {error}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_summary_matches_rendered_text() {
+        assert_eq!(
+            status_summary(FocusSlot::List, 0, None, 0),
+            "focus=list | selected=1 | activated=none | reset_count=0"
+        );
+        assert_eq!(
+            status_summary(FocusSlot::Input, 41, Some(7), 2),
+            "focus=input | selected=42 | activated=8 | reset_count=2"
+        );
+    }
+
+    #[test]
+    fn benchmark_summary_matches_rendered_text() {
+        assert_eq!(
+            benchmark_summary(false, 0.0, 0, 0, 30.0),
+            "500 rows available; Tab / Shift-Tab focus, Enter activates, Esc clears"
+        );
+        assert_eq!(
+            benchmark_summary(true, 60.04, 180, 2998, 30.0),
+            "500-row list benchmark: 60.0 FPS (180 frames / 2998 ms, min 30 FPS)"
+        );
+    }
+
+    #[test]
+    fn benchmark_phase_reports_exact_state_flags() {
+        let disabled = BenchmarkPhase::Disabled;
+        assert!(!disabled.is_running());
+        assert!(!disabled.is_finished());
+        assert!(!disabled.has_started());
+
+        let running = BenchmarkPhase::Running {
+            started_at: Instant::now(),
+        };
+        assert!(running.is_running());
+        assert!(!running.is_finished());
+        assert!(running.has_started());
+
+        let finished = BenchmarkPhase::Finished;
+        assert!(!finished.is_running());
+        assert!(finished.is_finished());
+        assert!(finished.has_started());
+    }
+
+    #[test]
+    fn finished_benchmark_reports_fps_passed_and_snapshot_flags() {
+        assert_eq!(benchmark_fps(180, 0), 0.0);
+        let elapsed_ms = 3_000;
+        let fps = benchmark_fps(180, elapsed_ms);
+        assert!((fps - 60.0).abs() < f64::EPSILON);
+        let snapshot =
+            benchmark_snapshot_state(&BenchmarkPhase::Finished, 180, elapsed_ms, fps, 17);
+        assert!(!snapshot.active);
+        assert!(snapshot.done);
+        assert_eq!(snapshot.frames, 180);
+        assert_eq!(snapshot.elapsed_ms, elapsed_ms);
+        assert_eq!(snapshot.fps, fps);
+        assert_eq!(snapshot.last_index, 17);
+        assert_eq!(snapshot.row_count, ROW_COUNT);
+        assert_eq!(snapshot.min_fps, BENCHMARK_MIN_FPS);
+        assert!(snapshot.passed);
+
+        let passing_snapshot =
+            benchmark_snapshot_state(&BenchmarkPhase::Finished, 90, 3_000, BENCHMARK_MIN_FPS, 0);
+        assert!(passing_snapshot.passed);
+
+        let failing_snapshot = benchmark_snapshot_state(
+            &BenchmarkPhase::Finished,
+            87,
+            3_000,
+            BENCHMARK_MIN_FPS - 1.0,
+            0,
+        );
+        assert!(!failing_snapshot.passed);
+
+        let running_snapshot = benchmark_snapshot_state(
+            &BenchmarkPhase::Running {
+                started_at: Instant::now(),
+            },
+            10,
+            100,
+            100.0,
+            5,
+        );
+        assert!(running_snapshot.active);
+        assert!(!running_snapshot.done);
+        assert!(!running_snapshot.passed);
+    }
 }
 
 #[cfg(test)]
