@@ -321,6 +321,28 @@ impl AuthContext {
         Ok(())
     }
 
+    /// `run:create`, task authoring and run cancellation are allowed for
+    /// `organization_owner`, `organization_admin`, `project_admin` and
+    /// `project_member`; `organization_auditor` and `project_viewer` are
+    /// strictly read-only.
+    pub fn require_can_write_project(&self, project_id: Uuid) -> Result<(), AuthError> {
+        self.require_not_auditor()?;
+        if self.organization_role.is_admin_or_owner() {
+            return Ok(());
+        }
+        match self.project_roles.get(&project_id) {
+            Some(ProjectRole::ProjectAdmin | ProjectRole::ProjectMember) => Ok(()),
+            Some(ProjectRole::ProjectViewer) => Err(AuthError::forbidden(
+                "PROJECT_READ_ONLY",
+                "project_viewer role is read-only on this project",
+            )),
+            None => Err(AuthError::forbidden(
+                "PROJECT_ACCESS_DENIED",
+                "the authenticated user has no access to this project",
+            )),
+        }
+    }
+
     pub fn require_can_read_project(&self, project_id: Uuid) -> Result<(), AuthError> {
         if !self.can_read_project(project_id) {
             return Err(AuthError::forbidden(
@@ -687,6 +709,99 @@ mod tests {
             "ORGANIZATION_OWNER_REQUIRED",
             "only organization_owner may invite with the organization_owner role",
         );
+        Ok(())
+    }
+
+    #[test]
+    fn project_write_predicate_allows_admins_and_writers() -> Result<(), AuthError> {
+        let project = Uuid::nil();
+
+        let owner = context(OrganizationRole::OrganizationOwner, &[])?;
+        assert!(owner.require_can_write_project(project).is_ok());
+
+        let admin = context(OrganizationRole::OrganizationAdmin, &[])?;
+        assert!(admin.require_can_write_project(project).is_ok());
+
+        let project_admin = context(
+            OrganizationRole::OrganizationMember,
+            &[(project, ProjectRole::ProjectAdmin)],
+        )?;
+        assert!(project_admin.require_can_write_project(project).is_ok());
+
+        let project_member = context(
+            OrganizationRole::OrganizationMember,
+            &[(project, ProjectRole::ProjectMember)],
+        )?;
+        assert!(project_member.require_can_write_project(project).is_ok());
+
+        Ok(())
+    }
+
+    #[test]
+    fn project_write_predicate_rejects_auditor_and_non_writers() -> Result<(), AuthError> {
+        let project = Uuid::nil();
+
+        let auditor = context(
+            OrganizationRole::OrganizationAuditor,
+            &[(project, ProjectRole::ProjectAdmin)],
+        )?;
+        assert_forbidden(
+            auditor.require_can_write_project(project),
+            "AUDITOR_READ_ONLY",
+            "organization_auditor role is strictly read-only",
+        );
+
+        let viewer = context(
+            OrganizationRole::OrganizationMember,
+            &[(project, ProjectRole::ProjectViewer)],
+        )?;
+        assert_forbidden(
+            viewer.require_can_write_project(project),
+            "PROJECT_READ_ONLY",
+            "project_viewer role is read-only on this project",
+        );
+
+        let no_roles = context(OrganizationRole::OrganizationMember, &[])?;
+        assert_forbidden(
+            no_roles.require_can_write_project(project),
+            "PROJECT_ACCESS_DENIED",
+            "the authenticated user has no access to this project",
+        );
+
+        let other_project = Uuid::from_u128(1);
+        let wrong_project = context(
+            OrganizationRole::OrganizationMember,
+            &[(other_project, ProjectRole::ProjectMember)],
+        )?;
+        assert_forbidden(
+            wrong_project.require_can_write_project(project),
+            "PROJECT_ACCESS_DENIED",
+            "the authenticated user has no access to this project",
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn can_replay_run_requires_role_for_target_project() -> Result<(), AuthError> {
+        let project = Uuid::nil();
+        let other_project = Uuid::from_u128(1);
+
+        let owner = context(OrganizationRole::OrganizationOwner, &[])?;
+        assert!(owner.can_replay_run(project));
+
+        let admin = context(OrganizationRole::OrganizationAdmin, &[])?;
+        assert!(admin.can_replay_run(project));
+
+        let no_roles = context(OrganizationRole::OrganizationMember, &[])?;
+        assert!(!no_roles.can_replay_run(project));
+
+        let other_project_only = context(
+            OrganizationRole::OrganizationMember,
+            &[(other_project, ProjectRole::ProjectMember)],
+        )?;
+        assert!(!other_project_only.can_replay_run(project));
+
         Ok(())
     }
 }

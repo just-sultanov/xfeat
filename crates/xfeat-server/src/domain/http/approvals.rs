@@ -15,6 +15,7 @@ use uuid::Uuid;
 use xfeat_core::{OrganizationId, RunStatus};
 use xfeat_pg::TenantPrincipal;
 
+use super::projects::is_team_lead;
 use super::{
     RecordTable, audit_ip_hmac, find_record_organization_in_table, idempotency_key_header,
     idempotency_ttl_chrono, json_response, load_context_snapshot, map_xtdb_error, parse_json_body,
@@ -22,7 +23,7 @@ use super::{
     row_text, sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
-use crate::auth_context::{OrganizationRole, ProjectRole};
+use crate::auth_context::OrganizationRole;
 use crate::iam::IamService;
 use crate::idempotency::{
     IdempotentDomainOutcome, build_domain_idempotency_request, execute_domain_idempotent,
@@ -123,53 +124,6 @@ async fn fetch_approval(
     rows.first().map(approval_from_row).transpose()
 }
 
-async fn has_team_lead_role(
-    service: &IamService,
-    user_id: xfeat_core::UserId,
-    organization_id: OrganizationId,
-    team_id: Uuid,
-) -> Result<bool, AuthError> {
-    let mut tx = service
-        .pools
-        .begin_tenant_tx(
-            organization_id,
-            TenantPrincipal::InteractiveUser(user_id),
-            &service.signer,
-        )
-        .await?;
-    let is_lead: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM team_memberships \
-         WHERE organization_id = $1 AND team_id = $2 AND user_id = $3 AND team_role = 'team_lead')",
-    )
-    .bind(organization_id.as_uuid())
-    .bind(team_id)
-    .bind(user_id.as_uuid())
-    .fetch_one(tx.connection())
-    .await?;
-    tx.rollback().await?;
-    Ok(is_lead)
-}
-
-fn approver_final_escalation(ctx: &crate::auth_context::AuthContext) -> bool {
-    matches!(
-        ctx.organization_role,
-        OrganizationRole::OrganizationOwner | OrganizationRole::OrganizationAdmin
-    )
-}
-
-fn can_approve_target_project(ctx: &crate::auth_context::AuthContext, project_id: Uuid) -> bool {
-    if matches!(
-        ctx.organization_role,
-        OrganizationRole::OrganizationOwner | OrganizationRole::OrganizationAdmin
-    ) {
-        return true;
-    }
-    matches!(
-        ctx.project_role(project_id),
-        Some(ProjectRole::ProjectMember | ProjectRole::ProjectAdmin)
-    )
-}
-
 #[derive(Debug, Default, Deserialize)]
 pub struct ApprovalsQuery {
     #[serde(default)]
@@ -230,18 +184,17 @@ pub async fn list_approvals(
         let rows = client.query(&sql, &[]).await.map_err(map_xtdb_error)?;
         for row in rows {
             let approval = approval_from_row(&row)?;
-            if !can_approve_target_project(&ctx, approval.target_project_id) {
+            if !ctx.can_replay_run(approval.target_project_id) {
                 continue;
             }
             let approver_team = approval
                 .escalated_to_team_id
                 .unwrap_or(approval.owner_team_id);
             let is_lead =
-                has_team_lead_role(&service, identity.user_id, organization_id, approver_team)
-                    .await?;
+                is_team_lead(&service, identity.user_id, organization_id, approver_team).await?;
             let final_level =
                 approval.escalated_to_team_id.is_none() && approval.escalation_level > 0;
-            let allowed = is_lead || (final_level && approver_final_escalation(&ctx));
+            let allowed = is_lead || (final_level && ctx.organization_role.is_admin_or_owner());
             if allowed && items.len() < usize::try_from(limit).unwrap_or(200) {
                 items.push(approval);
             }
@@ -594,16 +547,15 @@ pub async fn decide_approval(
     let approver_team = approval
         .escalated_to_team_id
         .unwrap_or(approval.owner_team_id);
-    let is_lead =
-        has_team_lead_role(&service, identity.user_id, organization_id, approver_team).await?;
+    let is_lead = is_team_lead(&service, identity.user_id, organization_id, approver_team).await?;
     let final_level = approval.escalated_to_team_id.is_none() && approval.escalation_level > 0;
-    if !(is_lead || (final_level && approver_final_escalation(&ctx))) {
+    if !(is_lead || (final_level && ctx.organization_role.is_admin_or_owner())) {
         return Err(AuthError::forbidden(
             "APPROVAL_TEAM_LEAD_REQUIRED",
             "team_lead role for the owning team (or the final escalation level) is required",
         ));
     }
-    if !can_approve_target_project(&ctx, approval.target_project_id) {
+    if !ctx.can_replay_run(approval.target_project_id) {
         return Err(AuthError::forbidden(
             "APPROVAL_PROJECT_ACCESS_DENIED",
             "explicit RBAC access to the target project is required",

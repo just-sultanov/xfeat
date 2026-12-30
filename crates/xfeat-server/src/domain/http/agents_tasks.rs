@@ -33,58 +33,10 @@ use super::{
     sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
-use crate::auth_context::{AuthContext, ProjectRole, list_user_organizations};
-use crate::domain::http::projects::team_exists;
+use crate::auth_context::{AuthContext, list_user_organizations};
+use crate::domain::http::projects::{is_team_lead, team_exists};
 use crate::iam::IamService;
 use crate::idempotency::{build_domain_idempotency_request, validate_idempotency_key};
-
-pub(super) fn require_can_write_project(
-    ctx: &AuthContext,
-    project_id: Uuid,
-) -> Result<(), AuthError> {
-    ctx.require_not_auditor()?;
-    if ctx.organization_role.is_admin_or_owner() {
-        return Ok(());
-    }
-    match ctx.project_roles.get(&project_id) {
-        Some(ProjectRole::ProjectAdmin | ProjectRole::ProjectMember) => Ok(()),
-        Some(ProjectRole::ProjectViewer) => Err(AuthError::forbidden(
-            "PROJECT_READ_ONLY",
-            "project_viewer role is read-only on this project",
-        )),
-        None => Err(AuthError::forbidden(
-            "PROJECT_ACCESS_DENIED",
-            "the authenticated user has no access to this project",
-        )),
-    }
-}
-
-pub(super) async fn is_team_lead(
-    service: &IamService,
-    user_id: xfeat_core::UserId,
-    organization_id: xfeat_core::OrganizationId,
-    team_id: Uuid,
-) -> Result<bool, AuthError> {
-    let mut tx = service
-        .pools
-        .begin_tenant_tx(
-            organization_id,
-            xfeat_pg::TenantPrincipal::InteractiveUser(user_id),
-            &service.signer,
-        )
-        .await?;
-    let role: Option<String> = sqlx::query_scalar(
-        "SELECT team_role FROM team_memberships \
-         WHERE organization_id = $1::UUID AND team_id = $2::UUID AND user_id = $3::UUID",
-    )
-    .bind(organization_id.as_uuid())
-    .bind(team_id)
-    .bind(user_id.as_uuid())
-    .fetch_optional(tx.connection())
-    .await?;
-    tx.rollback().await?;
-    Ok(role.as_deref() == Some("team_lead"))
-}
 
 fn require_can_manage_agent(
     ctx: &AuthContext,
@@ -992,7 +944,7 @@ pub(super) async fn create_task(
         return Err(AuthError::not_found("project not found"));
     };
     let ctx = load_context_snapshot(&service, identity.user_id, organization_id).await?;
-    require_can_write_project(&ctx, request.project_id)?;
+    ctx.require_can_write_project(request.project_id)?;
     let Some(project): Option<ProjectView> = fetch_project(&client, request.project_id).await?
     else {
         return Err(AuthError::not_found("project not found"));
@@ -1226,7 +1178,7 @@ pub(super) async fn update_task(
     let Some(current) = fetch_task(&client, task_id).await? else {
         return Err(AuthError::not_found("task not found"));
     };
-    require_can_write_project(&ctx, current.project_id)?;
+    ctx.require_can_write_project(current.project_id)?;
     let title = match request.title {
         Some(value) => {
             let trimmed = value.trim();
@@ -1371,7 +1323,7 @@ pub(super) async fn delete_task(
     let Some(current) = fetch_task(&client, task_id).await? else {
         return Err(AuthError::not_found("task not found"));
     };
-    require_can_write_project(&ctx, current.project_id)?;
+    ctx.require_can_write_project(current.project_id)?;
     let scope_id = format!("project:{}", current.project_id);
     let events = vec![xfeat_xtdb::DomainEventInput::for_organization_member(
         "task",
@@ -1505,7 +1457,7 @@ pub(super) async fn add_task_dependency(
     let Some(task) = fetch_task(&client, task_id).await? else {
         return Err(AuthError::not_found("task not found"));
     };
-    require_can_write_project(&ctx, task.project_id)?;
+    ctx.require_can_write_project(task.project_id)?;
     let Some(blocker) = fetch_task(&client, request.blocked_by_task_id).await? else {
         return Err(AuthError::not_found("blocked_by_task_id not found"));
     };
@@ -1631,7 +1583,7 @@ pub(super) async fn remove_task_dependency(
     let Some(task) = fetch_task(&client, task_id).await? else {
         return Err(AuthError::not_found("task not found"));
     };
-    require_can_write_project(&ctx, task.project_id)?;
+    ctx.require_can_write_project(task.project_id)?;
     if let Some(blocker) = fetch_task(&client, blocked_by_task_id).await?
         && (blocker.organization_id != task.organization_id
             || blocker.project_id != task.project_id)

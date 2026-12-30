@@ -1090,6 +1090,25 @@ async fn team_membership_role(
     Ok(role)
 }
 
+pub(super) async fn is_team_lead(
+    service: &IamService,
+    user_id: xfeat_core::UserId,
+    organization_id: xfeat_core::OrganizationId,
+    team_id: Uuid,
+) -> Result<bool, AuthError> {
+    let mut tx = service
+        .pools
+        .begin_tenant_tx(
+            organization_id,
+            TenantPrincipal::InteractiveUser(user_id),
+            &service.signer,
+        )
+        .await?;
+    let role = team_membership_role(&mut tx, organization_id, team_id, user_id.as_uuid()).await?;
+    tx.rollback().await?;
+    Ok(role.as_deref() == Some(TeamRole::TeamLead.as_str()))
+}
+
 pub(super) async fn require_team_manager(
     tx: &mut xfeat_pg::TenantTx,
     ctx: &AuthContext,
