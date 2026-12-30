@@ -51,6 +51,11 @@ pub fn organization_database_initialization_sql() -> Vec<String> {
         "CREATE TABLE context_manifest_events (_id, organization_id, run_id, \
          context_manifest_id, event_kind, payload);"
             .to_string(),
+        "CREATE TABLE approvals (_id, organization_id, project_id, target_project_id, \
+         run_id, approval_kind, target_resource_type, target_resource_id, owner_team_id, \
+         escalated_to_team_id, escalation_level, context_sha256, status, created_at, \
+         escalated_at, decided_by_organization_member_id, expires_at);"
+            .to_string(),
         "CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
          event_type, actor_type, actor_id, payload, event_batch_id);"
             .to_string(),
@@ -63,4 +68,66 @@ pub fn organization_database_initialization_sql() -> Vec<String> {
          response_body, expires_at);"
             .to_string(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::organization_database_initialization_sql;
+
+    fn table_columns<'a>(statements: &'a [String], table: &str) -> Vec<&'a str> {
+        let prefix = format!("CREATE TABLE {table} (");
+        let statement = statements
+            .iter()
+            .find(|sql| sql.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing CREATE TABLE {table}"));
+        statement[prefix.len()..]
+            .trim_end_matches(");")
+            .split(',')
+            .map(str::trim)
+            .collect()
+    }
+
+    #[test]
+    fn initialization_sql_declares_reference_approvals_columns() {
+        let statements = organization_database_initialization_sql();
+        assert_eq!(
+            table_columns(&statements, "approvals"),
+            [
+                "_id",
+                "organization_id",
+                "project_id",
+                "target_project_id",
+                "run_id",
+                "approval_kind",
+                "target_resource_type",
+                "target_resource_id",
+                "owner_team_id",
+                "escalated_to_team_id",
+                "escalation_level",
+                "context_sha256",
+                "status",
+                "created_at",
+                "escalated_at",
+                "decided_by_organization_member_id",
+                "expires_at",
+            ]
+        );
+    }
+
+    #[test]
+    fn initialization_sql_declares_each_table_once() {
+        let statements = organization_database_initialization_sql();
+        let mut tables: Vec<&str> = statements
+            .iter()
+            .filter_map(|sql| {
+                sql.strip_prefix("CREATE TABLE ")
+                    .and_then(|rest| rest.split_once(" ("))
+                    .map(|(table, _)| table)
+            })
+            .collect();
+        let count = tables.len();
+        tables.sort_unstable();
+        tables.dedup();
+        assert_eq!(tables.len(), count, "duplicate CREATE TABLE declaration");
+    }
 }
