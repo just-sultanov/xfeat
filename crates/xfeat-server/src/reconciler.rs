@@ -16,6 +16,7 @@ use xfeat_core::OrganizationId;
 use xfeat_pg::{TenantPrincipal, TenantSigner, TenantTx};
 use xfeat_xtdb::{XtdbClient, XtdbTenantRouter, format_xtdb_timestamp};
 
+use crate::auth::crypto::hex_lower;
 use crate::leader::LeaderFence;
 use crate::metrics::Metrics;
 use crate::projector::{OrganizationProjectionReport, Projector, ProjectorError};
@@ -282,12 +283,7 @@ impl Reconciler {
             hasher.update(id.to_string().as_bytes());
             hasher.update(b"\n");
         }
-        let digest = hasher.finalize();
-        let mut output = String::with_capacity(digest.len() * 2);
-        for byte in digest {
-            output.push_str(&format!("{byte:02x}"));
-        }
-        output
+        hex_lower(&hasher.finalize())
     }
 
     async fn compare_touched_entities(

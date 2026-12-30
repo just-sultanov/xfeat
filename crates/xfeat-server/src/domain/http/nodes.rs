@@ -9,7 +9,6 @@ use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Duration, Utc};
-use getrandom::fill as fill_random;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -17,9 +16,9 @@ use xfeat_core::WorkerNodeScope;
 
 use super::{map_policy_error, parse_json_body, parse_organization_uuid};
 use crate::auth::AuthError;
+use crate::auth::crypto::{hex_lower, random_bytes, sha256_hex};
 use crate::auth_context::{AuthContext, list_user_organizations};
 use crate::iam::IamService;
-use crate::worker::ca::sha256_hex;
 
 const DEFAULT_JOIN_TOKEN_TTL_SECONDS: i64 = 15 * 60;
 const MAX_JOIN_TOKEN_TTL_SECONDS: i64 = 15 * 60;
@@ -280,9 +279,8 @@ async fn insert_join_token(
     owner_user_id: Option<Uuid>,
     expires_in_seconds: i64,
 ) -> Result<NodeJoinTokenResponse, AuthError> {
-    let mut token_bytes = [0_u8; 32];
-    fill_random(&mut token_bytes).map_err(|error| AuthError::internal(error.to_string()))?;
-    let token = super::hex_encode(&token_bytes);
+    let token_bytes = random_bytes(32)?;
+    let token = hex_lower(&token_bytes);
     let token_sha256 = sha256_hex(token.as_bytes());
     let token_id = Uuid::now_v7();
     let expires_at = Utc::now() + Duration::seconds(expires_in_seconds);
