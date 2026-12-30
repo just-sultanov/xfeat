@@ -564,26 +564,54 @@ fn wait_http_status(
     }
 }
 
-async fn wait_xtdb_health() -> Result<(), TestError> {
-    let deadline = Instant::now() + StdDuration::from_secs(90);
+fn xtdb_container_logs() -> String {
+    Command::new("docker")
+        .args(["logs", &xtdb_container_name()])
+        .output()
+        .map(|output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .unwrap_or_default()
+}
+
+fn xtdb_node_started_count() -> usize {
+    xtdb_container_logs().matches("Node started").count()
+}
+
+async fn xtdb_pgwire_probe() -> bool {
+    let Ok(Ok(client)) =
+        tokio::time::timeout(StdDuration::from_secs(2), xtdb_connect("xtdb")).await
+    else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(StdDuration::from_secs(2), client.simple_query("SELECT 1")).await,
+        Ok(Ok(_))
+    )
+}
+
+// D7: `/healthz/ready` alone is not a startup gate for the Kafka/S3 primary
+// (it did not respond on an empty primary Kafka database while pgwire and the
+// node were healthy). Wait for a new `Node started` log line and a real pgwire
+// query; production composite readiness remains XF-30/XF-60.
+async fn wait_xtdb_health(
+    phase: &str,
+    prior_node_started: usize,
+    timeout_secs: u64,
+) -> Result<(), TestError> {
+    let deadline = Instant::now() + StdDuration::from_secs(timeout_secs);
     loop {
-        if let Ok((200, _)) = http_get_path(&xtdb_health_url(), "/healthz/ready").await {
+        if xtdb_node_started_count() > prior_node_started && xtdb_pgwire_probe().await {
             return Ok(());
         }
         if Instant::now() > deadline {
-            let logs = Command::new("docker")
-                .args(["logs", "--tail", "120", &xtdb_container_name()])
-                .output()
-                .map(|output| {
-                    format!(
-                        "{}{}",
-                        String::from_utf8_lossy(&output.stdout),
-                        String::from_utf8_lossy(&output.stderr)
-                    )
-                })
-                .unwrap_or_default();
+            let logs = xtdb_container_logs();
             return Err(test_error(format!(
-                "XTDB health endpoint did not become ready:\n{logs}"
+                "XTDB {phase} within {timeout_secs}s (waiting for a new 'Node started' log line and a pgwire SELECT 1 probe):\n{logs}"
             )));
         }
         tokio::time::sleep(StdDuration::from_millis(250)).await;
@@ -1545,19 +1573,14 @@ async fn organization_purge_and_async_detach() -> TestResult {
         "-c",
         "rm -rf /var/lib/xtdb/buffers/* 2>/dev/null || true",
     ])?;
+    let node_started_baseline = xtdb_node_started_count();
     docker(&["start", &xtdb_container])?;
-    let ready_deadline = Instant::now() + StdDuration::from_secs(60);
-    loop {
-        if let Ok((200, _)) = http_get_path(&xtdb_health_url(), "/healthz/ready").await {
-            break;
-        }
-        if Instant::now() > ready_deadline {
-            return Err(test_error(
-                "XTDB did not become ready after cache-purge restart",
-            ));
-        }
-        tokio::time::sleep(StdDuration::from_millis(250)).await;
-    }
+    wait_xtdb_health(
+        "did not become ready after cache-purge restart",
+        node_started_baseline,
+        60,
+    )
+    .await?;
     let cache_after = docker(&[
         "exec",
         &xtdb_container,
@@ -1964,7 +1987,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     start_s3_data_container()?;
     start_kafka_container()?;
     start_xtdb_container()?;
-    wait_xtdb_health().await?;
+    wait_xtdb_health("did not become ready after backup restore restart", 0, 90).await?;
     let admin = xtdb_connect("xtdb").await?;
     let xtdb_organization = xtdb_connect(&database_name).await?;
     let baseline_compactor_jobs = metric_value(
@@ -2302,7 +2325,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     start_kafka_container()?;
     start_xtdb_container()?;
     wait_pg_promoted().await?;
-    wait_xtdb_health().await?;
+    wait_xtdb_health("did not become ready after restore restart", 0, 90).await?;
 
     let mut pg = pg_connect().await?;
     let xtdb_organization = xtdb_connect(&database_name).await?;
