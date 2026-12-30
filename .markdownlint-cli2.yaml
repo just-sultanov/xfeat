@@ -12,9 +12,11 @@ config:
       - br
   MD041: false
 
-# Upstream text, generated skill copies and machine-local plans are not sources.
+# Upstream text, generated skill copies, machine-local plans and personal
+# harness files are not sources.
 ignores:
   - .agents/**
+  - .claude/**
   - .opencode/**
   - apm_modules/**
   - assets/**
