@@ -8,6 +8,7 @@
   - `R7-XTDB-02` — async `DETACH` and tenant database data cleanup: teardown is confirmed; the per-organization XTDB object-store prefix/key is isolated and cleaned without affecting a neighboring tenant.
   - `R7-GDPR-01` — Erasure Ledger and organization purge: restore drill re-applies the ledger before opening traffic; organization purge requires the terminal state, both WORM receipts, S3 and XTDB cleanup, confirmed detach and key destruction.
   - `R7-DR-01` — profile-specific RPO: team and single-node recovery points are treated separately; without an independent continuous backup the actual recovery point is displayed and 5-minute RPO is not promised.
+- Upstream-delta register: [XTDB 2.2.1 upstream documentation delta register](../reference/xtdb-upstream-deltas.md) (rows D1, D2, D5, D6, D8, D9).
 - DoD items covered here:
   - `ERASE` → restore from an old backup → deleted data did not return;
   - WORM perimeter confirmed on SeaweedFS `4.59` for `xfeat-audit-worm`: Compliance mode, legal hold, retention, delete denial, signed segment verification;

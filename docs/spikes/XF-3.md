@@ -5,6 +5,7 @@
 - Issue: [#3](https://github.com/just-sultanov/xfeat/issues/3) (`XF-3`).
 - Gate: Block 0 start gate; `XF-2`/`XF-3`/`XF-4` run first and block Block 1.
 - Owning revision-7 control: `R7-GDPR-01` (supporting verification only; primary closure remains with `XF-9`/`XF-34`/`XF-43`/`XF-52`/`XF-60`) — confirms the exact XTDB `ERASE` and compaction confirmation mechanism referenced by [privacy and erasure](../architecture/privacy-and-erasure.md).
+- Upstream-delta register: [XTDB 2.2.1 upstream documentation delta register](../reference/xtdb-upstream-deltas.md) (rows D1, D2, D6, D11).
 - DoD items covered here:
   - 100% deterministic outcome of 10 parallel clients executing `ASSERT NOT EXISTS (... AND expires_at > CURRENT_TIMESTAMP)` + insert on `idempotency_records`, `request_hash` mismatch (`409`) and reading the stored response after `ASSERT` conflict;
   - 20 parallel DAG edge writers with in-memory acyclicity check and CAS on `dag_versions.version` with jittered exponential retry/backoff: **≥ 50 tx/s** at **p95 ≤ 100 ms** and **0 cycles**;

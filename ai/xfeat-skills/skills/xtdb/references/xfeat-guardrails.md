@@ -17,8 +17,8 @@ XFeat-only reference. Read before changing XFeat XTDB SQL, schema, configuration
 
 ## Evidence and change discipline
 
-- Treat XTDB `2.2.1` as pinned to `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` (`Starting 2.2.1 [73ec0f0]`). Do not add 2.2.2+/2.3 features without an upgrade task and a spike on the new image; see `references/xfeat-pinned-2.2.1.md` for the trap list.
-- Precedence on conflict: `docs/reference/review-r7.md` and `docs/reference/review-controls.md` -> `docs/architecture/*`, `docs/adr/*`, `docs/reference/*`, `docs/domain-model.md`, `docs/process/dr-runbook.md`, `docs/spikes/XF-*.md` -> upstream XTDB documentation (orientation only). Upstream `main` docs at commit `115c2c2d76b6bda3200ae979e1be377e5be6c432` include 2.2.2 and 2.3 preview material.
+- Treat XTDB `2.2.1` as pinned to `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` (`Starting 2.2.1 [73ec0f0]`). Do not add 2.2.2+ features without an upgrade task and a spike on the new image; see `references/xfeat-pinned-2.2.1.md` for the trap list and `docs/reference/xtdb-upstream-deltas.md` for the re-verification trigger.
+- Precedence on conflict: `docs/reference/review-r7.md` and `docs/reference/review-controls.md` -> `docs/architecture/*`, `docs/adr/*`, `docs/reference/*`, `docs/domain-model.md`, `docs/process/dr-runbook.md`, `docs/spikes/XF-*.md` -> upstream XTDB documentation (orientation only). The upstream `main` docs snapshot at commit `115c2c2d76b6bda3200ae979e1be377e5be6c432` includes v2.2.2 material and contains no v2.3.0 material; `docs/reference/xtdb-upstream-deltas.md` is the local delta register.
 - Keep `[REQUIRES VERIFICATION]` items marked as unproven; never describe specification text as implemented and never cite XTDB 2.2.1 as offering behavior verified only in spikes or later versions. Owners are recorded in `docs/reference/sources.md` and `references/xfeat-pinned-2.2.1.md`.
 - Use repository `mise` commands only (`mise run check`, `mise run fmt`, `mise run typos:lint`, `mise run spike:xf2:test`, `mise run spike:xf9:test`, `mise run xf17:test`, `mise run xf18:test`, etc.; discover with `mise tasks --no-global`). Do not invoke `cargo`, `rustc`, `fnox`, `apm`, `protoc`, `sqlx`, or linters directly. Keep transient logs under `target/` and redact before attaching them.
 - If a requirement, version pin, DDL, RBAC rule, API contract, or retention rule changes, synchronize the affected `docs/` chapter, an ADR if the decision changed, linked issues, and traceability in the same change. Skill edits must not contradict `docs/`.
@@ -73,7 +73,7 @@ XFeat-only reference. Read before changing XFeat XTDB SQL, schema, configuration
 - **`audit_events` is not subject to `ERASE` by default.** It is append-only by convention, not by XTDB authorization; legal immutability comes from the `WormAuditExporter` hash chain and Ed25519-signed segments in `xfeat-audit-worm` with Object Lock. `organization_member_id`, `client_ip_hmac`, and pseudonymous IDs remain potentially personal data; never label them "0 PII" or claim anonymization without review.
 - **`completed` erasure covers only XFeat-controlled scope.** External Git origins, CI logs, third-party backups, and manually copied files are separate actions/retention exceptions. Organization purge also requires both WORM ledger receipts, `storage_detached_at` after confirmed detach, and `xtdb_storage_key_destroyed_at`.
 - **Capture the organization storage key reference before `ERASE`.** Read `organization_controls` (`_id = organization:<organization_id>`) for `xtdb_storage_kms_key_reference`, `worker_cache_kms_key_reference`, and `cache_epoch`; persist the references to PostgreSQL before erasure removes the control document. Missing key reference stops the purge fail-closed.
-- **Erasure Ledger replay is mandatory after any restore.** Read the independent WORM ledger and replay all completed requests (including ones completed after the restore point) before opening traffic; `docs/process/dr-runbook.md` records the sequence.
+- **Erasure Ledger replay is mandatory after any restore.** The independent Object-Lock WORM bucket (`xfeat-audit-worm`) is never restored from the data backup; read it live and replay all completed requests (including ones completed after the restore point) before opening traffic; `docs/process/dr-runbook.md` records the sequence.
 
 ## `DETACH` and cache lifecycle
 
@@ -100,7 +100,7 @@ XFeat-only reference. Read before changing XFeat XTDB SQL, schema, configuration
 
 ## Local references
 
-- Pin, discrepancies, and traps: `references/xfeat-pinned-2.2.1.md`; `docs/reference/sources.md`; GitHub issue #103.
+- Pin, discrepancies, and traps: `references/xfeat-pinned-2.2.1.md`; `docs/reference/sources.md`; `docs/reference/xtdb-upstream-deltas.md` (provenance: GitHub issue #103).
 - Guardrail sources: `docs/reference/review-r7.md`, `docs/reference/review-controls.md`, `docs/adr/0002-xtdb-isolation-modes-and-worm-audit.md`, `docs/architecture/data-and-storage.md`, `docs/architecture/security.md`, `docs/architecture/privacy-and-erasure.md`, `docs/process/dr-runbook.md`, `docs/reference/database/xtdb-schema.sql`, `docs/domain-model.md`.
 - Code: `crates/xfeat-xtdb/src/client.rs`, `attach.rs`, `router.rs`, `pgwire_router.rs`, `repository.rs`; `crates/xfeat-xtdb/tests/spike.rs`, `spike_concurrency.rs`, `xf17_repository.rs`.
 - Spike evidence: `docs/spikes/XF-2.md`, `XF-3.md`, `XF-4.md`, `XF-9.md`, `XF-14.md`, `XF-17.md`, `XF-18.md`.

@@ -1,6 +1,6 @@
 # XTDB operations and configuration
 
-Operations reference for XTDB 2.x, summarized from the upstream documentation snapshot at commit [`115c2c2d76b6bda3200ae979e1be377e5be6c432`](https://github.com/xtdb/xtdb/tree/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs). Pages in that snapshot include v2.2.2 and 2.3 preview changelog entries; check the deployed version before applying a gated option. Items are marked `v2.1+`, `v2.2+`, `v2.2.1`, or `v2.2.2+`.
+Operations reference for XTDB 2.x, summarized from the upstream documentation snapshot at commit [`115c2c2d76b6bda3200ae979e1be377e5be6c432`](https://github.com/xtdb/xtdb/tree/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs). Pages in that snapshot include v2.2.2 changelog entries and contain no v2.3.0 material; check the deployed version before applying a gated option. Items are marked `v2.1+`, `v2.2+`, `v2.2.1`, or `v2.2.2+`. For XFeat discrepancies with this snapshot, see `docs/reference/xtdb-upstream-deltas.md`.
 
 ## Contents
 
@@ -239,7 +239,7 @@ authn: !UserList
 - **v2.1:** multi-database `ATTACH`/`DETACH`; top-level `memoryCache`/`diskCache`; CLI moved to top-level commands (`node`, `playground`, `compactor`, ...); `reset-compactor` and `export-snapshot`; `!OpenIdConnect` was already available.
 - **v2.2:** `remotes` replaces `logClusters`; single-writer leader/follower model with two Kafka topics per database; removes `groupId`, `termEpoch`, `pollDuration`; `!SingleRootUser`/`!UserList` and `GRANT`/`REVOKE`; `ingest` CLI and ingest-only nodes; `XTDB_SKIP_DBS`/`skipDbs`; async `DETACH`; `mode: 'read-only'`; `critical: true`; GC enabled by default; `flushDuration` defaults to `PT15M`; per-database Prometheus `db=` tags; earlier-epoch log rejected at startup; oversized replica-log offload; explicit credential remotes for S3/Azure and deprecated inline S3 credentials.
 - **v2.2.1:** compactor opt-in `XTDB_COMPACTOR_221_OPT_IN=true` for the 2.2.2 historical format (requires two rolls: first with compactor off across all writers, then with the flag; rollback to 2.2 only if never set); `replayBufferSize` on in-memory logs; disk cache keyed by store location; memory cache smaller than disk cache; playground `--flight-sql-port`; Postgres `ignoreTables`; in-process connection auth helpers; JDK 24+ `--sun-misc-unsafe-memory-access=allow` in images.
-- **v2.2.2 (present in the snapshot, not a 2.2.1 feature unless opted in above):** compactor recency-branched historical file format; see the SQL/reference files for SQL and ADBC changes. Some ops pages mention v2.3.0/storage-format previews; do not assume those are released or enabled.
+- **v2.2.2 (present in the snapshot, not a 2.2.1 feature unless opted in above):** compactor recency-branched historical file format; see the SQL/reference files for SQL and ADBC changes. The snapshot contains no v2.3.0 material; do not assume v2.2.2 changes are released or enabled on 2.2.1.
 
 ## Upstream links
 

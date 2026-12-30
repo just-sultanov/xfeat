@@ -1,6 +1,6 @@
 # XTDB SQL and standard library
 
-A concise SQL reference for XTDB 2.x. Exact availability depends on the deployed version: items marked `v2.2+`, `v2.2.1`, or `v2.2.2+` are gates, and the upstream main documentation snapshot at commit [`115c2c2d76b6bda3200ae979e1be377e5be6c432`](https://github.com/xtdb/xtdb/tree/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs) already contains 2.2.2 and 2.3 preview material. Verify version-gated syntax on the deployed image before relying on it.
+A concise SQL reference for XTDB 2.x. Exact availability depends on the deployed version: items marked `v2.2+`, `v2.2.1`, or `v2.2.2+` are gates, and the upstream main documentation snapshot at commit [`115c2c2d76b6bda3200ae979e1be377e5be6c432`](https://github.com/xtdb/xtdb/tree/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs) already contains v2.2.2 material (it contains no v2.3.0 material). Verify version-gated syntax on the deployed image before relying on it. For XFeat, see `references/xfeat-pinned-2.2.1.md` and `docs/reference/xtdb-upstream-deltas.md`.
 
 ## Contents
 

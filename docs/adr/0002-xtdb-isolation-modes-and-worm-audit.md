@@ -27,3 +27,4 @@ Since in XTDB 2.2 authorization is limited to the superuser and role membership 
 - Spec §12 (risks: XTDB 2.2.1 object privileges and single-database log failure), §13 (storage alternatives)
 - Spec §15.1 items 5-7 (organization purge barrier, XTDB object storage in deletion, asynchronous DETACH)
 - Related ADRs: ADR-0001, ADR-0007, ADR-0008
+- Local upstream-delta register: [XTDB 2.2.1 upstream documentation delta register](../reference/xtdb-upstream-deltas.md) (rows D3, D5)

@@ -5,6 +5,7 @@
 - Issue: [#4](https://github.com/just-sultanov/xfeat/issues/4) (`XF-4`).
 - Gate: Block 0 start gate; `XF-2`/`XF-3`/`XF-4` run first and block Block 1.
 - Owning revision-7 control: `R7-XTDB-01` (transaction correlation / projector: no assumption of gapless `_id`, late lower IDs excluded, `system_time` join proven or replaced by correlation ID, `observed`/`applied`/`blocked` watermarks). The `ERASE` without `domain_events` evidence also supports the `R7-GDPR-01` watermark barrier owned by later tasks.
+- Upstream-delta register: [XTDB 2.2.1 upstream documentation delta register](../reference/xtdb-upstream-deltas.md) (rows D1, D5, D9, D11).
 - DoD items covered here:
   - `X-Tx-Id` is obtained after commit and its mechanism on XTDB 2.2.1 is confirmed;
   - `xt.txs._id` ordering has no late lower IDs under concurrent commits, and `_id` is not assumed gapless;
