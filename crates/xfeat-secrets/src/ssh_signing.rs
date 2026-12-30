@@ -17,6 +17,10 @@ use crate::proxy::{PeerIdentity, TransportPeer};
 
 /// Only the `git` `SSHSIG` namespace is supported.
 pub const SSH_SIGNATURE_NAMESPACE_GIT: &str = "git";
+/// Magic prefix of every binary `SSHSIG` blob and signed preimage.
+const SSHSIG_MAGIC: &[u8] = b"SSHSIG";
+/// Extra framing bytes read past the commit and target-reference limits.
+const SIGN_REQUEST_FRAMING_SLACK: usize = 8;
 /// Magic prefix of the signing-only guest request.
 pub const SIGN_REQUEST_MAGIC: &[u8] = b"XFSIGN1\n";
 /// Magic prefix of a successful signature response.
@@ -247,13 +251,7 @@ impl BotSigningKey {
 
     /// Signs an `SSHSIG` payload in the `git` namespace.
     pub fn sign_sshsig(&self, payload: &[u8]) -> Vec<u8> {
-        let digest = Sha512::digest(payload);
-        let mut signed_data = Vec::new();
-        signed_data.extend_from_slice(b"SSHSIG");
-        ssh_string(&mut signed_data, SSH_SIGNATURE_NAMESPACE_GIT.as_bytes());
-        ssh_string(&mut signed_data, b"");
-        ssh_string(&mut signed_data, b"sha512");
-        ssh_string(&mut signed_data, &digest);
+        let signed_data = sshsig_signed_data(payload);
         let signature: Signature = self.signing.sign(&signed_data);
         let mut signature_blob = Vec::new();
         ssh_string(&mut signature_blob, b"ssh-ed25519");
@@ -261,7 +259,7 @@ impl BotSigningKey {
 
         let public_key_blob = self.public_key_blob();
         let mut output = Vec::new();
-        output.extend_from_slice(b"SSHSIG");
+        output.extend_from_slice(SSHSIG_MAGIC);
         output.extend_from_slice(&1_u32.to_be_bytes());
         ssh_string(&mut output, &public_key_blob);
         ssh_string(&mut output, SSH_SIGNATURE_NAMESPACE_GIT.as_bytes());
@@ -285,28 +283,51 @@ pub struct SignedSignature {
     pub armor: String,
 }
 
+fn sshsig_signed_data(payload: &[u8]) -> Vec<u8> {
+    let digest = Sha512::digest(payload);
+    let mut signed_data = Vec::new();
+    signed_data.extend_from_slice(SSHSIG_MAGIC);
+    ssh_string(&mut signed_data, SSH_SIGNATURE_NAMESPACE_GIT.as_bytes());
+    ssh_string(&mut signed_data, b"");
+    ssh_string(&mut signed_data, b"sha512");
+    ssh_string(&mut signed_data, &digest);
+    signed_data
+}
+
 /// Verifies an `SSHSIG` blob in the `git` namespace against a host bot public key blob.
 pub fn verify_ssh_git_signature(
     public_key_blob: &[u8],
     payload: &[u8],
     signature_blob: &[u8],
 ) -> Result<(), SshSigningError> {
-    if !signature_blob.starts_with(b"SSHSIG") {
+    let signature_wrapper = decode_sshsig_envelope(public_key_blob, signature_blob)?;
+    let signature_bytes = decode_ed25519_signature(signature_wrapper)?;
+    let verifying_bytes = decode_ed25519_public_key(public_key_blob)?;
+    let verifying = VerifyingKey::from_bytes(&verifying_bytes)
+        .map_err(|_| SshSigningError::SignatureInvalid)?;
+    let signature = Signature::from_bytes(&signature_bytes);
+    let signed_data = sshsig_signed_data(payload);
+    verifying
+        .verify_strict(&signed_data, &signature)
+        .map_err(|_| SshSigningError::SignatureInvalid)
+}
+
+fn decode_sshsig_envelope<'a>(
+    public_key_blob: &[u8],
+    signature_blob: &'a [u8],
+) -> Result<&'a [u8], SshSigningError> {
+    let Some(mut cursor) = signature_blob.strip_prefix(SSHSIG_MAGIC) else {
         return Err(SshSigningError::SignatureInvalid);
-    }
-    let mut cursor = &signature_blob[6..];
-    let version = read_u32(&mut cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
+    };
+    let version = read_u32(&mut cursor)?;
     if version != 1 {
         return Err(SshSigningError::SignatureInvalid);
     }
-    let embedded_pubkey =
-        read_ssh_string(&mut cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
-    let namespace = read_ssh_string(&mut cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
-    let _reserved = read_ssh_string(&mut cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
-    let hash_algorithm =
-        read_ssh_string(&mut cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
-    let signature_wrapper =
-        read_ssh_string(&mut cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
+    let embedded_pubkey = read_ssh_string(&mut cursor)?;
+    let namespace = read_ssh_string(&mut cursor)?;
+    let _reserved = read_ssh_string(&mut cursor)?;
+    let hash_algorithm = read_ssh_string(&mut cursor)?;
+    let signature_wrapper = read_ssh_string(&mut cursor)?;
     if !cursor.is_empty()
         || embedded_pubkey != public_key_blob
         || namespace != SSH_SIGNATURE_NAMESPACE_GIT.as_bytes()
@@ -314,39 +335,37 @@ pub fn verify_ssh_git_signature(
     {
         return Err(SshSigningError::SignatureInvalid);
     }
-    let mut sig_cursor = signature_wrapper;
-    let sig_algo =
-        read_ssh_string(&mut sig_cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
-    let sig_bytes =
-        read_ssh_string(&mut sig_cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
-    if sig_algo != b"ssh-ed25519" || !sig_cursor.is_empty() || sig_bytes.len() != 64 {
+    Ok(signature_wrapper)
+}
+
+fn decode_ed25519_signature(signature_wrapper: &[u8]) -> Result<[u8; 64], SshSigningError> {
+    let mut signature_cursor = signature_wrapper;
+    let signature_algorithm = read_ssh_string(&mut signature_cursor)?;
+    let signature_bytes = read_ssh_string(&mut signature_cursor)?;
+    if signature_algorithm != b"ssh-ed25519"
+        || !signature_cursor.is_empty()
+        || signature_bytes.len() != 64
+    {
         return Err(SshSigningError::SignatureInvalid);
     }
-    let mut verifying_bytes = [0_u8; 32];
-    let mut pub_cursor = public_key_blob;
-    let pub_algo =
-        read_ssh_string(&mut pub_cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
-    let pub_bytes =
-        read_ssh_string(&mut pub_cursor).map_err(|_| SshSigningError::SignatureInvalid)?;
-    if pub_algo != b"ssh-ed25519" || !pub_cursor.is_empty() || pub_bytes.len() != 32 {
+    let mut decoded = [0_u8; 64];
+    decoded.copy_from_slice(signature_bytes);
+    Ok(decoded)
+}
+
+fn decode_ed25519_public_key(public_key_blob: &[u8]) -> Result<[u8; 32], SshSigningError> {
+    let mut public_key_cursor = public_key_blob;
+    let public_key_algorithm = read_ssh_string(&mut public_key_cursor)?;
+    let public_key_bytes = read_ssh_string(&mut public_key_cursor)?;
+    if public_key_algorithm != b"ssh-ed25519"
+        || !public_key_cursor.is_empty()
+        || public_key_bytes.len() != 32
+    {
         return Err(SshSigningError::SignatureInvalid);
     }
-    verifying_bytes.copy_from_slice(pub_bytes);
-    let mut signature_bytes = [0_u8; 64];
-    signature_bytes.copy_from_slice(sig_bytes);
-    let verifying = VerifyingKey::from_bytes(&verifying_bytes)
-        .map_err(|_| SshSigningError::SignatureInvalid)?;
-    let signature = Signature::from_bytes(&signature_bytes);
-    let digest = Sha512::digest(payload);
-    let mut signed_data = Vec::new();
-    signed_data.extend_from_slice(b"SSHSIG");
-    ssh_string(&mut signed_data, SSH_SIGNATURE_NAMESPACE_GIT.as_bytes());
-    ssh_string(&mut signed_data, b"");
-    ssh_string(&mut signed_data, b"sha512");
-    ssh_string(&mut signed_data, &digest);
-    verifying
-        .verify_strict(&signed_data, &signature)
-        .map_err(|_| SshSigningError::SignatureInvalid)
+    let mut decoded = [0_u8; 32];
+    decoded.copy_from_slice(public_key_bytes);
+    Ok(decoded)
 }
 
 /// Guest-to-host signing request. `target_reference` is verified against the trusted binding.
@@ -372,24 +391,23 @@ pub fn parse_commit_for_signing(raw: &[u8]) -> Result<ParsedCommit, SshSigningEr
     if text.starts_with("object ") || text.starts_with("tag ") {
         return Err(SshSigningError::NotCommitObject);
     }
-    let header_end = text
-        .find("\n\n")
-        .ok_or(SshSigningError::InvalidCommit("missing header separator"))?;
+    let Some(header_end) = text.find("\n\n") else {
+        return Err(SshSigningError::InvalidCommit("missing header separator"));
+    };
     let headers = &text[..header_end];
     let mut lines = headers.split('\n');
-    let first = lines
-        .next()
-        .ok_or(SshSigningError::InvalidCommit("empty object"))?;
-    let tree = first
-        .strip_prefix("tree ")
-        .ok_or(SshSigningError::NotCommitObject)?;
+    let Some(first) = lines.next() else {
+        return Err(SshSigningError::InvalidCommit("empty object"));
+    };
+    let Some(tree) = first.strip_prefix("tree ") else {
+        return Err(SshSigningError::NotCommitObject);
+    };
     if !is_git_oid_hex(tree) {
         return Err(SshSigningError::InvalidCommit("invalid tree OID"));
     }
     let mut parents = Vec::new();
     let mut author = None;
     let mut committer = None;
-    let has_signature = false;
     for line in lines {
         if line.starts_with(' ') {
             // Continuation line (for example `gpgsig` or encoding); ignored.
@@ -415,45 +433,46 @@ pub fn parse_commit_for_signing(raw: &[u8]) -> Result<ParsedCommit, SshSigningEr
             committer = Some(parse_identity_line(value, "committer")?);
         }
     }
-    let author = author.ok_or(SshSigningError::InvalidCommit("missing author"))?;
-    let committer = committer.ok_or(SshSigningError::InvalidCommit("missing committer"))?;
+    let Some(author) = author else {
+        return Err(SshSigningError::InvalidCommit("missing author"));
+    };
+    let Some(committer) = committer else {
+        return Err(SshSigningError::InvalidCommit("missing committer"));
+    };
     Ok(ParsedCommit {
         tree: tree.to_string(),
         parents,
         author,
         committer,
-        has_signature,
+        // Any `gpgsig`/`gpgsig-` header is rejected earlier in the header loop.
+        has_signature: false,
     })
 }
 
 fn parse_identity_line(value: &str, role: &'static str) -> Result<CommitIdentity, SshSigningError> {
-    let open = value
-        .find(" <")
-        .ok_or(SshSigningError::InvalidCommit(role))?;
-    let name = &value[..open];
-    let rest = &value[open + 2..];
-    let close = rest
-        .find("> ")
-        .ok_or(SshSigningError::InvalidCommit(role))?;
-    let email = &rest[..close];
-    let tail = &rest[close + 2..];
+    let Some((name, rest)) = value.split_once(" <") else {
+        return Err(SshSigningError::InvalidCommit(role));
+    };
+    let Some((email, tail)) = rest.split_once("> ") else {
+        return Err(SshSigningError::InvalidCommit(role));
+    };
     let mut tail_parts = tail.split(' ');
-    let timestamp = tail_parts
-        .next()
-        .ok_or(SshSigningError::InvalidCommit(role))?;
-    let timezone = tail_parts
-        .next()
-        .ok_or(SshSigningError::InvalidCommit(role))?;
+    let (Some(timestamp), Some(timezone)) = (tail_parts.next(), tail_parts.next()) else {
+        return Err(SshSigningError::InvalidCommit(role));
+    };
     if tail_parts.next().is_some()
         || timestamp.is_empty()
         || !timestamp.bytes().all(|byte| byte.is_ascii_digit())
     {
         return Err(SshSigningError::InvalidCommit(role));
     }
-    if timezone.len() != 5
-        || !(timezone.starts_with('+') || timezone.starts_with('-'))
-        || !timezone[1..].bytes().all(|byte| byte.is_ascii_digit())
-    {
+    let Some(offset_digits) = timezone
+        .strip_prefix('+')
+        .or_else(|| timezone.strip_prefix('-'))
+    else {
+        return Err(SshSigningError::InvalidCommit(role));
+    };
+    if offset_digits.len() != 4 || !offset_digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(SshSigningError::InvalidCommit(role));
     }
     CommitIdentity::new(name, email).map_err(|_| SshSigningError::InvalidCommit(role))
@@ -464,6 +483,33 @@ fn is_git_oid_hex(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityRole {
+    Author,
+    Committer,
+}
+
+impl IdentityRole {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Author => "author",
+            Self::Committer => "committer",
+        }
+    }
+}
+
+fn authorize_identity(
+    role: IdentityRole,
+    allowed_identities: &[CommitIdentity],
+    identity: &CommitIdentity,
+) -> Result<(), SshSigningError> {
+    if allowed_identities.iter().any(|allowed| allowed == identity) {
+        Ok(())
+    } else {
+        Err(SshSigningError::IdentityMismatch(role.as_str()))
+    }
 }
 
 /// Host-side signing-only SSH proxy for one `(run_id, binding_id)` listener.
@@ -504,24 +550,16 @@ impl SshSigningProxy {
             return Err(SshSigningError::RequestTooLarge);
         }
         let parsed = parse_commit_for_signing(&request.raw_commit)?;
-        if !self
-            .binding
-            .policy
-            .allowed_authors
-            .iter()
-            .any(|allowed| allowed == &parsed.author)
-        {
-            return Err(SshSigningError::IdentityMismatch("author"));
-        }
-        if !self
-            .binding
-            .policy
-            .allowed_committers
-            .iter()
-            .any(|allowed| allowed == &parsed.committer)
-        {
-            return Err(SshSigningError::IdentityMismatch("committer"));
-        }
+        authorize_identity(
+            IdentityRole::Author,
+            &self.binding.policy.allowed_authors,
+            &parsed.author,
+        )?;
+        authorize_identity(
+            IdentityRole::Committer,
+            &self.binding.policy.allowed_committers,
+            &parsed.committer,
+        )?;
         if parsed.parents != self.binding.policy.expected_parents {
             return Err(SshSigningError::ParentMismatch);
         }
@@ -536,9 +574,7 @@ impl SshSigningProxy {
     ) -> Result<SignedSignature, SshSigningError> {
         let outcome = self.process_stream(stream, peer);
         if let Err(error) = &outcome {
-            let _ = stream.write_all(SIGN_ERROR_MAGIC);
-            let _ = stream.write_all(error.to_string().as_bytes());
-            let _ = stream.flush();
+            write_error_frame(stream, error);
         }
         outcome
     }
@@ -557,8 +593,17 @@ impl SshSigningProxy {
     }
 }
 
+fn write_error_frame<S: Write>(stream: &mut S, error: &SshSigningError) {
+    // Write and flush results are intentionally discarded: the original signing
+    // error is still returned, and the guest stub treats a malformed or
+    // truncated error frame as a rejection.
+    let _ = stream.write_all(SIGN_ERROR_MAGIC);
+    let _ = stream.write_all(error.to_string().as_bytes());
+    let _ = stream.flush();
+}
+
 fn read_signing_request<S: Read>(stream: &mut S) -> Result<SigningRequest, SshSigningError> {
-    let mut magic = [0_u8; 8];
+    let mut magic = [0_u8; SIGN_REQUEST_MAGIC.len()];
     stream
         .read_exact(&mut magic)
         .map_err(|_| SshSigningError::UnsupportedOperation("non-signing or SSH auth request"))?;
@@ -569,7 +614,10 @@ fn read_signing_request<S: Read>(stream: &mut S) -> Result<SigningRequest, SshSi
     }
     let mut buffer = Vec::new();
     stream
-        .take((MAX_COMMIT_OBJECT_BYTES + MAX_TARGET_REFERENCE_BYTES + 8) as u64)
+        .take(
+            (MAX_COMMIT_OBJECT_BYTES + MAX_TARGET_REFERENCE_BYTES + SIGN_REQUEST_FRAMING_SLACK)
+                as u64,
+        )
         .read_to_end(&mut buffer)?;
     if buffer.len() > MAX_COMMIT_OBJECT_BYTES + MAX_TARGET_REFERENCE_BYTES {
         return Err(SshSigningError::RequestTooLarge);
@@ -625,22 +673,22 @@ fn ssh_string(output: &mut Vec<u8>, value: &[u8]) {
     output.extend_from_slice(value);
 }
 
-fn read_u32(input: &mut &[u8]) -> Result<u32, ()> {
-    if input.len() < 4 {
-        return Err(());
-    }
-    let value = u32::from_be_bytes([input[0], input[1], input[2], input[3]]);
-    *input = &input[4..];
-    Ok(value)
+fn read_u32(input: &mut &[u8]) -> Result<u32, SshSigningError> {
+    let Some((head, rest)) = input.split_at_checked(4) else {
+        return Err(SshSigningError::SignatureInvalid);
+    };
+    let bytes = <[u8; 4]>::try_from(head).map_err(|_| SshSigningError::SignatureInvalid)?;
+    *input = rest;
+    Ok(u32::from_be_bytes(bytes))
 }
 
-fn read_ssh_string<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], ()> {
-    let length = read_u32(input)? as usize;
-    if input.len() < length {
-        return Err(());
-    }
-    let value = &input[..length];
-    *input = &input[length..];
+fn read_ssh_string<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], SshSigningError> {
+    let length =
+        usize::try_from(read_u32(input)?).map_err(|_| SshSigningError::SignatureInvalid)?;
+    let Some((value, rest)) = input.split_at_checked(length) else {
+        return Err(SshSigningError::SignatureInvalid);
+    };
+    *input = rest;
     Ok(value)
 }
 
@@ -746,9 +794,10 @@ pub fn armor_sshsig(binary: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        BotSigningKey, ChangeSetState, CommitIdentity, ParsedCommit, SIGN_REQUEST_MAGIC,
-        SigningBinding, SigningPolicy, SigningRequest, SshSigningError, SshSigningProxy,
-        parse_commit_for_signing, verify_ssh_git_signature,
+        BotSigningKey, ChangeSetState, CommitIdentity, ParsedCommit, SIGN_ERROR_MAGIC,
+        SIGN_REQUEST_MAGIC, SSHSIG_MAGIC, SigningBinding, SigningPolicy, SigningRequest,
+        SshSigningError, SshSigningProxy, parse_commit_for_signing, read_ssh_string, read_u32,
+        ssh_string, verify_ssh_git_signature,
     };
     use crate::proxy::{PeerIdentity, TransportPeer};
 
@@ -845,16 +894,53 @@ mod tests {
         let proxy = proxy()?;
         let trusted = "XFeat Bot <bot@xfeat.invalid>";
         let forged = "Eve <eve@evil.invalid>";
-        for raw in [root_commit(forged, trusted), root_commit(trusted, forged)] {
-            let request = SigningRequest {
-                target_reference: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
-                raw_commit: raw,
-            };
-            assert!(matches!(
-                proxy.sign_commit(&peer(), &request),
-                Err(SshSigningError::IdentityMismatch(_))
-            ));
-        }
+        let target_reference = "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string();
+        let forged_author = SigningRequest {
+            target_reference: target_reference.clone(),
+            raw_commit: root_commit(forged, trusted),
+        };
+        assert_eq!(
+            proxy.sign_commit(&peer(), &forged_author),
+            Err(SshSigningError::IdentityMismatch("author"))
+        );
+        let forged_committer = SigningRequest {
+            target_reference,
+            raw_commit: root_commit(trusted, forged),
+        };
+        assert_eq!(
+            proxy.sign_commit(&peer(), &forged_committer),
+            Err(SshSigningError::IdentityMismatch("committer"))
+        );
+
+        let other = CommitIdentity::new("Eve", "eve@evil.invalid")?;
+        let trusted_identity = identity()?;
+        let mut committer_rejected_binding = binding()?;
+        committer_rejected_binding.policy.allowed_authors = vec![trusted_identity.clone()];
+        committer_rejected_binding.policy.allowed_committers = vec![other.clone()];
+        let committer_rejected_proxy = SshSigningProxy::new(
+            committer_rejected_binding,
+            BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?,
+        )?;
+        let matching_author_commit = SigningRequest {
+            target_reference: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
+            raw_commit: root_commit(trusted, trusted),
+        };
+        assert_eq!(
+            committer_rejected_proxy.sign_commit(&peer(), &matching_author_commit),
+            Err(SshSigningError::IdentityMismatch("committer"))
+        );
+
+        let mut author_rejected_binding = binding()?;
+        author_rejected_binding.policy.allowed_authors = vec![other];
+        author_rejected_binding.policy.allowed_committers = vec![trusted_identity];
+        let author_rejected_proxy = SshSigningProxy::new(
+            author_rejected_binding,
+            BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?,
+        )?;
+        assert_eq!(
+            author_rejected_proxy.sign_commit(&peer(), &matching_author_commit),
+            Err(SshSigningError::IdentityMismatch("author"))
+        );
         Ok(())
     }
 
@@ -914,17 +1000,20 @@ mod tests {
     fn ssh_userauth_attempt_on_signing_stream_is_blocked() -> Result<(), Box<dyn std::error::Error>>
     {
         let proxy = proxy()?;
-        let mut auth_stream = std::io::Cursor::new(
+        let mut auth_input = std::io::Cursor::new(
             b"SSH-2.0-OpenSSH_9.6\r\n\x00\x00\x00\x1c\x05\x00\x00\x00\x00".to_vec(),
         );
-        let auth_output: Vec<u8> = Vec::new();
-        assert_eq!(
-            proxy.handle_stream(&mut auth_stream, &peer()),
-            Err(SshSigningError::UnsupportedOperation(
-                "SSH userauth and non-signing requests are blocked"
-            ))
+        let mut auth_output = Vec::new();
+        let expected_error = SshSigningError::UnsupportedOperation(
+            "SSH userauth and non-signing requests are blocked",
         );
-        assert!(auth_output.is_empty());
+        assert_eq!(
+            proxy.handle_stream(&mut Duplex::new(&mut auth_input, &mut auth_output), &peer()),
+            Err(expected_error.clone())
+        );
+        let mut expected_frame = SIGN_ERROR_MAGIC.to_vec();
+        expected_frame.extend_from_slice(expected_error.to_string().as_bytes());
+        assert_eq!(auth_output, expected_frame);
 
         // Ensure the typed request path still works.
         let mut request_bytes = Vec::new();
@@ -976,6 +1065,262 @@ mod tests {
         ))?;
         assert_eq!(parsed.author.name, "XFeat Bot");
         assert!(!parsed.has_signature);
+        Ok(())
+    }
+
+    fn sshsig_envelope(
+        embedded_public_key: &[u8],
+        namespace: &[u8],
+        hash_algorithm: &[u8],
+        signature_wrapper: &[u8],
+    ) -> Vec<u8> {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(SSHSIG_MAGIC);
+        blob.extend_from_slice(&1_u32.to_be_bytes());
+        ssh_string(&mut blob, embedded_public_key);
+        ssh_string(&mut blob, namespace);
+        ssh_string(&mut blob, b"");
+        ssh_string(&mut blob, hash_algorithm);
+        ssh_string(&mut blob, signature_wrapper);
+        blob
+    }
+
+    fn ed25519_public_key_blob(algorithm: &[u8], key_bytes: &[u8]) -> Vec<u8> {
+        let mut blob = Vec::new();
+        ssh_string(&mut blob, algorithm);
+        ssh_string(&mut blob, key_bytes);
+        blob
+    }
+
+    fn signature_wrapper_from_signed(signed_blob: &[u8]) -> Result<Vec<u8>, SshSigningError> {
+        let Some(mut cursor) = signed_blob.strip_prefix(SSHSIG_MAGIC) else {
+            return Err(SshSigningError::SignatureInvalid);
+        };
+        if read_u32(&mut cursor)? != 1 {
+            return Err(SshSigningError::SignatureInvalid);
+        }
+        let _embedded_public_key = read_ssh_string(&mut cursor)?;
+        let _namespace = read_ssh_string(&mut cursor)?;
+        let _reserved = read_ssh_string(&mut cursor)?;
+        let _hash_algorithm = read_ssh_string(&mut cursor)?;
+        let signature_wrapper = read_ssh_string(&mut cursor)?;
+        Ok(signature_wrapper.to_vec())
+    }
+
+    #[test]
+    fn malformed_sshsig_envelopes_are_rejected() -> Result<(), SshSigningError> {
+        let key = BotSigningKey::from_seed("bot@xfeat", [9_u8; 32])?;
+        let payload = b"git commit payload";
+        let signed = key.sign_git_payload(payload);
+        let public_key_blob = key.public_key_blob();
+
+        let mut wrong_version = signed.binary.clone();
+        let Some(version_last_byte) = wrong_version.get_mut(9) else {
+            panic!("signed blob is missing the version field");
+        };
+        *version_last_byte = 2;
+        assert_eq!(
+            verify_ssh_git_signature(&public_key_blob, payload, &wrong_version),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        let namespace_field = b"\x00\x00\x00\x03git";
+        let mut wrong_namespace = signed.binary.clone();
+        let Some(namespace_offset) = wrong_namespace
+            .windows(namespace_field.len())
+            .position(|window| window == namespace_field)
+        else {
+            panic!("signed blob is missing the git namespace field");
+        };
+        let namespace_value_start = namespace_offset + 4;
+        let Some(namespace_value) =
+            wrong_namespace.get_mut(namespace_value_start..namespace_value_start + 3)
+        else {
+            panic!("signed blob namespace field is truncated");
+        };
+        namespace_value.copy_from_slice(b"giz");
+        assert_eq!(
+            verify_ssh_git_signature(&public_key_blob, payload, &wrong_namespace),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        let signature_wrapper = signature_wrapper_from_signed(&signed.binary)?;
+        let mut public_key_with_trailing = public_key_blob.clone();
+        public_key_with_trailing.push(0);
+        let trailing_public_key_envelope = sshsig_envelope(
+            &public_key_with_trailing,
+            b"git",
+            b"sha512",
+            &signature_wrapper,
+        );
+        assert_eq!(
+            verify_ssh_git_signature(
+                &public_key_with_trailing,
+                payload,
+                &trailing_public_key_envelope
+            ),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        let key_bytes = key.signing.verifying_key().to_bytes();
+        let wrong_algorithm_public_key = ed25519_public_key_blob(b"ssh-rsa", &key_bytes);
+        let wrong_algorithm_envelope = sshsig_envelope(
+            &wrong_algorithm_public_key,
+            b"git",
+            b"sha512",
+            &signature_wrapper,
+        );
+        assert_eq!(
+            verify_ssh_git_signature(
+                &wrong_algorithm_public_key,
+                payload,
+                &wrong_algorithm_envelope
+            ),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        let Some(short_key_bytes) = key_bytes.get(..31) else {
+            panic!("ed25519 public key is shorter than 31 bytes");
+        };
+        let wrong_length_public_key = ed25519_public_key_blob(b"ssh-ed25519", short_key_bytes);
+        let wrong_length_envelope = sshsig_envelope(
+            &wrong_length_public_key,
+            b"git",
+            b"sha512",
+            &signature_wrapper,
+        );
+        assert_eq!(
+            verify_ssh_git_signature(&wrong_length_public_key, payload, &wrong_length_envelope),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        let other_key = BotSigningKey::from_seed("other@xfeat", [11_u8; 32])?;
+        let wrong_embedded_envelope = sshsig_envelope(
+            &other_key.public_key_blob(),
+            b"git",
+            b"sha512",
+            &signature_wrapper,
+        );
+        assert_eq!(
+            verify_ssh_git_signature(&public_key_blob, payload, &wrong_embedded_envelope),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        let wrong_hash_algorithm_envelope =
+            sshsig_envelope(&public_key_blob, b"git", b"sha256", &signature_wrapper);
+        assert_eq!(
+            verify_ssh_git_signature(&public_key_blob, payload, &wrong_hash_algorithm_envelope),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        let mut trailing_byte = signed.binary.clone();
+        trailing_byte.push(0);
+        assert_eq!(
+            verify_ssh_git_signature(&public_key_blob, payload, &trailing_byte),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        let mut truncated = signed.binary.clone();
+        let _ = truncated.pop();
+        assert_eq!(
+            verify_ssh_git_signature(&public_key_blob, payload, &truncated),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
+        assert_eq!(
+            verify_ssh_git_signature(&public_key_blob, payload, b"SSHSIG"),
+            Err(SshSigningError::SignatureInvalid)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_commit_objects_are_rejected() -> Result<(), SshSigningError> {
+        assert_eq!(
+            parse_commit_for_signing(&[0xff, 0xfe]),
+            Err(SshSigningError::InvalidCommit("not UTF-8"))
+        );
+        assert_eq!(
+            parse_commit_for_signing(b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n"),
+            Err(SshSigningError::InvalidCommit("missing header separator"))
+        );
+        assert_eq!(
+            parse_commit_for_signing(b"type commit\n\nmessage\n"),
+            Err(SshSigningError::NotCommitObject)
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
+                  committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
+                  gpgsig\n\nmessage\n"
+            ),
+            Err(SshSigningError::ExistingSignature)
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
+                  committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
+                  gpgsig-sha256 fake\n\nmessage\n"
+            ),
+            Err(SshSigningError::ExistingSignature)
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n"
+            ),
+            Err(SshSigningError::InvalidCommit("missing committer"))
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n"
+            ),
+            Err(SshSigningError::InvalidCommit("missing author"))
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
+                  author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
+                  committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n"
+            ),
+            Err(SshSigningError::InvalidCommit("duplicate author"))
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  author XFeat Bot <bot@xfeat.invalid> 1700000000 0000\n\
+                  committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n"
+            ),
+            Err(SshSigningError::InvalidCommit("author"))
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  author XFeat Bot bot@xfeat.invalid 1700000000 +0000\n\
+                  committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n"
+            ),
+            Err(SshSigningError::InvalidCommit("author"))
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  author XFeat Bot <bot@xfeat.invalid> 1700000000 +000\n\
+                  committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n"
+            ),
+            Err(SshSigningError::InvalidCommit("author"))
+        );
+        assert_eq!(
+            parse_commit_for_signing(
+                b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+                  author XFeat Bot <bot@xfeat.invalid> 1700000000 +00000\n\
+                  committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n"
+            ),
+            Err(SshSigningError::InvalidCommit("author"))
+        );
         Ok(())
     }
 }
