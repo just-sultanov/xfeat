@@ -149,6 +149,10 @@ impl XtdbClusterConnection {
         }
         config
     }
+
+    fn primary_pg_config(&self) -> tokio_postgres::Config {
+        self.pg_config(&self.primary_database)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -219,6 +223,25 @@ impl XtdbClusterConfig {
             local: Some(local),
             max_databases: Some(1),
         }
+    }
+
+    fn database_limit(&self) -> usize {
+        match self.isolation_mode {
+            IsolationMode::SharedCluster => self.max_databases.unwrap_or(usize::MAX),
+            IsolationMode::DedicatedCluster => 1,
+        }
+    }
+
+    fn kafka_settings(&self, cluster_id: &str) -> Result<&KafkaClusterSettings, XtdbError> {
+        self.kafka.as_ref().ok_or_else(|| {
+            XtdbError::Config(format!("cluster '{cluster_id}' has no Kafka/S3 settings"))
+        })
+    }
+
+    fn local_settings(&self, cluster_id: &str) -> Result<&LocalClusterSettings, XtdbError> {
+        self.local.as_ref().ok_or_else(|| {
+            XtdbError::Config(format!("cluster '{cluster_id}' has no local root settings"))
+        })
     }
 }
 
@@ -322,41 +345,74 @@ pub struct XtdbTenantRouter {
     clients: RwLock<HashMap<Uuid, XtdbClient>>,
 }
 
+fn lock_poisoned(lock_name: &str) -> XtdbError {
+    XtdbError::Config(format!("xtdb {lock_name} lock poisoned"))
+}
+
+fn validate_cluster_config(config: &XtdbClusterConfig) -> Result<(), XtdbError> {
+    if config.cluster_id.is_empty() {
+        return Err(XtdbError::Config(
+            "xtdb cluster id must not be empty".to_string(),
+        ));
+    }
+    match config.log_backend {
+        LogBackend::Kafka => {
+            if config.kafka.is_none() {
+                return Err(XtdbError::Config(format!(
+                    "cluster '{}' uses kafka log backend without Kafka/S3 settings",
+                    config.cluster_id
+                )));
+            }
+        }
+        LogBackend::Local => {
+            if config.local.is_none() {
+                return Err(XtdbError::Config(format!(
+                    "cluster '{}' uses local log backend without local root settings",
+                    config.cluster_id
+                )));
+            }
+        }
+    }
+    if config.isolation_mode == IsolationMode::DedicatedCluster
+        && config.max_databases.is_some_and(|limit| limit != 1)
+    {
+        return Err(XtdbError::Config(format!(
+            "dedicated cluster '{}' must allow exactly one database",
+            config.cluster_id
+        )));
+    }
+    Ok(())
+}
+
+fn cluster_database_usage(
+    placements: &HashMap<Uuid, OrganizationPlacement>,
+    cluster_id: &str,
+) -> usize {
+    placements
+        .values()
+        .filter(|placement| placement.cluster_id == cluster_id)
+        .count()
+}
+
+fn ensure_cluster_capacity(
+    cluster: &XtdbClusterConfig,
+    cluster_id: &str,
+    placements: &HashMap<Uuid, OrganizationPlacement>,
+) -> Result<(), XtdbError> {
+    let limit = cluster.database_limit();
+    if cluster_database_usage(placements, cluster_id) >= limit {
+        return Err(XtdbError::Config(format!(
+            "xtdb cluster '{cluster_id}' is at its database limit ({limit})"
+        )));
+    }
+    Ok(())
+}
+
 impl XtdbTenantRouter {
     pub fn new(clusters: Vec<XtdbClusterConfig>) -> Result<Self, XtdbError> {
         let mut map = HashMap::new();
         for config in clusters {
-            if config.cluster_id.is_empty() {
-                return Err(XtdbError::Config(
-                    "xtdb cluster id must not be empty".to_string(),
-                ));
-            }
-            match config.log_backend {
-                LogBackend::Kafka => {
-                    if config.kafka.is_none() {
-                        return Err(XtdbError::Config(format!(
-                            "cluster '{}' uses kafka log backend without Kafka/S3 settings",
-                            config.cluster_id
-                        )));
-                    }
-                }
-                LogBackend::Local => {
-                    if config.local.is_none() {
-                        return Err(XtdbError::Config(format!(
-                            "cluster '{}' uses local log backend without local root settings",
-                            config.cluster_id
-                        )));
-                    }
-                }
-            }
-            if config.isolation_mode == IsolationMode::DedicatedCluster
-                && config.max_databases.is_some_and(|limit| limit != 1)
-            {
-                return Err(XtdbError::Config(format!(
-                    "dedicated cluster '{}' must allow exactly one database",
-                    config.cluster_id
-                )));
-            }
+            validate_cluster_config(&config)?;
             if map
                 .insert(config.cluster_id.clone(), ClusterRuntime { config })
                 .is_some()
@@ -396,7 +452,7 @@ impl XtdbTenantRouter {
         let mut placements = self
             .placements
             .write()
-            .map_err(|_| XtdbError::Config("xtdb placement lock poisoned".to_string()))?;
+            .map_err(|_| lock_poisoned("placement"))?;
         if let Some(existing) = placements.get(&organization_id) {
             if existing.cluster_id == cluster_id && existing.database_name == database_name {
                 return Ok(existing.clone());
@@ -406,19 +462,7 @@ impl XtdbTenantRouter {
                 existing.cluster_id
             )));
         }
-        let limit = match cluster.isolation_mode {
-            IsolationMode::SharedCluster => cluster.max_databases.unwrap_or(usize::MAX),
-            IsolationMode::DedicatedCluster => 1,
-        };
-        let used = placements
-            .values()
-            .filter(|placement| placement.cluster_id == cluster_id)
-            .count();
-        if used >= limit {
-            return Err(XtdbError::Config(format!(
-                "xtdb cluster '{cluster_id}' is at its database limit ({limit})"
-            )));
-        }
+        ensure_cluster_capacity(cluster, cluster_id, &placements)?;
         let placement = OrganizationPlacement {
             organization_id,
             cluster_id: cluster_id.to_string(),
@@ -431,7 +475,7 @@ impl XtdbTenantRouter {
     pub fn placement(&self, organization_id: Uuid) -> Result<OrganizationPlacement, XtdbError> {
         self.placements
             .read()
-            .map_err(|_| XtdbError::Config("xtdb placement lock poisoned".to_string()))?
+            .map_err(|_| lock_poisoned("placement"))?
             .get(&organization_id)
             .cloned()
             .ok_or_else(|| {
@@ -450,9 +494,7 @@ impl XtdbTenantRouter {
         let database_name = organization_database_name(organization_id);
         let config = match cluster.log_backend {
             LogBackend::Kafka => {
-                let kafka = cluster.kafka.as_ref().ok_or_else(|| {
-                    XtdbError::Config(format!("cluster '{cluster_id}' has no Kafka/S3 settings"))
-                })?;
+                let kafka = cluster.kafka_settings(cluster_id)?;
                 SecondaryDatabaseConfig::KafkaS3(KafkaS3Config {
                     cluster_alias: kafka.cluster_alias.clone(),
                     topic: organization_kafka_topic(organization_id),
@@ -467,9 +509,7 @@ impl XtdbTenantRouter {
                 })
             }
             LogBackend::Local => {
-                let local = cluster.local.as_ref().ok_or_else(|| {
-                    XtdbError::Config(format!("cluster '{cluster_id}' has no local root settings"))
-                })?;
+                let local = cluster.local_settings(cluster_id)?;
                 SecondaryDatabaseConfig::Local(LocalConfig {
                     log_path: organization_local_log_path(&local.root_path, organization_id),
                     storage_path: organization_local_storage_path(
@@ -487,7 +527,7 @@ impl XtdbTenantRouter {
         if let Some(client) = self
             .clients
             .read()
-            .map_err(|_| XtdbError::Config("xtdb client cache lock poisoned".to_string()))?
+            .map_err(|_| lock_poisoned("client cache"))?
             .get(&organization_id)
         {
             return Ok(client.clone());
@@ -502,7 +542,7 @@ impl XtdbTenantRouter {
         let mut clients = self
             .clients
             .write()
-            .map_err(|_| XtdbError::Config("xtdb client cache lock poisoned".to_string()))?;
+            .map_err(|_| lock_poisoned("client cache"))?;
         Ok(clients.entry(organization_id).or_insert(client).clone())
     }
 
@@ -517,24 +557,11 @@ impl XtdbTenantRouter {
         let placements = self
             .placements
             .read()
-            .map_err(|_| XtdbError::Config("xtdb placement lock poisoned".to_string()))?;
+            .map_err(|_| lock_poisoned("placement"))?;
         if placements.contains_key(&organization_id) {
             return Ok(());
         }
-        let limit = match cluster.isolation_mode {
-            IsolationMode::SharedCluster => cluster.max_databases.unwrap_or(usize::MAX),
-            IsolationMode::DedicatedCluster => 1,
-        };
-        let used = placements
-            .values()
-            .filter(|placement| placement.cluster_id == cluster_id)
-            .count();
-        if used >= limit {
-            return Err(XtdbError::Config(format!(
-                "xtdb cluster '{cluster_id}' is at its database limit ({limit})"
-            )));
-        }
-        Ok(())
+        ensure_cluster_capacity(cluster, cluster_id, &placements)
     }
 
     /// Verifies the canonical organization database name, S3 prefix, Kafka
@@ -578,9 +605,7 @@ impl XtdbTenantRouter {
         self.verify_organization_storage_prefix(organization_id, cluster_id)?;
         match cluster.log_backend {
             LogBackend::Kafka => {
-                let kafka = cluster.kafka.as_ref().ok_or_else(|| {
-                    XtdbError::Config(format!("cluster '{cluster_id}' has no Kafka/S3 settings"))
-                })?;
+                let kafka = cluster.kafka_settings(cluster_id)?;
                 let (s3_endpoint, kafka_servers) =
                     validate_kafka_preflight_settings(cluster_id, kafka)?;
                 check_endpoint_reachable("S3", &s3_endpoint).await?;
@@ -589,9 +614,7 @@ impl XtdbTenantRouter {
                 }
             }
             LogBackend::Local => {
-                let local = cluster.local.as_ref().ok_or_else(|| {
-                    XtdbError::Config(format!("cluster '{cluster_id}' has no local root settings"))
-                })?;
+                let local = cluster.local_settings(cluster_id)?;
                 validate_local_root(&local.root_path).map_err(|reason| {
                     XtdbError::Config(format!("cluster '{cluster_id}': {reason}"))
                 })?;
@@ -622,9 +645,7 @@ impl XtdbTenantRouter {
         let cluster = self.cluster(cluster_id)?;
         let (database_name, secondary) = self.database_config_for(organization_id, cluster_id)?;
         let attach_sql = secondary.attach_database_sql(&database_name);
-        let admin_config = cluster
-            .connection
-            .pg_config(&cluster.connection.primary_database);
+        let admin_config = cluster.connection.primary_pg_config();
         let admin = connect_raw(&admin_config).await?;
 
         let attach = match attach_database_with_retry(&admin, &attach_sql).await {
@@ -659,27 +680,15 @@ impl XtdbTenantRouter {
             });
         }
 
-        if !initialization_sql.is_empty() {
-            let organization_config = cluster.connection.pg_config(&database_name);
-            let organization_admin = match connect_raw(&organization_config).await {
-                Ok(client) => client,
-                Err(error) => {
-                    let rollback = rollback_detach(&admin, &database_name).await;
-                    return Err(XtdbError::Provisioning(format!(
-                        "connecting to {database_name} for initialization failed: {error}; {rollback}"
-                    )));
-                }
-            };
-            for statement in initialization_sql {
-                if let Err(error) = organization_admin.batch_execute(statement).await {
-                    drop(organization_admin);
-                    let rollback = rollback_detach(&admin, &database_name).await;
-                    return Err(XtdbError::Provisioning(format!(
-                        "initialization of {database_name} failed: {error}; {rollback}"
-                    )));
-                }
-            }
-            drop(organization_admin);
+        if let Err(reason) = initialize_organization_database(
+            &cluster.connection,
+            &database_name,
+            initialization_sql,
+        )
+        .await
+        {
+            let rollback = rollback_detach(&admin, &database_name).await;
+            return Err(XtdbError::Provisioning(format!("{reason}; {rollback}")));
         }
         drop(admin);
         self.register_organization(organization_id, cluster_id, &database_name)?;
@@ -698,18 +707,16 @@ impl XtdbTenantRouter {
     ) -> Result<(), XtdbError> {
         let placement = self.placement(organization_id)?;
         let cluster = self.cluster(&placement.cluster_id)?;
-        let admin_config = cluster
-            .connection
-            .pg_config(&cluster.connection.primary_database);
+        let admin_config = cluster.connection.primary_pg_config();
         let admin = connect_raw(&admin_config).await?;
         detach_and_confirm(&admin, &placement.database_name).await?;
         self.placements
             .write()
-            .map_err(|_| XtdbError::Config("xtdb placement lock poisoned".to_string()))?
+            .map_err(|_| lock_poisoned("placement"))?
             .remove(&organization_id);
         self.clients
             .write()
-            .map_err(|_| XtdbError::Config("xtdb client cache lock poisoned".to_string()))?
+            .map_err(|_| lock_poisoned("client cache"))?
             .remove(&organization_id);
         Ok(())
     }
@@ -735,11 +742,11 @@ async fn attach_database_with_retry(
 }
 
 fn is_failed_attach_open(error: &tokio_postgres::Error) -> bool {
-    let message = error
-        .as_db_error()
-        .map(|db_error| db_error.message().to_string())
-        .unwrap_or_else(|| error.to_string());
-    is_fatal_failed_open_code(xtdb_error_code(error).as_deref(), &message)
+    let Some(database_error) = error.as_db_error() else {
+        return false;
+    };
+    let code = xtdb_error_code(error);
+    is_fatal_failed_open_code(code.as_deref(), database_error.message())
 }
 
 fn is_fatal_failed_open_code(code: Option<&str>, message: &str) -> bool {
@@ -819,6 +826,28 @@ async fn connect_raw(config: &tokio_postgres::Config) -> Result<tokio_postgres::
         let _ = connection.await;
     });
     Ok(client)
+}
+
+async fn initialize_organization_database(
+    connection: &XtdbClusterConnection,
+    database_name: &str,
+    initialization_sql: &[String],
+) -> Result<(), String> {
+    if initialization_sql.is_empty() {
+        return Ok(());
+    }
+    let organization_config = connection.pg_config(database_name);
+    let organization_admin = connect_raw(&organization_config).await.map_err(|error| {
+        format!("connecting to {database_name} for initialization failed: {error}")
+    })?;
+    for statement in initialization_sql {
+        if let Err(error) = organization_admin.batch_execute(statement).await {
+            drop(organization_admin);
+            return Err(format!("initialization of {database_name} failed: {error}"));
+        }
+    }
+    drop(organization_admin);
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1088,7 +1117,7 @@ async fn check_endpoint_reachable(kind: &str, endpoint: &HostPort) -> Result<(),
 async fn check_primary_pgwire_reachable(
     connection: &XtdbClusterConnection,
 ) -> Result<(), XtdbError> {
-    let config = connection.pg_config(&connection.primary_database);
+    let config = connection.primary_pg_config();
     let label = format!(
         "primary XTDB pgwire {}:{} database '{}'",
         connection.host, connection.port, connection.primary_database
@@ -1128,6 +1157,108 @@ async fn check_primary_pgwire_reachable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn kafka_cluster_config(cluster_id: &str) -> XtdbClusterConfig {
+        XtdbClusterConfig::shared_kafka(
+            cluster_id,
+            XtdbClusterConnection::new("127.0.0.1", 5432, "xtdb"),
+            KafkaClusterSettings {
+                cluster_alias: "kafkaCluster".to_string(),
+                remote_alias: "s3Remote".to_string(),
+                bucket: "xfeat-xtdb".to_string(),
+                endpoint: "http://seaweedfs:8333".to_string(),
+                region: "us-east-1".to_string(),
+                path_style_access_enabled: true,
+                auto_create_topic: true,
+                preflight_s3_endpoint: None,
+                preflight_kafka_bootstrap_servers: None,
+            },
+            10,
+        )
+    }
+
+    fn pg_error_response(sqlstate: &str, message: &str, detail: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for (field, value) in [
+            (b'S', "ERROR"),
+            (b'V', "ERROR"),
+            (b'C', sqlstate),
+            (b'M', message),
+            (b'D', detail),
+        ] {
+            payload.push(field);
+            payload.extend_from_slice(value.as_bytes());
+            payload.push(0);
+        }
+        payload.push(0);
+        let Ok(length) = u32::try_from(payload.len() + 4) else {
+            panic!("postgres error payload must fit in u32");
+        };
+        let mut response = Vec::with_capacity(5 + payload.len());
+        response.push(b'E');
+        response.extend_from_slice(&length.to_be_bytes());
+        response.extend_from_slice(&payload);
+        response
+    }
+
+    async fn database_error_from_mock_server(
+        sqlstate: &str,
+        message: &str,
+        detail: &str,
+    ) -> std::io::Result<tokio_postgres::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let response = pg_error_response(sqlstate, message, detail);
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut length_bytes = [0_u8; 4];
+            stream.read_exact(&mut length_bytes).await?;
+            let Ok(startup_length) = usize::try_from(u32::from_be_bytes(length_bytes)) else {
+                return Err(std::io::Error::other(
+                    "startup message length must fit in usize",
+                ));
+            };
+            let Some(startup_payload_length) = startup_length.checked_sub(4) else {
+                return Err(std::io::Error::other(
+                    "startup message length must include its header",
+                ));
+            };
+            let mut startup_payload = vec![0_u8; startup_payload_length];
+            stream.read_exact(&mut startup_payload).await?;
+            stream.write_all(&response).await?;
+            stream.shutdown().await
+        });
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host("127.0.0.1")
+            .port(address.port())
+            .user("xtdb")
+            .dbname("xtdb");
+        let error = match config.connect(NoTls).await {
+            Ok(_) => {
+                let _ = server.await;
+                return Err(std::io::Error::other(
+                    "mock server must reject startup with a db error",
+                ));
+            }
+            Err(error) => error,
+        };
+        match server.await {
+            Ok(result) => result?,
+            Err(error) => {
+                return Err(std::io::Error::other(format!(
+                    "mock server task failed: {error}"
+                )));
+            }
+        }
+        if error.as_db_error().is_none() {
+            return Err(std::io::Error::other("mock server must produce a db error"));
+        }
+        Ok(error)
+    }
 
     #[test]
     fn cluster_connection_debug_redacts_password() {
@@ -1447,5 +1578,337 @@ mod tests {
             panic!("missing Kafka preflight endpoint must fail preflight");
         };
         assert!(matches!(error, XtdbError::Config(_)));
+    }
+
+    #[test]
+    fn capacity_limits_and_existing_placements_are_preserved() {
+        let Ok(organization_a) = Uuid::parse_str("0193f1a0-0000-7000-8000-000000000101") else {
+            panic!("test uuid must parse");
+        };
+        let Ok(organization_b) = Uuid::parse_str("0193f1a0-0000-7000-8000-000000000102") else {
+            panic!("test uuid must parse");
+        };
+        let database_a = organization_database_name(organization_a);
+        let database_b = organization_database_name(organization_b);
+        let mut shared = kafka_cluster_config("shared-capacity");
+        shared.max_databases = Some(1);
+        assert_eq!(shared.database_limit(), 1);
+        shared.max_databases = None;
+        assert_eq!(shared.database_limit(), usize::MAX);
+        shared.max_databases = Some(1);
+        let dedicated = XtdbClusterConfig::dedicated_local(
+            "dedicated-capacity",
+            XtdbClusterConnection::new("127.0.0.1", 5432, "xtdb"),
+            LocalClusterSettings {
+                root_path: "/var/lib/xtdb".to_string(),
+            },
+        );
+        assert_eq!(dedicated.database_limit(), 1);
+
+        let Ok(router) = XtdbTenantRouter::new(vec![shared, dedicated]) else {
+            panic!("router config must be valid");
+        };
+        let Ok(placement) =
+            router.register_organization(organization_a, "shared-capacity", &database_a)
+        else {
+            panic!("first placement must fit capacity");
+        };
+        let Ok(repeated) =
+            router.register_organization(organization_a, "shared-capacity", &database_a)
+        else {
+            panic!("existing placement must remain idempotent at capacity");
+        };
+        assert_eq!(repeated, placement);
+        assert!(
+            router
+                .preflight_capacity(organization_a, "shared-capacity")
+                .is_ok()
+        );
+
+        let Err(error) =
+            router.register_organization(organization_b, "shared-capacity", &database_b)
+        else {
+            panic!("second organization must exceed shared capacity");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(
+            reason,
+            "xtdb cluster 'shared-capacity' is at its database limit (1)"
+        );
+
+        let Err(preflight_error) = router.preflight_capacity(organization_b, "shared-capacity")
+        else {
+            panic!("preflight must reject over-capacity placement");
+        };
+        let XtdbError::Config(preflight_reason) = preflight_error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(preflight_reason, reason);
+
+        assert!(
+            router
+                .register_organization(organization_b, "dedicated-capacity", &database_b)
+                .is_ok()
+        );
+        assert!(
+            router
+                .preflight_capacity(organization_a, "dedicated-capacity")
+                .is_ok()
+        );
+        let Err(error) =
+            router.register_organization(organization_a, "dedicated-capacity", &database_a)
+        else {
+            panic!("existing placement on another cluster must be rejected");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(
+            reason,
+            format!("organization {organization_a} is already placed on cluster 'shared-capacity'")
+        );
+    }
+
+    #[test]
+    fn lock_poison_errors_preserve_messages() {
+        let XtdbError::Config(placement_message) = lock_poisoned("placement") else {
+            panic!("expected Config error");
+        };
+        assert_eq!(placement_message, "xtdb placement lock poisoned");
+
+        let XtdbError::Config(client_cache_message) = lock_poisoned("client cache") else {
+            panic!("expected Config error");
+        };
+        assert_eq!(client_cache_message, "xtdb client cache lock poisoned");
+    }
+
+    #[tokio::test]
+    async fn poisoned_router_locks_surface_call_site_errors() {
+        let Ok(organization_id) = Uuid::parse_str("0193f1a0-0000-7000-8000-000000000103") else {
+            panic!("test uuid must parse");
+        };
+        let Ok(router) = XtdbTenantRouter::new(vec![kafka_cluster_config("shared-poison")]) else {
+            panic!("router config must be valid");
+        };
+
+        let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Ok(_placement_guard) = router.placements.write() else {
+                panic!("placements lock must be writable before poisoning");
+            };
+            panic!("poison placements lock");
+        }));
+        assert!(poison_result.is_err());
+
+        let Err(error) = router.placement(organization_id) else {
+            panic!("poisoned placement lock must reject placement lookup");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(reason, "xtdb placement lock poisoned");
+
+        let Err(error) = router.detach_organization_database(organization_id).await else {
+            panic!("poisoned placement lock must reject detach");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(reason, "xtdb placement lock poisoned");
+
+        let Err(error) = router.register_organization(
+            organization_id,
+            "shared-poison",
+            &organization_database_name(organization_id),
+        ) else {
+            panic!("poisoned placement lock must reject registration");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(reason, "xtdb placement lock poisoned");
+
+        let Err(error) = router.preflight_capacity(organization_id, "shared-poison") else {
+            panic!("poisoned placement lock must reject capacity preflight");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(reason, "xtdb placement lock poisoned");
+
+        let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Ok(_client_guard) = router.clients.write() else {
+                panic!("clients lock must be writable before poisoning");
+            };
+            panic!("poison clients lock");
+        }));
+        assert!(poison_result.is_err());
+
+        let Err(error) = router.client_for(organization_id).await else {
+            panic!("poisoned client cache lock must reject client lookup");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(reason, "xtdb client cache lock poisoned");
+    }
+
+    #[test]
+    fn validate_cluster_config_preserves_check_order() {
+        let mut empty_id = kafka_cluster_config("");
+        empty_id.kafka = None;
+        let Err(error) = validate_cluster_config(&empty_id) else {
+            panic!("empty cluster id must fail validation");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(reason, "xtdb cluster id must not be empty");
+
+        let mut missing_kafka = kafka_cluster_config("missing-kafka");
+        missing_kafka.kafka = None;
+        missing_kafka.isolation_mode = IsolationMode::DedicatedCluster;
+        missing_kafka.max_databases = Some(2);
+        let Err(error) = validate_cluster_config(&missing_kafka) else {
+            panic!("missing Kafka settings must fail validation");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(
+            reason,
+            "cluster 'missing-kafka' uses kafka log backend without Kafka/S3 settings"
+        );
+
+        let mut missing_local = XtdbClusterConfig::dedicated_local(
+            "missing-local",
+            XtdbClusterConnection::new("127.0.0.1", 5432, "xtdb"),
+            LocalClusterSettings {
+                root_path: "/var/lib/xtdb".to_string(),
+            },
+        );
+        missing_local.local = None;
+        missing_local.max_databases = Some(2);
+        let Err(error) = validate_cluster_config(&missing_local) else {
+            panic!("missing local settings must fail validation");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(
+            reason,
+            "cluster 'missing-local' uses local log backend without local root settings"
+        );
+
+        let mut bad_dedicated_limit = XtdbClusterConfig::dedicated_local(
+            "dedicated-two",
+            XtdbClusterConnection::new("127.0.0.1", 5432, "xtdb"),
+            LocalClusterSettings {
+                root_path: "/var/lib/xtdb".to_string(),
+            },
+        );
+        bad_dedicated_limit.max_databases = Some(2);
+        let Err(error) = validate_cluster_config(&bad_dedicated_limit) else {
+            panic!("dedicated cluster with two databases must fail validation");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(
+            reason,
+            "dedicated cluster 'dedicated-two' must allow exactly one database"
+        );
+
+        let valid = kafka_cluster_config("valid-kafka");
+        assert!(validate_cluster_config(&valid).is_ok());
+    }
+
+    #[test]
+    fn router_new_validates_each_config_before_duplicate_insert() {
+        let first = kafka_cluster_config("duplicate");
+        let mut second_invalid_duplicate = kafka_cluster_config("duplicate");
+        second_invalid_duplicate.kafka = None;
+        let Err(error) = XtdbTenantRouter::new(vec![first, second_invalid_duplicate]) else {
+            panic!("duplicate cluster with invalid settings must fail");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(
+            reason,
+            "cluster 'duplicate' uses kafka log backend without Kafka/S3 settings"
+        );
+
+        let first = kafka_cluster_config("duplicate");
+        let second_valid_duplicate = kafka_cluster_config("duplicate");
+        let mut later_invalid = kafka_cluster_config("later");
+        later_invalid.kafka = None;
+        let Err(error) = XtdbTenantRouter::new(vec![first, second_valid_duplicate, later_invalid])
+        else {
+            panic!("duplicate valid cluster ids must fail before later configs validate");
+        };
+        let XtdbError::Config(reason) = error else {
+            panic!("expected Config error");
+        };
+        assert_eq!(reason, "duplicate xtdb cluster id registered");
+    }
+
+    #[tokio::test]
+    async fn failed_attach_open_rejects_non_unknown_error_code() {
+        let Ok(error) = database_error_from_mock_server(
+            "XX000",
+            "Failed to open database organization_x",
+            r#"{"code":"xtdb/db-exists"}"#,
+        )
+        .await
+        else {
+            panic!("mock server must produce a db error");
+        };
+        assert!(!is_failed_attach_open(&error));
+
+        let Ok(error) = database_error_from_mock_server(
+            "XX000",
+            "Failed to open database organization_x",
+            r#"{"code":"xtdb.error/unknown"}"#,
+        )
+        .await
+        else {
+            panic!("mock server must produce a db error");
+        };
+        assert!(is_failed_attach_open(&error));
+    }
+
+    #[tokio::test]
+    async fn failed_attach_open_rejects_non_database_errors() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            panic!("closed-port listener must bind");
+        };
+        let Ok(address) = listener.local_addr() else {
+            panic!("listener must have a local address");
+        };
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return Err(std::io::Error::other("listener must accept one connection"));
+            };
+            drop(stream);
+            Ok(())
+        });
+        let mut config = tokio_postgres::Config::new();
+        config
+            .host("127.0.0.1")
+            .port(address.port())
+            .user("xtdb")
+            .dbname("xtdb");
+        let Err(error) = config.connect(NoTls).await else {
+            panic!("closed local port must fail to connect");
+        };
+        assert!(error.as_db_error().is_none());
+        assert!(!is_failed_attach_open(&error));
+        match server.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("mock listener must finish cleanly: {error}"),
+            Err(error) => panic!("mock listener task failed: {error}"),
+        }
     }
 }
