@@ -101,6 +101,31 @@ wait_pg() {
   return 1
 }
 
+# D7: `/healthz/ready` alone is not a startup gate for the Kafka/S3 primary
+# (it did not respond on an empty primary Kafka database while pgwire and the
+# node were healthy). Wait for the node startup log and the pgwire port.
+wait_xtdb_node() {
+  local name="$1"
+  local port="$2"
+  local attempt=0
+  while [ "$attempt" -lt 90 ]; do
+    attempt=$((attempt + 1))
+    local logs
+    logs="$(docker logs "$name" 2>&1 || true)"
+    case "$logs" in
+      *'Node started'*)
+        if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+          return 0
+        fi
+        ;;
+    esac
+    sleep 1
+  done
+  echo "spike:xf9:test: $name did not start its XTDB node and open pgwire port $port" >&2
+  docker logs "$name" >&2 || true
+  return 1
+}
+
 cleanup
 trap cleanup EXIT
 
@@ -199,7 +224,7 @@ docker run -d --name "$xtdb_container" --network "$network" --network-alias xtdb
   -e AWS_REGION=us-east-1 \
   -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
   "$xtdb_image" -f /config/config.yaml >/dev/null
-wait_ready "$xtdb_container" 'http://127.0.0.1:18081/healthz/ready'
+wait_xtdb_node "$xtdb_container" 15436
 
 export XFEAT_STORE_SPIKE_S3_DATA_URL='http://127.0.0.1:18333'
 export XFEAT_STORE_SPIKE_S3_WORM_URL='http://127.0.0.1:28333'

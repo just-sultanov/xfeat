@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use xfeat_xtdb::{
     KafkaS3Config, LocalConfig, SecondaryDatabaseConfig, organization_database_name,
-    organization_storage_prefix,
+    organization_kafka_replica_topic, organization_kafka_topic, organization_local_log_path,
+    organization_local_storage_path, organization_storage_prefix,
 };
 
 type TestError = Box<dyn Error + Send + Sync>;
@@ -115,8 +116,8 @@ fn is_assert_conflict(error: &tokio_postgres::Error) -> bool {
 fn kafka_secondary_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     SecondaryDatabaseConfig::KafkaS3(KafkaS3Config {
         cluster_alias: "kafkaCluster".to_string(),
-        topic: format!("xtdb-spike-xf3-{organization_id}"),
-        replica_topic: format!("xtdb-spike-xf3-{organization_id}-replica"),
+        topic: organization_kafka_topic(organization_id),
+        replica_topic: organization_kafka_replica_topic(organization_id),
         auto_create_topic: true,
         bucket: "xfeat-xtdb".to_string(),
         prefix: organization_storage_prefix(organization_id),
@@ -149,8 +150,8 @@ async fn attach_local_organization_database(
     let organization_id = Uuid::now_v7();
     let database_name = organization_database_name(organization_id);
     let config = SecondaryDatabaseConfig::Local(LocalConfig {
-        log_path: format!("/var/lib/xtdb/{database_name}/log"),
-        storage_path: format!("/var/lib/xtdb/{database_name}/storage"),
+        log_path: organization_local_log_path("/var/lib/xtdb", organization_id),
+        storage_path: organization_local_storage_path("/var/lib/xtdb", organization_id),
     });
     admin
         .batch_execute(&config.attach_database_sql(&database_name))
@@ -398,9 +399,11 @@ async fn run_idempotent_request(
     request: &IdempotencyRequest,
 ) -> Result<IdempotencyOutcome, TestError> {
     let entity_id = Uuid::now_v7();
+    let request_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
     let sql = format!(
         concat!(
-            "BEGIN READ WRITE; ",
+            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); ",
             "ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; ",
             "INSERT INTO idempotency_records RECORDS {{ ",
             "_id: {}, organization_id: UUID '{}', principal_id: {}, method: 'POST', path: '/v1/tasks', ",
@@ -408,6 +411,8 @@ async fn run_idempotent_request(
             "response_status: 201::BIGINT, response_body: {}, expires_at: TIMESTAMP '{}' ",
             "}}; COMMIT;"
         ),
+        request_id,
+        batch_id,
         sql_literal(&request.key),
         sql_literal(&request.key),
         request.organization_id,
@@ -836,9 +841,11 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
     );
 
     let new_body = format!("{{\"reused\":true,\"id\":\"{organization_id}\"}}");
+    let request_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
     client
         .batch_execute(&format!(
-            "BEGIN READ WRITE; ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-new', result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
+            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{request_id}', event_batch_id: '{batch_id}' }}); ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-new', result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
             sql_literal(&erased_key),
             sql_literal(&erased_key),
             Uuid::now_v7(),
@@ -1023,14 +1030,18 @@ async fn commit_edge_with_cas(
     edge: Edge,
     expected_version: i64,
 ) -> Result<(), EdgeError> {
+    let request_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
     let sql = format!(
         concat!(
-            "BEGIN READ WRITE; ",
+            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); ",
             "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}), 'dag version conflict'; ",
             "INSERT INTO task_dependencies RECORDS {{ _id: {}, organization_id: UUID '{}', project_id: UUID '{}', task_id: UUID '{}', blocked_by_task_id: UUID '{}' }}; ",
             "UPDATE dag_versions SET version = version + 1 WHERE _id = {}; ",
             "COMMIT;"
         ),
+        request_id,
+        batch_id,
         sql_literal(scope_id),
         expected_version,
         sql_literal(&edge.id()),
@@ -1679,9 +1690,11 @@ async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
     // Reuse the erased idempotency key after ERASE.
     let new_hash = "sha256:erase-reused";
     let new_body = "{\"reused\":true}";
+    let request_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
     client
         .batch_execute(&format!(
-            "BEGIN READ WRITE; ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: {}, result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
+            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{request_id}', event_batch_id: '{batch_id}' }}); ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: {}, result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
             sql_literal(&idem_key),
             sql_literal(&idem_key),
             sql_literal(new_hash),
@@ -2938,11 +2951,11 @@ async fn wait_recovery_failure(timeout: Duration) -> Result<String, TestError> {
 fn recovery_kafka_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     SecondaryDatabaseConfig::KafkaS3(KafkaS3Config {
         cluster_alias: "kafkaCluster".to_string(),
-        topic: format!("xtdb-spike-recovery-{organization_id}"),
-        replica_topic: format!("xtdb-spike-recovery-{organization_id}-replica"),
+        topic: organization_kafka_topic(organization_id),
+        replica_topic: organization_kafka_replica_topic(organization_id),
         auto_create_topic: true,
         bucket: "xfeat-xtdb".to_string(),
-        prefix: format!("spike/recovery/{organization_id}"),
+        prefix: organization_storage_prefix(organization_id),
         remote_alias: "s3Remote".to_string(),
         endpoint: "http://seaweedfs:8333".to_string(),
         region: "us-east-1".to_string(),
@@ -2950,10 +2963,10 @@ fn recovery_kafka_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     })
 }
 
-fn recovery_local_config() -> SecondaryDatabaseConfig {
+fn recovery_local_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     SecondaryDatabaseConfig::Local(LocalConfig {
-        log_path: "/var/lib/xtdb/recovery/organization_b_log".to_string(),
-        storage_path: "/var/lib/xtdb/recovery/organization_b_storage".to_string(),
+        log_path: organization_local_log_path("/var/lib/xtdb", organization_id),
+        storage_path: organization_local_storage_path("/var/lib/xtdb", organization_id),
     })
 }
 
@@ -2981,7 +2994,7 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     let port = recovery_port();
     let organization_a_id = Uuid::now_v7();
     let organization_a_database = organization_database_name(organization_a_id);
-    let organization_a_prefix = format!("spike/recovery/{organization_a_id}");
+    let organization_a_prefix = organization_storage_prefix(organization_a_id);
     let organization_b_id = Uuid::now_v7();
     let organization_b_database = organization_database_name(organization_b_id);
 
@@ -2995,7 +3008,9 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
         .batch_execute(&organization_a_config.attach_database_sql(&organization_a_database))
         .await?;
     admin
-        .batch_execute(&recovery_local_config().attach_database_sql(&organization_b_database))
+        .batch_execute(
+            &recovery_local_config(organization_b_id).attach_database_sql(&organization_b_database),
+        )
         .await?;
 
     let client_a = connect(port, &organization_a_database).await?;
@@ -3034,9 +3049,11 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     tokio::time::sleep(Duration::from_secs(4)).await;
 
     remove_recovery_container();
-    recovery_volume_operation(
-        "rm -rf /data/recovery/organization_b_log.backup && cp -a /data/recovery/organization_b_log /data/recovery/organization_b_log.backup && rm -rf /data/recovery/organization_b_log",
-    )?;
+    let organization_b_log_path = organization_local_log_path("/data", organization_b_id);
+    let organization_b_log_backup = format!("{organization_b_log_path}.backup");
+    recovery_volume_operation(&format!(
+        "rm -rf {organization_b_log_backup} && cp -a {organization_b_log_path} {organization_b_log_backup} && rm -rf {organization_b_log_path}"
+    ))?;
     eprintln!("XF-4 recovery phase: organization_b log backed up and removed");
 
     start_recovery_node(None)?;
@@ -3087,9 +3104,9 @@ async fn skip_dbs_runbook_recovers_organization_b_log_failure() -> TestResult {
     drop(admin);
     remove_recovery_container();
 
-    recovery_volume_operation(
-        "rm -rf /data/recovery/organization_b_log && mv /data/recovery/organization_b_log.backup /data/recovery/organization_b_log",
-    )?;
+    recovery_volume_operation(&format!(
+        "rm -rf {organization_b_log_path} && mv {organization_b_log_backup} {organization_b_log_path}"
+    ))?;
     eprintln!("XF-4 recovery phase: organization_b log restored");
     start_recovery_node(None)?;
     wait_recovery_ready(Duration::from_secs(45)).await?;

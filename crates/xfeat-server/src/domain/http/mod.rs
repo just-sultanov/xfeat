@@ -430,6 +430,14 @@ pub(super) fn row_opt_text(
         .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))
 }
 
+pub(super) fn row_opt_string_array(
+    row: &tokio_postgres::Row,
+    column: &str,
+) -> Result<Option<Vec<String>>, AuthError> {
+    row.try_get::<_, Option<Vec<String>>>(column)
+        .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))
+}
+
 pub(super) fn row_i64(row: &tokio_postgres::Row, column: &str) -> Result<i64, AuthError> {
     row.try_get::<_, i64>(column)
         .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))
@@ -522,6 +530,12 @@ pub(super) fn idempotency_ttl_chrono(service: &IamService) -> Result<chrono::Dur
     .map_err(|error| AuthError::validation(format!("invalid idempotency TTL: {error}")))
 }
 
+#[derive(Debug)]
+pub(super) enum DomainMutationHttpOutcome {
+    Response(Response),
+    AssertConflict,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_domain_mutation_http(
     service: &IamService,
@@ -542,6 +556,50 @@ pub(super) async fn execute_domain_mutation_http(
     domain_events: Vec<DomainEventInput>,
     audit_events: Vec<AuditEventInput>,
 ) -> Result<Response, AuthError> {
+    match execute_domain_mutation_http_attempt(
+        service,
+        client,
+        organization_id,
+        actor_organization_member_id,
+        method,
+        path,
+        headers,
+        request_body,
+        entity_type,
+        entity_id,
+        response_status,
+        response_body,
+        &domain_sql,
+        &domain_events,
+        &audit_events,
+    )
+    .await?
+    {
+        DomainMutationHttpOutcome::Response(response) => Ok(response),
+        DomainMutationHttpOutcome::AssertConflict => {
+            Err(AuthError::conflict(conflict_code, conflict_message))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute_domain_mutation_http_attempt(
+    service: &IamService,
+    client: &XtdbClient,
+    organization_id: Uuid,
+    actor_organization_member_id: Uuid,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    request_body: &[u8],
+    entity_type: &str,
+    entity_id: Uuid,
+    response_status: u16,
+    response_body: &Value,
+    domain_sql: &str,
+    domain_events: &[DomainEventInput],
+    audit_events: &[AuditEventInput],
+) -> Result<DomainMutationHttpOutcome, AuthError> {
     let response = serde_json::to_string(response_body)?;
     let key = idempotency_key_header(headers)?;
     if let Some(key) = key.as_deref() {
@@ -563,15 +621,15 @@ pub(super) async fn execute_domain_mutation_http(
             client,
             organization_id,
             &request,
-            &domain_sql,
-            &domain_events,
-            &audit_events,
+            domain_sql,
+            domain_events,
+            audit_events,
         )
         .await
         {
             Ok(outcome) => outcome,
             Err(XtdbError::AssertConflict(_)) => {
-                return Err(AuthError::conflict(conflict_code, conflict_message));
+                return Ok(DomainMutationHttpOutcome::AssertConflict);
             }
             Err(error) => return Err(map_xtdb_error(error)),
         };
@@ -582,14 +640,21 @@ pub(super) async fn execute_domain_mutation_http(
                 response_body,
             } => {
                 let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
-                Ok(json_response(status, body, false, Some(tx_id)))
+                Ok(DomainMutationHttpOutcome::Response(json_response(
+                    status,
+                    body,
+                    false,
+                    Some(tx_id),
+                )))
             }
             IdempotentDomainOutcome::Replayed {
                 status,
                 response_body,
             } => {
                 let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
-                Ok(json_response(status, body, true, None))
+                Ok(DomainMutationHttpOutcome::Response(json_response(
+                    status, body, true, None,
+                )))
             }
             IdempotentDomainOutcome::Conflict409 => Err(AuthError::conflict(
                 "IDEMPOTENCY_KEY_MISMATCH",
@@ -600,24 +665,24 @@ pub(super) async fn execute_domain_mutation_http(
     let tx_id = match xfeat_xtdb::execute_domain_operation(
         client,
         organization_id,
-        &domain_sql,
-        &domain_events,
-        &audit_events,
+        domain_sql,
+        domain_events,
+        audit_events,
     )
     .await
     {
         Ok(tx_id) => tx_id,
         Err(XtdbError::AssertConflict(_)) => {
-            return Err(AuthError::conflict(conflict_code, conflict_message));
+            return Ok(DomainMutationHttpOutcome::AssertConflict);
         }
         Err(error) => return Err(map_xtdb_error(error)),
     };
-    Ok(json_response(
+    Ok(DomainMutationHttpOutcome::Response(json_response(
         response_status,
         response_body.clone(),
         false,
         Some(tx_id),
-    ))
+    )))
 }
 
 pub(super) async fn begin_tenant_pg_mutation(

@@ -25,7 +25,7 @@ docker_compose() {
 
 cleanup_spike_data() {
   local topics
-  topics="$(docker_compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list 2>/dev/null | grep '^xtdb-spike-' || true)"
+  topics="$(docker_compose exec -T kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --list 2>/dev/null | grep '^xtdb-organization-' || true)"
   if [ -n "$topics" ]; then
     while IFS= read -r topic; do
       [ -n "$topic" ] || continue

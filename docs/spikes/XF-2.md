@@ -18,7 +18,7 @@
 - Check date: 2026-12-28.
 - Base commit: `0f06b29` (`main` at task start; spike changes are on the `xf-2-xtdb-spike` branch in the same change as this record).
 - Local environment: macOS 27.3.1 arm64, Docker `29.10.2`, Docker Compose `v5.8.1`, `mise` `2026.12.19 macos-arm64`, `fnox` `1.55.0`.
-- Toolchains verified by `mise run xtdb:spike` / `mise run check`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- Toolchains verified by `mise run spike:xf2:test` / `mise run check`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 - Rust dependencies pinned by `Cargo.lock`: `tokio-postgres 0.7.19`, `deadpool-postgres 0.15.0`, `tokio 1.55.1`, `uuid 1.30.0`, `chrono 0.4.46`, `serde_json 1.0.157`.
 - Images from `deploy/docker-compose.dev.yml`:
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` (reports `Starting 2.2.1 [73ec0f0]`);
@@ -37,11 +37,11 @@ The ephemeral XTDB spike containers use the same pinned XTDB image and these fix
 From the repository root (requires Docker/Compose; starts the dev stack, runs the tests, and removes the ephemeral containers plus `xtdb-spike-*` topics and the `spike/` S3 prefix):
 
 ```bash
-mise run xtdb:spike
+mise run spike:xf2:test
 mise run check
 ```
 
-`mise run xtdb:spike` executes:
+`mise run spike:xf2:test` executes:
 
 ```bash
 cargo test -p xfeat-xtdb --lib
@@ -53,7 +53,7 @@ XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
   cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
 ```
 
-XF-3 extended the shared `xtdb:spike` task with the `spike_concurrency` test target; the key output excerpts are below and the check is reproducible with `mise run xtdb:spike`. `mise run dev:down` stops the dev stack after the spike.
+XF-3 extended the shared `spike:xf2:test` task with the `spike_concurrency` test target; the key output excerpts are below and the check is reproducible with `mise run spike:xf2:test`. `mise run dev:down` stops the dev stack after the spike.
 
 ## Evidence
 
@@ -75,7 +75,7 @@ column created_at: type=timestamptz oid=1184
 column tags: type=_text oid=1009
 column allowed_project_ids: type=json oid=114
 column numbers: type=_int8 oid=1016
-column payload_json: type=text oid=25
+column payload: type=text oid=25
 column meta_text: type=text oid=25
 binary DateTime<Utc> TIMESTAMPTZ parameter accepted: false
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out
@@ -112,16 +112,16 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out
 
 Observed pgwire types and tokio-postgres mappings:
 
-| XTDB value               | pgwire type (OID)                  | Rust mapping                                       | Notes                                                                                                                  |
-| ------------------------ | ---------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `UUID`                   | `uuid` (2950)                      | `uuid::Uuid`                                       | parameter must be text with `$1::UUID`; binary `Uuid` is rejected (`WrongType { postgres: Text, rust: "uuid::Uuid" }`) |
-| `TIMESTAMPTZ`            | `timestamptz` (1184)               | `chrono::DateTime<Utc>`                            | parameter must be text with `$1::TIMESTAMPTZ`; binary `DateTime<Utc>` rejected                                         |
-| `BIGINT`                 | `int8` (20)                        | `i64`                                              | parameter must be text with `$1::BIGINT`; binary `i64` rejected                                                        |
-| `VARCHAR[]`              | `_text` (1009)                     | `Vec<String>`                                      | works directly (`tags`)                                                                                                |
-| `BIGINT[]`               | `_int8` (1016)                     | `Vec<i64>`                                         | works directly (`numbers`)                                                                                             |
-| UUID array               | `json` (114)                       | `serde_json::Value`                                | not a native `uuid[]`; not used for JSON contracts                                                                     |
-| JSON payload             | no `JSON` type                     | `VARCHAR` -> `String`, then `serde_json::from_str` | `CAST(... AS JSON)` is a parse error; `*_json` fields stay JSON strings                                                |
-| native `RECORD`/`OBJECT` | cast to `VARCHAR` is EDN-like text | `String`                                           | `CAST(meta AS VARCHAR)` returned `{"owner" "team-a", "levels" [1 2]}`, not JSON; keep JSON in `*_json`                 |
+| XTDB value               | pgwire type (OID)                  | Rust mapping                                       | Notes                                                                                                                            |
+| ------------------------ | ---------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `UUID`                   | `uuid` (2950)                      | `uuid::Uuid`                                       | parameter must be text with `$1::UUID`; binary `Uuid` is rejected (`WrongType { postgres: Text, rust: "uuid::Uuid" }`)           |
+| `TIMESTAMPTZ`            | `timestamptz` (1184)               | `chrono::DateTime<Utc>`                            | parameter must be text with `$1::TIMESTAMPTZ`; binary `DateTime<Utc>` rejected                                                   |
+| `BIGINT`                 | `int8` (20)                        | `i64`                                              | parameter must be text with `$1::BIGINT`; binary `i64` rejected                                                                  |
+| `VARCHAR[]`              | `_text` (1009)                     | `Vec<String>`                                      | works directly (`tags`)                                                                                                          |
+| `BIGINT[]`               | `_int8` (1016)                     | `Vec<i64>`                                         | works directly (`numbers`)                                                                                                       |
+| UUID array               | `json` (114)                       | `serde_json::Value`                                | not a native `uuid[]`; not used for JSON contracts                                                                               |
+| JSON payload             | no `JSON` type                     | `VARCHAR` -> `String`, then `serde_json::from_str` | `CAST(... AS JSON)` is a parse error; JSON-encoded fields such as `payload` stay `VARCHAR` strings                               |
+| native `RECORD`/`OBJECT` | cast to `VARCHAR` is EDN-like text | `String`                                           | `CAST(meta AS VARCHAR)` returned `{"owner" "team-a", "levels" [1 2]}`, not JSON; keep JSON in `VARCHAR` fields such as `payload` |
 
 - `INSERT INTO ... RECORDS { ... }` with UUID, timestamp, bigint, string/numeric arrays and nested records works.
 - `FOR SYSTEM_TIME AS OF $1::TIMESTAMPTZ FOR VALID_TIME AS OF $1::TIMESTAMPTZ WHERE _id = $2::UUID` works with text parameters; `_system_from` maps to `DateTime<Utc>`; querying before insertion returns zero rows.

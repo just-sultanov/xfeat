@@ -10,7 +10,9 @@ use uuid::Uuid;
 
 use xfeat_xtdb::{
     DatabaseAllowlist, KafkaS3Config, LocalConfig, PgwireRouter, SecondaryDatabaseConfig,
-    SqlValidator, XtdbClient, XtdbError, organization_database_name, organization_storage_prefix,
+    SqlValidator, XtdbClient, XtdbError, organization_database_name,
+    organization_kafka_replica_topic, organization_kafka_topic, organization_local_log_path,
+    organization_local_storage_path, organization_storage_prefix,
 };
 
 type TestError = Box<dyn Error + Send + Sync>;
@@ -283,8 +285,8 @@ async fn filer_delete_prefix(prefix: &str) -> Result<(), TestError> {
 fn kafka_secondary_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     SecondaryDatabaseConfig::KafkaS3(KafkaS3Config {
         cluster_alias: "kafkaCluster".to_string(),
-        topic: format!("xtdb-spike-{organization_id}"),
-        replica_topic: format!("xtdb-spike-{organization_id}-replica"),
+        topic: organization_kafka_topic(organization_id),
+        replica_topic: organization_kafka_replica_topic(organization_id),
         auto_create_topic: true,
         bucket: "xfeat-xtdb".to_string(),
         prefix: organization_storage_prefix(organization_id),
@@ -295,10 +297,10 @@ fn kafka_secondary_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     })
 }
 
-fn local_secondary_config(database_name: &str) -> SecondaryDatabaseConfig {
+fn local_secondary_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
     SecondaryDatabaseConfig::Local(LocalConfig {
-        log_path: format!("/var/lib/xtdb/{database_name}/log"),
-        storage_path: format!("/var/lib/xtdb/{database_name}/storage"),
+        log_path: organization_local_log_path("/var/lib/xtdb", organization_id),
+        storage_path: organization_local_storage_path("/var/lib/xtdb", organization_id),
     })
 }
 
@@ -629,7 +631,7 @@ async fn local_attach_detach_roundtrip() -> TestResult {
     let admin = connect(port, "xtdb", "xtdb", None).await?;
     let organization_id = Uuid::now_v7();
     let database_name = organization_database_name(organization_id);
-    let config = local_secondary_config(&database_name);
+    let config = local_secondary_config(organization_id);
     let attach_sql = config.attach_database_sql(&database_name);
 
     admin.batch_execute(&attach_sql).await?;

@@ -111,7 +111,16 @@ services:
     volumes:
       - ./xtdb/config.yaml:/config/config.yaml:ro
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz/ready"]
+      # D7: /healthz/ready alone is not a reliable startup gate for the
+      # Kafka/S3 primary (it did not respond on an empty primary Kafka
+      # database while pgwire and the node were healthy). Probe the started
+      # endpoint together with the pgwire port; production composite
+      # readiness remains XF-30/XF-60.
+      test:
+        - CMD-SHELL
+        - >-
+          wget -q -O /dev/null http://127.0.0.1:8080/healthz/started &&
+          nc -z 127.0.0.1 5432
       interval: 10s
       timeout: 5s
       retries: 30

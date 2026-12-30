@@ -1427,6 +1427,111 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
         1
     );
 
+    // Concurrent team creation retries the dag_versions CAS and keeps every increment.
+    let teams_url = format!("{base}/v1/teams");
+    let retry_team_one_body = json!({
+        "organization_id": head_organization,
+        "slug": "retry-team-one",
+        "display_name": "Retry Team One",
+    });
+    let retry_team_two_body = json!({
+        "organization_id": head_organization,
+        "slug": "retry-team-two",
+        "display_name": "Retry Team Two",
+    });
+    let retry_team_three_body = json!({
+        "organization_id": head_organization,
+        "slug": "retry-team-three",
+        "display_name": "Retry Team Three",
+    });
+    let retry_team_one = send_post_json(&client, &teams_url, &owner_headers, &retry_team_one_body);
+    let retry_team_two = send_post_json(&client, &teams_url, &owner_headers, &retry_team_two_body);
+    let retry_team_three =
+        send_post_json(&client, &teams_url, &owner_headers, &retry_team_three_body);
+    let (retry_team_one, retry_team_two, retry_team_three) =
+        tokio::try_join!(retry_team_one, retry_team_two, retry_team_three)?;
+    for created in [&retry_team_one, &retry_team_two, &retry_team_three] {
+        assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+        assert!(created.header("x-tx-id").is_some());
+    }
+    assert_eq!(
+        xtdb_version(
+            &router,
+            head_organization,
+            &format!("teams:{head_organization}")
+        )
+        .await?,
+        4
+    );
+
+    // Deleting a task with dependencies removes the edges and bumps project dag_versions.
+    let re_added_edge = send_post_json(
+        &client,
+        &format!("{base}/v1/tasks/{task_c_id}/dependencies"),
+        &owner_headers,
+        &json!({ "blocked_by_task_id": task_d_id }),
+    )
+    .await?;
+    assert_eq!(
+        re_added_edge.status,
+        StatusCode::CREATED,
+        "{}",
+        re_added_edge.body
+    );
+    assert_eq!(
+        xtdb_version(
+            &router,
+            head_organization,
+            &format!("project:{project_two_id}")
+        )
+        .await?,
+        3
+    );
+    let deleted_task = send_delete(
+        &client,
+        &format!("{base}/v1/tasks/{task_d_id}"),
+        &owner_headers,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        deleted_task.status,
+        StatusCode::NO_CONTENT,
+        "{}",
+        deleted_task.body
+    );
+    assert_eq!(
+        xtdb_version(
+            &router,
+            head_organization,
+            &format!("project:{project_two_id}")
+        )
+        .await?,
+        4
+    );
+    let deleted_task_read = send_get(
+        &client,
+        &format!("{base}/v1/tasks/{task_d_id}"),
+        &owner_headers,
+    )
+    .await?;
+    assert_eq!(deleted_task_read.status, StatusCode::NOT_FOUND);
+    let dependency_client = router
+        .client_for(head_organization)
+        .await
+        .map_err(|error| test_error(error.to_string()))?;
+    let remaining_edges = dependency_client
+        .query(
+            &format!(
+                "SELECT CAST(_id AS VARCHAR) AS id FROM task_dependencies \
+                 WHERE task_id = UUID '{task_d_id}' OR blocked_by_task_id = UUID '{task_d_id}'"
+            ),
+            &[],
+        )
+        .await
+        .map_err(|error| test_error(error.to_string()))?;
+    assert!(remaining_edges.is_empty());
+
     // 10. Runs, cancel and basic manifest.
     let run = send_post_json(
         &client,
@@ -1498,7 +1603,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
          effective_sandbox_policy_s3_key: 'organizations/{head_organization}/manifests/{run_id}/policy.yaml', \
          sandbox_policy_sha256: 'sha', workspace_repositories: '[]', \
          sandbox_image_digest: 'sha256:00', memory_references: '[]', \
-         secret_ids_bound: '[]', secret_names_bound: [], \
+         secret_ids_bound: '[]', secret_names_bound: ['GIT_PAT', 'LLM_API_KEY'], \
          prompt_bundle_s3_key: 'organizations/{head_organization}/manifests/{run_id}/prompt.json', \
          prompt_bundle_sha256: 'sha', prompt_bundle_size_bytes: 10::BIGINT }};"
     );
@@ -1516,7 +1621,10 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     assert_eq!(manifest.body["run_id"], json!(run_id));
     assert_eq!(manifest.body["required_isolation_tier"], json!("microvm"));
     assert_eq!(manifest.body["prompt_bundle_size_bytes"], json!(10));
-    assert_eq!(manifest.body["secret_names_bound"], json!([]));
+    assert_eq!(
+        manifest.body["secret_names_bound"],
+        json!(["GIT_PAT", "LLM_API_KEY"])
+    );
 
     let cancelled = send_post_json(
         &client,

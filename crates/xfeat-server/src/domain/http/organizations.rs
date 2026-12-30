@@ -284,6 +284,9 @@ fn is_terminal_provisioning_error(error: &XtdbError) -> bool {
         | XtdbError::NotFound(_)
         | XtdbError::DagCycle => true,
         XtdbError::Provisioning(message) => {
+            if message.contains("preflight reachability check failed") {
+                return false;
+            }
             message.contains("at its database limit")
                 || message.contains("does not support")
                 || message.contains("invalid")
@@ -291,6 +294,59 @@ fn is_terminal_provisioning_error(error: &XtdbError) -> bool {
         }
         XtdbError::Pool(_) | XtdbError::Postgres(_) | XtdbError::AssertConflict(_) => false,
     }
+}
+
+fn provisioning_failure_auth_error(error: &XtdbError) -> AuthError {
+    if is_terminal_provisioning_error(error) {
+        AuthError::new(
+            422,
+            "ORGANIZATION_PROVISIONING_FAILED",
+            "organization provisioning failed with a terminal error",
+        )
+        .with_reason(error.to_string())
+    } else {
+        AuthError::unavailable(format!(
+            "organization provisioning failed with a retryable error: {error}"
+        ))
+    }
+}
+
+async fn mark_terminal_provisioning_failure(
+    service: &IamService,
+    organization_id: Uuid,
+    organization_uuid_id: OrganizationId,
+    owner_user_id: UserId,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "UPDATE organizations SET provisioning_status = 'provisioning_failed' \
+         WHERE id = $1::UUID",
+    )
+    .bind(organization_id)
+    .execute(service.pools.admin())
+    .await
+    .map_err(map_sql_error)?;
+    if let Ok(mut tenant_tx) = service
+        .pools
+        .begin_tenant_tx(
+            organization_uuid_id,
+            TenantPrincipal::InteractiveUser(owner_user_id),
+            &service.signer,
+        )
+        .await
+    {
+        let _ =
+            sqlx::query("DELETE FROM organization_memberships WHERE organization_id = $1::UUID")
+                .bind(organization_id)
+                .execute(tenant_tx.connection())
+                .await;
+        let _ =
+            sqlx::query("DELETE FROM organization_user_profiles WHERE organization_id = $1::UUID")
+                .bind(organization_id)
+                .execute(tenant_tx.connection())
+                .await;
+        let _ = tenant_tx.commit().await;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -376,10 +432,12 @@ pub(super) async fn provision_organization(
     .fetch_optional(service.pools.admin())
     .await
     .map_err(map_sql_error)?;
+    let mut resuming_existing = false;
     let (organization_id, cluster_id, cluster_isolation_mode) = match existing {
         Some((id, status, existing_cluster_id, existing_isolation_mode))
             if status == "provisioning" =>
         {
+            resuming_existing = true;
             (id, existing_cluster_id, existing_isolation_mode)
         }
         Some((_, status, _, _)) if status == "active" => {
@@ -403,6 +461,27 @@ pub(super) async fn provision_organization(
         ),
     };
     let database_name = organization_database_name(organization_id);
+    let owner_user_id = UserId::from_uuid(input.owner_user_id)
+        .map_err(|error| AuthError::validation(error.to_string()))?;
+    let organization_uuid_id = OrganizationId::from_uuid(organization_id)
+        .map_err(|error| AuthError::internal(error.to_string()))?;
+
+    if let Err(error) = router
+        .preflight_provisioning(organization_id, &cluster_id)
+        .await
+    {
+        if is_terminal_provisioning_error(&error) && resuming_existing {
+            mark_terminal_provisioning_failure(
+                service,
+                organization_id,
+                organization_uuid_id,
+                owner_user_id,
+            )
+            .await?;
+        }
+        app_tx.rollback().await.map_err(map_sql_error)?;
+        return Err(provisioning_failure_auth_error(&error));
+    }
 
     let mut admin_tx = service.pools.admin().begin().await.map_err(map_sql_error)?;
     let existing_count: i64 =
@@ -448,11 +527,6 @@ pub(super) async fn provision_organization(
         .map_err(map_sql_error)?;
     }
     admin_tx.commit().await.map_err(map_sql_error)?;
-
-    let owner_user_id = UserId::from_uuid(input.owner_user_id)
-        .map_err(|error| AuthError::validation(error.to_string()))?;
-    let organization_uuid_id = OrganizationId::from_uuid(organization_id)
-        .map_err(|error| AuthError::internal(error.to_string()))?;
 
     // sync_watermarks is a tenant table under FORCE RLS; the provisioning
     // saga writes it under the signed organization_purge admin principal.
@@ -559,51 +633,33 @@ pub(super) async fn provision_organization(
         .provision_organization_database(organization_id, &cluster_id, &initialization_sql)
         .await;
     if let Err(error) = provision_result {
-        let terminal = is_terminal_provisioning_error(&error);
-        if terminal {
-            sqlx::query(
-                "UPDATE organizations SET provisioning_status = 'provisioning_failed' \
-                 WHERE id = $1::UUID",
+        if is_terminal_provisioning_error(&error) {
+            mark_terminal_provisioning_failure(
+                service,
+                organization_id,
+                organization_uuid_id,
+                owner_user_id,
             )
-            .bind(organization_id)
-            .execute(service.pools.admin())
-            .await
-            .map_err(map_sql_error)?;
-            if let Ok(mut tenant_tx) = service
-                .pools
-                .begin_tenant_tx(
-                    organization_uuid_id,
-                    TenantPrincipal::InteractiveUser(owner_user_id),
-                    &service.signer,
-                )
-                .await
-            {
-                let _ = sqlx::query(
-                    "DELETE FROM organization_memberships WHERE organization_id = $1::UUID",
-                )
-                .bind(organization_id)
-                .execute(tenant_tx.connection())
-                .await;
-                let _ = sqlx::query(
-                    "DELETE FROM organization_user_profiles WHERE organization_id = $1::UUID",
-                )
-                .bind(organization_id)
-                .execute(tenant_tx.connection())
-                .await;
-                let _ = tenant_tx.commit().await;
-            }
-            app_tx.rollback().await.map_err(map_sql_error)?;
-            return Err(AuthError::new(
-                422,
-                "ORGANIZATION_PROVISIONING_FAILED",
-                "organization provisioning failed with a terminal error",
-            )
-            .with_reason(error.to_string()));
+            .await?;
         }
         app_tx.rollback().await.map_err(map_sql_error)?;
-        return Err(AuthError::unavailable(format!(
-            "organization provisioning failed with a retryable error: {error}"
-        )));
+        return Err(provisioning_failure_auth_error(&error));
+    }
+
+    // Step 4: verify the per-organization storage prefix/topics/paths before
+    // marking the organization active.
+    if let Err(error) = router.verify_organization_storage_prefix(organization_id, &cluster_id) {
+        if is_terminal_provisioning_error(&error) {
+            mark_terminal_provisioning_failure(
+                service,
+                organization_id,
+                organization_uuid_id,
+                owner_user_id,
+            )
+            .await?;
+        }
+        app_tx.rollback().await.map_err(map_sql_error)?;
+        return Err(provisioning_failure_auth_error(&error));
     }
 
     sqlx::query("UPDATE organizations SET provisioning_status = 'active' WHERE id = $1::UUID")

@@ -22,7 +22,7 @@
 - Check date: 2026-12-28.
 - Base commit: `8d92183` (`main` at task start; spike changes are in the same change as this record).
 - Local environment: macOS 27.3.1 arm64, Docker `29.10.2`, Docker Compose `v5.8.1`, `mise` `2026.12.19 macos-arm64`, `fnox` `1.55.0`.
-- Toolchains verified by `mise run store:spike`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- Toolchains verified by `mise run spike:xf9:test`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 - Rust dependencies pinned by `Cargo.lock` for `crates/xfeat-store`: `base64 0.23.1`, `chacha20poly1305 0.10.1`, `chrono 0.4.46`, `ed25519-dalek 2.2.0`, `getrandom 0.4.4`, `hmac 0.13.0`, `serde 1.0.230`, `serde_json 1.0.157`, `sha2 0.11.3`, `tokio 1.55.1`, `tokio-postgres 0.7.19`, `uuid 1.30.0`.
 - Pinned images from `deploy/docker-compose.dev.yml` and the ephemeral XF-9 stack:
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c`;
@@ -31,7 +31,7 @@
   - PostgreSQL `19` + pgvector `1.0` (`pgvector/pgvector:1.0.0-pg19@sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837`).
 - Fixture and reference validation:
   - `crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml` mirrors `deploy/xtdb/config.yaml` (Kafka log + S3 storage + shared `diskCache`) with small `rowsPerBlock`/`flushDuration` values so block upload and compaction metrics advance within the test window;
-  - the full `docs/reference/database/postgres-schema.sql` (`bootstrap.sql` as superuser, then `migration.sql` as `xfeat_owner`) was loaded without errors on PostgreSQL 19 and its functions were exercised by the spike (`mark_organization_purging`, `create_erasure_request`, `advance_erasure_request`, `record_organization_xtdb_storage_key_ref`, `purge_organization`);
+  - the full `docs/reference/database/postgres-schema.sql` (`bootstrap.sql` as superuser, then `migration.sql` as `xfeat_owner`) was loaded without errors on PostgreSQL 19 and its functions were exercised by the spike (`mark_organization_purging`, `create_erasure_request`, `advance_erasure_request`, `record_organization_xtdb_storage_kms_key_reference`, `purge_organization`);
   - `organization_controls` (the XTDB organization control document read before `ERASE`) was added to `docs/reference/database/xtdb-schema.sql` and `docs/domain-model.md` in the same change;
   - the XTDB reference schema's `organization_<uuid_with_underscores>` naming, `organizations/<organization_id>` S3 prefix and Kafka topic names from `attach` examples were used unchanged;
   - `deploy/docker-compose.dev.yml` was fixed to set `KAFKA_LOG_DIRS=/var/lib/kafka/data`; otherwise the pinned Kafka image writes to `/tmp/kafka-logs` and the named log volume mounted at `/var/lib/kafka/data` is empty, so a Kafka log backup would silently miss all topics.
@@ -41,11 +41,11 @@
 From the repository root (requires Docker; starts dedicated ephemeral XF-9 containers/volumes, runs the WORM, purge and restore tests sequentially, then removes all containers and volumes):
 
 ```bash
-mise run store:spike
+mise run spike:xf9:test
 mise run check
 ```
 
-`mise run store:spike` creates the data and WORM SeaweedFS instances, Kafka, PostgreSQL with WAL archiving, and XTDB, loads the full PostgreSQL reference schema, then executes:
+`mise run spike:xf9:test` creates the data and WORM SeaweedFS instances, Kafka, PostgreSQL with WAL archiving, and XTDB, loads the full PostgreSQL reference schema, then executes:
 
 ```bash
 cargo test -p xfeat-store --lib
@@ -54,7 +54,7 @@ cargo test -p xfeat-store --test spike organization_purge_and_async_detach -- --
 cargo test -p xfeat-store --test spike backup_restore_erasure_ledger_replay -- --ignored --exact --nocapture
 ```
 
-The key output excerpts are below and the run is reproducible with `mise run store:spike`. The operational procedure is in the [Disaster Recovery Runbook](../process/dr-runbook.md).
+The key output excerpts are below and the run is reproducible with `mise run spike:xf9:test`. The operational procedure is in the [Disaster Recovery Runbook](../process/dr-runbook.md).
 
 ## Evidence
 
@@ -100,7 +100,7 @@ org purge completed: status=completed ledger_completed=true storage_key_ref_capt
 org purge finalized: organization_a_deleted=true organization_b_preserved=true
 ```
 
-- The opaque `xtdb_storage_kms_key_ref` is read from `organization_controls` before `ERASE` and persisted with `record_organization_xtdb_storage_key_ref()`; missing capture fails closed by the PostgreSQL stage check. `worker_cache_not_provisioned` was recorded through the signed allowlist, and `purge_organization()` succeeded only after both WORM receipts, `s3_cleaned_at`, `xtdb_compacted_at`, `storage_detached_at`, `xtdb_storage_key_destroyed_at`, telemetry and worker-cache inventory were present. The final call cascaded the organization, erasure request and related rows; organization B rows and keys remained.
+- The opaque `xtdb_storage_kms_key_reference` is read from `organization_controls` before `ERASE` and persisted with `record_organization_xtdb_storage_kms_key_reference()`; missing capture fails closed by the PostgreSQL stage check. `worker_cache_not_provisioned` was recorded through the signed allowlist, and `purge_organization()` succeeded only after both WORM receipts, `s3_cleaned_at`, `xtdb_compacted_at`, `storage_detached_at`, `xtdb_storage_key_destroyed_at`, telemetry and worker-cache inventory were present. The final call cascaded the organization, erasure request and related rows; organization B rows and keys remained.
 - `ERASE` removes target rows from current state, `FOR ALL SYSTEM_TIME` and prior `AS OF` snapshots. Compaction confirmation used the XF-3 mechanism (`xtdb_block_last_upload_time_seconds` strictly after the erase epoch, `compactor_job_timer_seconds_count` advanced past baseline, `compactor_jobs_available = 0`).
 - `DETACH DATABASE` returned after ~14 ms, but `storage_detached` was recorded only after 16 bounded probes returned `xtdb/multi-partition-not-yet-enabled` (~434 ms teardown). After `DETACH`, the organization A XTDB prefix still contained 44 objects (DETACH does not delete S3 objects or Kafka topics); after teardown the prefix was deleted, organization A Kafka topics were deleted, and organization B's 32 XTDB objects and topics remained intact.
 - The node-level `diskCache` (`/var/lib/xtdb/buffers`) is shared across databases. The erased organization marker was present in the cache before purge (`cache_marker_before=true`). Deleting cache files **while XTDB was running** made a neighboring database query fail with `xtdb.error/unknown` on a missing cached Arrow file; wiping the cache and restarting the XTDB node recovered organization B from its own Kafka/S3 state (`org_b_task_count=1`) and no erased marker reappeared. Purge must therefore wipe/restart or isolate per-organization cache; raw live deletion is unsafe.

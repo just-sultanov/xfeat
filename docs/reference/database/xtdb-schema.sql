@@ -35,6 +35,11 @@
 -- diskCache is node-level (required for storage: !Remote, shared across databases, not removed by DETACH).
 -- DETACH is asynchronous and does not delete S3 objects or Kafka topics; purge must delete the prefix and topics after confirmed teardown.
 -- A failed open during ATTACH is a fatal ingestion error on the primary source log; preflight storage/log reachability before ATTACH.
+-- DEVELOPMENT-ONLY CAVEAT: autoCreateTopic: true (below) is valid only for the single-broker development stack
+-- (deploy/xtdb/config.yaml, Kafka 4.4.0); auto-created topics are unreplicated (replication factor 1).
+-- Production (XF-60) must pre-create the source and replica topics with exactly one partition each,
+-- replication factor >= 3, min.insync.replicas > 1, unclean.leader.election.enable=false, LogAppendTime,
+-- and retention sized for backups. Do not use this dev-only topic setting as a production-ready configuration (D9).
 ATTACH DATABASE organization_0193f1a0_0000_7000_8000_000000000001 WITH $$
   log: !Kafka
     cluster: 'kafkaCluster'
@@ -286,7 +291,7 @@ INSERT INTO approvals RECORDS {
 };
 
 -- memory_entries: scope IN ('run','task','project','organization'); kind IN ('fact','decision','procedure','constraint','lesson')
--- status IN ('candidate','active','superseded','archived') in XTDB (physical deletion is performed via ERASE; accounting of deleted entries is in PG erasure_tombstones);
+-- status IN ('candidate','active','superseded','archived') in XTDB (ERASE gives immediate logical absence from current, history and prior AS OF visibility, not immediate physical destruction: superseded object-store files remain until XTDB GC via garbageCollector.blocksToKeep/garbageLifetime or per-organization prefix cleanup, owned by XF-43/XF-9; accounting of erased entries is in PG erasure_tombstones);
 -- `erased` is a projection-only status in PG projection_memory_entries.status, not an XTDB memory_entries status
 -- acl_visibility IN ('organization_members','project_members','team_scoped','explicit_members')
 INSERT INTO memory_entries RECORDS {

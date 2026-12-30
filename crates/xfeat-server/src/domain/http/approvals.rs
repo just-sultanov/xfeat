@@ -16,13 +16,18 @@ use xfeat_core::{OrganizationId, RunStatus};
 use xfeat_pg::TenantPrincipal;
 
 use super::{
-    audit_ip_hmac, find_record_organization, load_context_snapshot, map_xtdb_error,
-    parse_json_body, parse_optional_i64_text, parse_optional_uuid_text, parse_uuid_text, row_i64,
-    row_opt_text, row_text, sql_literal, uuid_literal, xtdb_client_for,
+    audit_ip_hmac, find_record_organization, idempotency_key_header, idempotency_ttl_chrono,
+    json_response, load_context_snapshot, map_xtdb_error, parse_json_body, parse_optional_i64_text,
+    parse_optional_uuid_text, parse_uuid_text, row_i64, row_opt_text, row_text, sql_literal,
+    uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::{OrganizationRole, ProjectRole};
 use crate::iam::IamService;
+use crate::idempotency::{
+    IdempotentDomainOutcome, build_domain_idempotency_request, execute_domain_idempotent,
+    validate_idempotency_key,
+};
 
 const APPROVAL_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(organization_id AS VARCHAR) AS organization_id, \
@@ -364,6 +369,98 @@ async fn update_run_queue_after_failure(
     }
 }
 
+enum ApprovalMutationOutcome {
+    Committed {
+        tx_id: i64,
+    },
+    Replayed {
+        status: u16,
+        body: serde_json::Value,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_approval_mutation(
+    service: &IamService,
+    client: &xfeat_xtdb::XtdbClient,
+    organization_id: Uuid,
+    actor_member_id: Uuid,
+    approval_id: Uuid,
+    idempotency_key: Option<&str>,
+    request_body: &[u8],
+    response_body: &serde_json::Value,
+    conflict_code: &str,
+    conflict_message: &str,
+    domain_sql: String,
+    domain_events: Vec<xfeat_xtdb::DomainEventInput>,
+    audit_events: Vec<xfeat_xtdb::AuditEventInput>,
+) -> Result<ApprovalMutationOutcome, AuthError> {
+    if let Some(key) = idempotency_key {
+        let expires_at = Utc::now() + idempotency_ttl_chrono(service)?;
+        let path = format!("/v1/approvals/{approval_id}/decide");
+        let request = build_domain_idempotency_request(
+            format!("member:{actor_member_id}"),
+            "POST",
+            path,
+            key,
+            request_body,
+            "approval",
+            approval_id,
+            200,
+            response_body.to_string(),
+            expires_at,
+        );
+        let outcome = match execute_domain_idempotent(
+            client,
+            organization_id,
+            &request,
+            &domain_sql,
+            &domain_events,
+            &audit_events,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => {
+                return Err(AuthError::conflict(conflict_code, conflict_message));
+            }
+            Err(error) => return Err(map_xtdb_error(error)),
+        };
+        return match outcome {
+            IdempotentDomainOutcome::Committed { tx_id, .. } => {
+                Ok(ApprovalMutationOutcome::Committed { tx_id })
+            }
+            IdempotentDomainOutcome::Replayed {
+                status,
+                response_body,
+            } => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&response_body).unwrap_or(serde_json::Value::Null);
+                Ok(ApprovalMutationOutcome::Replayed { status, body })
+            }
+            IdempotentDomainOutcome::Conflict409 => Err(AuthError::conflict(
+                "IDEMPOTENCY_KEY_MISMATCH",
+                "Idempotency-Key was reused with a different request body",
+            )),
+        };
+    }
+    match xfeat_xtdb::execute_domain_operation(
+        client,
+        organization_id,
+        &domain_sql,
+        &domain_events,
+        &audit_events,
+    )
+    .await
+    {
+        Ok(tx_id) => Ok(ApprovalMutationOutcome::Committed { tx_id }),
+        Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => {
+            Err(AuthError::conflict(conflict_code, conflict_message))
+        }
+        Err(error) => Err(map_xtdb_error(error)),
+    }
+}
+
 pub async fn decide_approval(
     State(service): State<IamService>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -381,16 +478,24 @@ pub async fn decide_approval(
     };
     let ctx = load_context_snapshot(&service, identity.user_id, organization_id).await?;
     ctx.require_not_auditor()?;
+    let idempotency_key = idempotency_key_header(&headers)?;
+    if let Some(key) = idempotency_key.as_deref() {
+        validate_idempotency_key(key)?;
+    }
     let Some(approval) = fetch_approval(&client, approval_id).await? else {
         return Err(AuthError::not_found("approval not found"));
     };
-    if approval.status != "pending" {
+    // A completed decision leaves the row non-pending; a matching
+    // Idempotency-Key must still reach `idempotency_records` so the stored
+    // response can be replayed instead of returning APPROVAL_NOT_PENDING.
+    if approval.status != "pending" && idempotency_key.is_none() {
         return Err(AuthError::conflict(
             "APPROVAL_NOT_PENDING",
             format!("approval is already {}", approval.status),
         ));
     }
-    if let Some(expires_at) = parse_timestamp_optional(approval.expires_at.as_deref())
+    if approval.status == "pending"
+        && let Some(expires_at) = parse_timestamp_optional(approval.expires_at.as_deref())
         && expires_at <= Utc::now()
     {
         return Err(AuthError::conflict(
@@ -454,24 +559,42 @@ pub async fn decide_approval(
     })
     .to_string();
 
+    let mut updated_approval = approval.clone();
+    updated_approval.status = match decision {
+        Decision::Approve => "approved",
+        Decision::Reject => "rejected",
+    }
+    .to_string();
+    updated_approval.decided_by_organization_member_id = Some(actor_member_id);
+    let response_body = serde_json::to_value(&updated_approval)?;
+
     match decision {
         Decision::Approve => {
-            let domain_sql = format!(
-                "ASSERT EXISTS (SELECT 1 FROM approvals WHERE _id = {} AND run_id = {} AND status = 'pending'), 'approval not pending'; \
-                 UPDATE approvals SET status = 'approved', decided_by_organization_member_id = {} WHERE _id = {};",
-                uuid_literal(approval_id),
-                uuid_literal(approval.run_id),
-                uuid_literal(actor_member_id),
-                uuid_literal(approval_id),
-            );
-            let events = vec![xfeat_xtdb::DomainEventInput::for_organization_member(
+            let other_pending = if run_status == RunStatus::WaitingHuman.as_str() {
+                let other_pending_sql = format!(
+                    "SELECT CAST(_id AS VARCHAR) AS id FROM approvals \
+                     WHERE run_id = {} AND status = 'pending' AND _id <> {}",
+                    uuid_literal(approval.run_id),
+                    uuid_literal(approval_id)
+                );
+                client
+                    .query(&other_pending_sql, &[])
+                    .await
+                    .map_err(map_xtdb_error)?
+            } else {
+                Vec::new()
+            };
+            let resume_after_approve =
+                run_status == RunStatus::WaitingHuman.as_str() && other_pending.is_empty();
+
+            let mut events = vec![xfeat_xtdb::DomainEventInput::for_organization_member(
                 "approval",
                 approval_id,
                 "approval.approved",
                 actor_member_id,
                 approval_payload.clone(),
             )];
-            let audits = vec![xfeat_xtdb::AuditEventInput::allow(
+            let mut audits = vec![xfeat_xtdb::AuditEventInput::allow(
                 actor_member_id,
                 "approval.decide",
                 "approval",
@@ -479,137 +602,122 @@ pub async fn decide_approval(
                 client_ip.clone(),
                 approval_payload.clone(),
             )];
-            match xfeat_xtdb::execute_domain_operation(
+            let mut new_token = None;
+            let domain_sql = if resume_after_approve {
+                let token = run_token
+                    .checked_add(1)
+                    .ok_or_else(|| AuthError::internal("fencing_token overflow"))?;
+                new_token = Some(token);
+                let transition_id = Uuid::now_v7();
+                let transition_response = json!({
+                    "status": "queued",
+                    "fencing_token": token,
+                    "approval_id": approval_id,
+                })
+                .to_string();
+                let journal_id = format!("{}:{transition_id}", approval.run_id);
+                let resume_payload = json!({
+                    "transition_id": transition_id,
+                    "approval_id": approval_id,
+                    "from_status": "waiting_human",
+                    "to_status": "queued",
+                    "fencing_token": token,
+                    "resume_count_incremented": true,
+                    "cause": "approval_approved",
+                })
+                .to_string();
+                events.push(xfeat_xtdb::DomainEventInput::for_organization_member(
+                    "run",
+                    approval.run_id,
+                    "run.resumed",
+                    actor_member_id,
+                    resume_payload.clone(),
+                ));
+                audits.push(xfeat_xtdb::AuditEventInput::allow(
+                    actor_member_id,
+                    "run.resume",
+                    "run",
+                    approval.run_id,
+                    client_ip.clone(),
+                    resume_payload,
+                ));
+                format!(
+                    "ASSERT EXISTS (SELECT 1 FROM approvals WHERE _id = {} AND run_id = {} AND status = 'pending'), 'approval not pending'; \
+                     ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'waiting_human' AND fencing_token = {}::BIGINT), 'run fencing mismatch'; \
+                     ASSERT NOT EXISTS (SELECT 1 FROM approvals WHERE run_id = {} AND status = 'pending' AND _id <> {}), 'other pending approvals remain'; \
+                     UPDATE approvals SET status = 'approved', decided_by_organization_member_id = {} WHERE _id = {}; \
+                     UPDATE runs SET status = 'queued', fencing_token = {}::BIGINT WHERE _id = {}; \
+                     INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'queued', resulting_fencing_token: {}::BIGINT, response: {} }};",
+                    uuid_literal(approval_id),
+                    uuid_literal(approval.run_id),
+                    uuid_literal(approval.run_id),
+                    run_token,
+                    uuid_literal(approval.run_id),
+                    uuid_literal(approval_id),
+                    uuid_literal(actor_member_id),
+                    uuid_literal(approval_id),
+                    token,
+                    uuid_literal(approval.run_id),
+                    sql_literal(&journal_id),
+                    uuid_literal(organization_id.as_uuid()),
+                    uuid_literal(approval.run_id),
+                    uuid_literal(transition_id),
+                    token,
+                    sql_literal(&transition_response),
+                )
+            } else {
+                format!(
+                    "ASSERT EXISTS (SELECT 1 FROM approvals WHERE _id = {} AND run_id = {} AND status = 'pending'), 'approval not pending'; \
+                     UPDATE approvals SET status = 'approved', decided_by_organization_member_id = {} WHERE _id = {};",
+                    uuid_literal(approval_id),
+                    uuid_literal(approval.run_id),
+                    uuid_literal(actor_member_id),
+                    uuid_literal(approval_id),
+                )
+            };
+            let (conflict_code, conflict_message) = if resume_after_approve {
+                (
+                    "APPROVAL_DECISION_CONFLICT",
+                    "approval or run changed concurrently",
+                )
+            } else {
+                ("APPROVAL_NOT_PENDING", "approval is no longer pending")
+            };
+            match execute_approval_mutation(
+                &service,
                 &client,
                 organization_id.as_uuid(),
-                &domain_sql,
-                &events,
-                &audits,
+                actor_member_id,
+                approval_id,
+                idempotency_key.as_deref(),
+                &body,
+                &response_body,
+                conflict_code,
+                conflict_message,
+                domain_sql,
+                events,
+                audits,
             )
-            .await
+            .await?
             {
-                Ok(_) => {}
-                Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => {
-                    return Err(AuthError::conflict(
-                        "APPROVAL_NOT_PENDING",
-                        "approval is no longer pending",
-                    ));
-                }
-                Err(error) => return Err(map_xtdb_error(error)),
-            }
-
-            if run_status == RunStatus::WaitingHuman.as_str() {
-                // Atomically check that no pending approvals remain and
-                // transition waiting_human -> queued (lost-wakeup).
-                let pending_sql = format!(
-                    "SELECT CAST(_id AS VARCHAR) AS id, CAST(status AS VARCHAR) AS status, \
-                     CAST(fencing_token AS BIGINT) AS fencing_token \
-                     FROM runs WHERE _id = {}",
-                    uuid_literal(approval.run_id)
-                );
-                let current_rows = client
-                    .query(&pending_sql, &[])
-                    .await
-                    .map_err(map_xtdb_error)?;
-                if let Some(current) = current_rows.first() {
-                    let current_status = row_text(current, "status")?;
-                    let current_token = row_i64(current, "fencing_token")?;
-                    if current_status == RunStatus::WaitingHuman.as_str() {
-                        let other_pending_sql = format!(
-                            "SELECT CAST(_id AS VARCHAR) AS id FROM approvals \
-                             WHERE run_id = {} AND status = 'pending'",
-                            uuid_literal(approval.run_id)
-                        );
-                        let other_pending = client
-                            .query(&other_pending_sql, &[])
-                            .await
-                            .map_err(map_xtdb_error)?;
-                        if other_pending.is_empty() {
-                            let new_token = current_token
-                                .checked_add(1)
-                                .ok_or_else(|| AuthError::internal("fencing_token overflow"))?;
-                            let transition_id = Uuid::now_v7();
-                            let response = json!({
-                                "status": "queued",
-                                "fencing_token": new_token,
-                                "approval_id": approval_id,
-                            })
-                            .to_string();
-                            let journal_id = format!("{}:{transition_id}", approval.run_id);
-                            let resume_sql = format!(
-                                "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'waiting_human' AND fencing_token = {}::BIGINT), 'run fencing mismatch'; \
-                                 ASSERT NOT EXISTS (SELECT 1 FROM approvals WHERE run_id = {} AND status = 'pending'), 'other pending approvals remain'; \
-                                 UPDATE runs SET status = 'queued', fencing_token = {}::BIGINT WHERE _id = {}; \
-                                 INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'queued', resulting_fencing_token: {}::BIGINT, response: {} }};",
-                                uuid_literal(approval.run_id),
-                                current_token,
-                                uuid_literal(approval.run_id),
-                                new_token,
-                                uuid_literal(approval.run_id),
-                                sql_literal(&journal_id),
-                                uuid_literal(organization_id.as_uuid()),
-                                uuid_literal(approval.run_id),
-                                uuid_literal(transition_id),
-                                new_token,
-                                sql_literal(&response),
-                            );
-                            let resume_payload = json!({
-                                "transition_id": transition_id,
-                                "approval_id": approval_id,
-                                "from_status": "waiting_human",
-                                "to_status": "queued",
-                                "fencing_token": new_token,
-                                "resume_count_incremented": true,
-                                "cause": "approval_approved",
-                            })
-                            .to_string();
-                            let resume_events =
-                                vec![xfeat_xtdb::DomainEventInput::for_organization_member(
-                                    "run",
-                                    approval.run_id,
-                                    "run.resumed",
-                                    actor_member_id,
-                                    resume_payload.clone(),
-                                )];
-                            let resume_audits = vec![xfeat_xtdb::AuditEventInput::allow(
-                                actor_member_id,
-                                "run.resume",
-                                "run",
-                                approval.run_id,
-                                client_ip.clone(),
-                                resume_payload,
-                            )];
-                            match xfeat_xtdb::execute_domain_operation(
-                                &client,
-                                organization_id.as_uuid(),
-                                &resume_sql,
-                                &resume_events,
-                                &resume_audits,
-                            )
-                            .await
-                            {
-                                Ok(tx_id) => {
-                                    update_run_queue_after_resume(
-                                        &service,
-                                        identity.user_id,
-                                        organization_id,
-                                        approval.run_id,
-                                        new_token,
-                                        tx_id,
-                                    )
-                                    .await;
-                                }
-                                Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => {}
-                                Err(error) => return Err(map_xtdb_error(error)),
-                            }
-                        }
+                ApprovalMutationOutcome::Committed { tx_id } => {
+                    if let Some(new_token) = new_token {
+                        update_run_queue_after_resume(
+                            &service,
+                            identity.user_id,
+                            organization_id,
+                            approval.run_id,
+                            new_token,
+                            tx_id,
+                        )
+                        .await;
                     }
+                    Ok(json_response(200, response_body, false, Some(tx_id)))
+                }
+                ApprovalMutationOutcome::Replayed { status, body } => {
+                    Ok(json_response(status, body, true, None))
                 }
             }
-            let updated = fetch_approval(&client, approval_id)
-                .await?
-                .ok_or_else(|| AuthError::not_found("approval not found"))?;
-            Ok((StatusCode::OK, Json(updated)).into_response())
         }
         Decision::Reject => {
             if run_status == RunStatus::WaitingHuman.as_str() {
@@ -730,16 +838,24 @@ pub async fn decide_approval(
                         failed_payload,
                     ),
                 ];
-                match xfeat_xtdb::execute_domain_operation(
+                match execute_approval_mutation(
+                    &service,
                     &client,
                     organization_id.as_uuid(),
-                    &domain_sql,
-                    &events,
-                    &audits,
+                    actor_member_id,
+                    approval_id,
+                    idempotency_key.as_deref(),
+                    &body,
+                    &response_body,
+                    "APPROVAL_DECISION_CONFLICT",
+                    "approval or run changed concurrently",
+                    domain_sql,
+                    events,
+                    audits,
                 )
-                .await
+                .await?
                 {
-                    Ok(tx_id) => {
+                    ApprovalMutationOutcome::Committed { tx_id } => {
                         update_run_queue_after_failure(
                             &service,
                             identity.user_id,
@@ -749,14 +865,11 @@ pub async fn decide_approval(
                             tx_id,
                         )
                         .await;
+                        Ok(json_response(200, response_body, false, Some(tx_id)))
                     }
-                    Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => {
-                        return Err(AuthError::conflict(
-                            "APPROVAL_DECISION_CONFLICT",
-                            "approval or run changed concurrently",
-                        ));
+                    ApprovalMutationOutcome::Replayed { status, body } => {
+                        Ok(json_response(status, body, true, None))
                     }
-                    Err(error) => return Err(map_xtdb_error(error)),
                 }
             } else {
                 let domain_sql = format!(
@@ -782,29 +895,31 @@ pub async fn decide_approval(
                     client_ip,
                     approval_payload,
                 )];
-                match xfeat_xtdb::execute_domain_operation(
+                match execute_approval_mutation(
+                    &service,
                     &client,
                     organization_id.as_uuid(),
-                    &domain_sql,
-                    &events,
-                    &audits,
+                    actor_member_id,
+                    approval_id,
+                    idempotency_key.as_deref(),
+                    &body,
+                    &response_body,
+                    "APPROVAL_NOT_PENDING",
+                    "approval is no longer pending",
+                    domain_sql,
+                    events,
+                    audits,
                 )
-                .await
+                .await?
                 {
-                    Ok(_) => {}
-                    Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => {
-                        return Err(AuthError::conflict(
-                            "APPROVAL_NOT_PENDING",
-                            "approval is no longer pending",
-                        ));
+                    ApprovalMutationOutcome::Committed { tx_id } => {
+                        Ok(json_response(200, response_body, false, Some(tx_id)))
                     }
-                    Err(error) => return Err(map_xtdb_error(error)),
+                    ApprovalMutationOutcome::Replayed { status, body } => {
+                        Ok(json_response(status, body, true, None))
+                    }
                 }
             }
-            let updated = fetch_approval(&client, approval_id)
-                .await?
-                .ok_or_else(|| AuthError::not_found("approval not found"))?;
-            Ok((StatusCode::OK, Json(updated)).into_response())
         }
     }
 }

@@ -189,13 +189,13 @@ fn session_headers(session: &ApiSession) -> HashMap<String, String> {
     ])
 }
 
-async fn rest_json(
+async fn rest_json_with_headers(
     client: &reqwest::Client,
     method: reqwest::Method,
     url: &str,
     headers: &HashMap<String, String>,
     body: Option<&Value>,
-) -> TestResult<(StatusCode, Value)> {
+) -> TestResult<(StatusCode, reqwest::header::HeaderMap, Value)> {
     let mut request = client.request(method, url);
     for (name, value) in headers {
         request = request.header(name, value);
@@ -205,8 +205,20 @@ async fn rest_json(
     }
     let response = request.send().await?;
     let status = response.status();
+    let headers = response.headers().clone();
     let text = response.text().await?;
     let value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    Ok((status, headers, value))
+}
+
+async fn rest_json(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: &str,
+    headers: &HashMap<String, String>,
+    body: Option<&Value>,
+) -> TestResult<(StatusCode, Value)> {
+    let (status, _, value) = rest_json_with_headers(client, method, url, headers, body).await?;
     Ok((status, value))
 }
 
@@ -1019,16 +1031,36 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     )
     .await?;
     assert_eq!(owner_decide_status, StatusCode::FORBIDDEN);
-    let (decide_status, decided) = rest_json(
+    let approve_headers = {
+        let mut headers = session_headers(&lead_session);
+        headers.insert("idempotency-key".to_string(), "xf23-approve-1".to_string());
+        headers
+    };
+    let approve_body = json!({ "decision": "approve" });
+    let (decide_status, decide_headers, decided) = rest_json_with_headers(
         &http,
         reqwest::Method::POST,
         &format!("{base}/v1/approvals/{pending_a}/decide"),
-        &session_headers(&lead_session),
-        Some(&json!({ "decision": "approve" })),
+        &approve_headers,
+        Some(&approve_body),
     )
     .await?;
     assert_eq!(decide_status, StatusCode::OK, "{decided}");
     assert_eq!(decided["status"], json!("approved"));
+    assert!(
+        decide_headers
+            .get("x-tx-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some(),
+        "fresh approval decision must return X-Tx-Id"
+    );
+    assert_ne!(
+        decide_headers
+            .get("idempotency-replayed")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
     let (run_state, run_token) = run_status(&xtdb, pause_run).await?;
     assert_eq!((run_state.as_str(), run_token), ("queued", 3));
     let (q_status, q_token, _, resume, human_wait) = queue_row(&superuser, pause_run).await?;
@@ -1036,6 +1068,44 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     assert_eq!(q_token, 3);
     assert_eq!(resume, 1);
     assert!(human_wait.is_none());
+    let (replay_status, replay_headers, replayed) = rest_json_with_headers(
+        &http,
+        reqwest::Method::POST,
+        &format!("{base}/v1/approvals/{pending_a}/decide"),
+        &approve_headers,
+        Some(&approve_body),
+    )
+    .await?;
+    assert_eq!(replay_status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed, decided);
+    assert_eq!(
+        replay_headers
+            .get("idempotency-replayed")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    assert!(
+        replay_headers.get("x-tx-id").is_none(),
+        "replay must not return a fresh X-Tx-Id"
+    );
+    let (run_state, run_token) = run_status(&xtdb, pause_run).await?;
+    assert_eq!((run_state.as_str(), run_token), ("queued", 3));
+    let (q_status, q_token, _, resume, human_wait) = queue_row(&superuser, pause_run).await?;
+    assert_eq!((q_status.as_str(), q_token, resume), ("ready", 3, 1));
+    assert!(human_wait.is_none());
+    let (mismatch_status, _, mismatch_value) = rest_json_with_headers(
+        &http,
+        reqwest::Method::POST,
+        &format!("{base}/v1/approvals/{pending_a}/decide"),
+        &approve_headers,
+        Some(&json!({ "decision": "reject" })),
+    )
+    .await?;
+    assert_eq!(mismatch_status, StatusCode::CONFLICT, "{mismatch_value}");
+    assert_eq!(
+        mismatch_value["error"]["code"],
+        json!("IDEMPOTENCY_KEY_MISMATCH")
+    );
 
     // ---- 2. Multiple pending approvals: approve first stays waiting_human, reject second fails run ----
     let reject_run = seed_run(
@@ -1121,16 +1191,30 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     )
     .await?;
     assert_eq!(still_pending_status, StatusCode::OK, "{still_pending}");
-    let (st, rejected) = rest_json(
+    let reject_headers = {
+        let mut headers = session_headers(&lead_session);
+        headers.insert("idempotency-key".to_string(), "xf23-reject-2".to_string());
+        headers
+    };
+    let reject_body = json!({ "decision": "reject" });
+    let (st, reject_response_headers, rejected) = rest_json_with_headers(
         &http,
         reqwest::Method::POST,
         &format!("{base}/v1/approvals/{pending_r2}/decide"),
-        &session_headers(&lead_session),
-        Some(&json!({ "decision": "reject" })),
+        &reject_headers,
+        Some(&reject_body),
     )
     .await?;
     assert_eq!(st, StatusCode::OK, "{rejected}");
     assert_eq!(rejected["status"], json!("rejected"));
+    assert!(
+        reject_response_headers
+            .get("x-tx-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<i64>().ok())
+            .is_some(),
+        "fresh rejection must return X-Tx-Id"
+    );
     assert_eq!(approval_status(&xtdb, pending_r3).await?, "expired");
     let (run_state, run_token) = run_status(&xtdb, reject_run).await?;
     assert_eq!((run_state.as_str(), run_token), ("failed", 3));
@@ -1146,6 +1230,26 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
     assert_eq!(q_token, 3);
     assert!(human_wait.is_none());
     assert_eq!(lease_count(&superuser, reject_run).await?, 0);
+    let (reject_replay_status, reject_replay_headers, reject_replayed) = rest_json_with_headers(
+        &http,
+        reqwest::Method::POST,
+        &format!("{base}/v1/approvals/{pending_r2}/decide"),
+        &reject_headers,
+        Some(&reject_body),
+    )
+    .await?;
+    assert_eq!(reject_replay_status, StatusCode::OK, "{reject_replayed}");
+    assert_eq!(reject_replayed, rejected);
+    assert_eq!(
+        reject_replay_headers
+            .get("idempotency-replayed")
+            .and_then(|value| value.to_str().ok()),
+        Some("true")
+    );
+    assert!(reject_replay_headers.get("x-tx-id").is_none());
+    let (q_status, q_token, _, _, human_wait) = queue_row(&superuser, reject_run).await?;
+    assert_eq!((q_status.as_str(), q_token), ("completed", 3));
+    assert!(human_wait.is_none());
 
     // ---- 3. Pause lost-wakeup (all approvals already approved) ----
     let lw_run = seed_run(

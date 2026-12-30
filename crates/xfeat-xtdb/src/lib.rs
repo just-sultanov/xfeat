@@ -18,9 +18,9 @@ pub use pgwire_router::{DatabaseAllowlist, PgwireRouter};
 pub use repository::{
     AuditEventInput, DomainEventInput, DomainMutationOutcome, DomainMutationRequest,
     IdempotencyRequest, IdempotentTaskDependencyOutcome, IdempotentTaskDependencyRemovalOutcome,
-    RunTransitionOutcome, RunTransitionRequest, TaskDependencyOutcome,
+    MAX_DAG_CAS_ATTEMPTS, RunTransitionOutcome, RunTransitionRequest, TaskDependencyOutcome,
     TaskDependencyRemovalOutcome, TaskDependencyRemovalRequest, TaskDependencyRequest,
-    add_task_dependency, add_task_dependency_idempotent, execute_domain_mutation,
+    add_task_dependency, add_task_dependency_idempotent, dag_cas_backoff, execute_domain_mutation,
     execute_domain_operation, idempotency_record_id, lookup_idempotency_record,
     record_run_transition, remove_task_dependency, remove_task_dependency_idempotent,
 };

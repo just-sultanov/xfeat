@@ -92,6 +92,11 @@ fn router_config(kafka_port: u16) -> TestResult<XtdbTenantRouter> {
             region: "us-east-1".to_string(),
             path_style_access_enabled: true,
             auto_create_topic: true,
+            preflight_s3_endpoint: Some(env_or("XFEAT_XF18_S3_DATA_URL", "http://127.0.0.1:38433")),
+            preflight_kafka_bootstrap_servers: Some(env_or(
+                "XFEAT_XF18_KAFKA_BOOTSTRAP_SERVERS",
+                "127.0.0.1:39492",
+            )),
         },
         100,
     );
@@ -1252,6 +1257,10 @@ fn child_env_common(command: &mut Command, holder_id: &str, http_port: u16) -> T
         .env(
             "XFEAT_XF18_S3_DATA_URL",
             env_or("XFEAT_XF18_S3_DATA_URL", "http://127.0.0.1:38433"),
+        )
+        .env(
+            "XFEAT_XF18_KAFKA_BOOTSTRAP_SERVERS",
+            env_or("XFEAT_XF18_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:39492"),
         )
         .env(
             "XFEAT_XF18_S3_WORM_URL",

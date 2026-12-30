@@ -1160,7 +1160,13 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
         worker_v1::SandboxRuntime::Kata as i32
     );
     assert!(manifest.prompt_bundle_size_bytes > 0);
+    assert!(manifest.secret_names_bound.is_empty());
+    assert!(manifest.snapshot_system_time.is_some());
     assert!(manifest.snapshot_valid_time.is_some());
+    assert_eq!(
+        manifest.snapshot_system_time, manifest.snapshot_valid_time,
+        "snapshot system and valid time come from the same XTDB clock read"
+    );
     assert!(manifest.snapshot_tx_id >= 0);
     let first_valid = manifest.snapshot_valid_time;
     let first_prompt_key = manifest.prompt_bundle_s3_key.clone();

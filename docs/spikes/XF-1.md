@@ -6,7 +6,7 @@
 - Gate: Block 0 start gate; this task blocks Block 1 (`XF-15` and later) until every DoD item is verified.
 - Owning revision-7 control: `R7-BRAND-01` (name, domain and package namespace clearance).
 - DoD items covered here:
-  - `mise install && mise run check && mise run lint:naming && mise run dev:up` passes from a clean working tree;
+  - `mise install && mise run check && mise run typos:lint && mise run dev:up` passes from a clean working tree;
   - all six dev services pass healthchecks;
   - `/dev/kvm`, `kata-runtime` and `runsc` are confirmed on a KVM-capable runner (deferred: no KVM-capable runner is registered and hosted CI does not guarantee KVM/Kata/gVisor prerequisites — see Outcome);
   - brand/domain/package clearance has a documented outcome (package and domain ownership confirmed; formal trademark clearance deferred by the project owner on 2026-12-27 — see Clearance records).
@@ -55,7 +55,7 @@ From the repository root (requires Docker/Compose; `fnox` defaults are local-onl
 ```bash
 mise install
 mise run check
-mise run lint:naming
+mise run typos:lint
 mise run dev:up
 mise run dev:health
 mise run dev:down
@@ -65,7 +65,7 @@ Additional verification commands:
 
 ```bash
 # Naming lint negative test: add one forbidden token from docs/glossary.md §5.1.5 in an untracked file
-# then run `mise run lint:naming` (exits 1), delete the file and run it again (exits 0).
+# then run `mise run typos:lint` (exits 1), delete the file and run it again (exits 0).
 
 # Service versions and extensions
 docker compose -f deploy/docker-compose.dev.yml exec -T postgres \
@@ -96,17 +96,13 @@ check: ok
 
 `fnox check --all` also passes from an isolated directory with no parent/global `fnox.toml` (5 dev secrets, 1 `plain` provider), matching a clean CI runner.
 
-`mise run lint:naming`:
-
-```text
-lint:naming: ok
-```
+`mise run typos:lint` (which runs `typos --force-exclude .`) exited 0 with no diagnostics.
 
 The negative probe with one forbidden token from `docs/glossary.md §5.1.5` failed with exit code 1 and named the file/line; after removing the probe the task passed again. `Cargo.toml` declares `[workspace.lints.clippy] unwrap_used = "deny"` and `expect_used = "deny"`.
 
 ### Clean sequence
 
-`mise install && mise run check && mise run lint:naming && mise run dev:up` exited 0 with all named volumes removed beforehand (`docker compose down` + `docker volume rm`).
+`mise install && mise run check && mise run typos:lint && mise run dev:up` exited 0 with all named volumes removed beforehand (`docker compose down` + `docker volume rm`).
 
 The final health task printed:
 

@@ -14,17 +14,17 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, SandboxPolicy};
 use xfeat_pg::TenantPrincipal;
-use xfeat_xtdb::{AuditEventInput, DomainEventInput};
+use xfeat_xtdb::{AuditEventInput, DomainEventInput, MAX_DAG_CAS_ATTEMPTS, dag_cas_backoff};
 
 use super::{
-    audit_ip_hmac, begin_tenant_pg_mutation, execute_domain_mutation_http,
-    find_record_organization, finish_tenant_pg_mutation, load_context_snapshot,
-    load_organization_snapshot, map_policy_error, map_sql_error, map_xtdb_error,
-    optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
-    parse_json_text, parse_optional_i64_text, parse_optional_uuid_text, parse_sandbox_policy,
-    parse_uuid_text, policy_floor, resolve_single_organization, response_for_tenant_mutation,
-    row_opt_text, row_text, sql_literal, uuid_literal, validate_display_name, validate_slug,
-    xtdb_client_for,
+    DomainMutationHttpOutcome, audit_ip_hmac, begin_tenant_pg_mutation,
+    execute_domain_mutation_http, execute_domain_mutation_http_attempt, find_record_organization,
+    finish_tenant_pg_mutation, load_context_snapshot, load_organization_snapshot, map_policy_error,
+    map_sql_error, map_xtdb_error, optional_uuid_literal, organization_sandbox_policy,
+    parse_bool_text, parse_json_body, parse_json_text, parse_optional_i64_text,
+    parse_optional_uuid_text, parse_sandbox_policy, parse_uuid_text, policy_floor,
+    resolve_single_organization, response_for_tenant_mutation, row_opt_text, row_text, sql_literal,
+    uuid_literal, validate_display_name, validate_slug, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::{AuthContext, list_user_organizations};
@@ -734,24 +734,6 @@ pub(super) async fn create_team(
         .approval_escalation_timeout_sec
         .map(|value| format!("{value}::BIGINT"))
         .unwrap_or_else(|| "NULL".to_string());
-    let domain_sql = format!(
-        "ASSERT NOT EXISTS (SELECT 1 FROM teams WHERE slug = {}), 'slug conflict'; \
-         ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {}), 'teams dag scope missing'; \
-         INSERT INTO teams RECORDS {{ _id: {}, organization_id: {}, parent_team_id: {}, \
-         slug: {}, display_name: {}, default_skill_bundles: {}, \
-         approval_escalation_timeout_sec: {} }}; \
-         UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
-        sql_literal(&slug),
-        sql_literal(&scope_id),
-        uuid_literal(team_id),
-        uuid_literal(organization_id.as_uuid()),
-        optional_uuid_literal(request.parent_team_id),
-        sql_literal(&slug),
-        sql_literal(&display_name),
-        sql_literal(&serde_json::to_string(&default_skill_bundles)?),
-        timeout_literal,
-        sql_literal(&scope_id),
-    );
     let events = vec![DomainEventInput::for_organization_member(
         "team",
         team_id,
@@ -767,26 +749,68 @@ pub(super) async fn create_team(
         audit_ip_hmac(&service, &peer),
         json!({ "slug": slug }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "POST",
-        "/v1/teams",
-        &headers,
-        &body,
-        "team",
-        team_id,
-        201,
-        &response_body,
-        "SLUG_ALREADY_EXISTS",
-        "a team with this slug already exists",
-        domain_sql,
-        events,
-        audits,
-    )
-    .await
+    let mut attempts = 0_u32;
+    let mut retries = 0_u32;
+    loop {
+        let version = dag_version(&client, &scope_id).await?;
+        let domain_sql = format!(
+            "ASSERT NOT EXISTS (SELECT 1 FROM teams WHERE slug = {}), 'slug conflict'; \
+             ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}::BIGINT), 'teams dag version conflict'; \
+             INSERT INTO teams RECORDS {{ _id: {}, organization_id: {}, parent_team_id: {}, \
+             slug: {}, display_name: {}, default_skill_bundles: {}, \
+             approval_escalation_timeout_sec: {} }}; \
+             UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
+            sql_literal(&slug),
+            sql_literal(&scope_id),
+            version,
+            uuid_literal(team_id),
+            uuid_literal(organization_id.as_uuid()),
+            optional_uuid_literal(request.parent_team_id),
+            sql_literal(&slug),
+            sql_literal(&display_name),
+            sql_literal(&serde_json::to_string(&default_skill_bundles)?),
+            timeout_literal,
+            sql_literal(&scope_id),
+        );
+        attempts = attempts.saturating_add(1);
+        match execute_domain_mutation_http_attempt(
+            &service,
+            &client,
+            organization_id.as_uuid(),
+            ctx.organization_member_id.as_uuid(),
+            "POST",
+            "/v1/teams",
+            &headers,
+            &body,
+            "team",
+            team_id,
+            201,
+            &response_body,
+            &domain_sql,
+            &events,
+            &audits,
+        )
+        .await?
+        {
+            DomainMutationHttpOutcome::Response(response) => return Ok(response),
+            DomainMutationHttpOutcome::AssertConflict => {
+                if dag_version(&client, &scope_id).await? == version {
+                    return Err(AuthError::conflict(
+                        "SLUG_ALREADY_EXISTS",
+                        "a team with this slug already exists",
+                    ));
+                }
+                if attempts >= MAX_DAG_CAS_ATTEMPTS {
+                    return Err(AuthError::conflict(
+                        "TEAM_DAG_CONFLICT",
+                        "team hierarchy changed concurrently",
+                    ));
+                }
+                retries = retries.saturating_add(1);
+                tokio::time::sleep(dag_cas_backoff(team_id, retries)).await;
+            }
+        }
+    }
 }
 
 pub(super) async fn list_teams(
