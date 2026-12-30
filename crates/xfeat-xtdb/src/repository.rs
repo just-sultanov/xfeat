@@ -22,18 +22,26 @@ pub const MAX_DAG_CAS_ATTEMPTS: u32 = 64;
 const DAG_RETRY_BASE_MS: u64 = 25;
 const DAG_RETRY_CAP_MS: u64 = 125;
 
-fn sql_literal(value: &str) -> String {
+/// Formats a string as an XTDB SQL single-quoted literal, doubling `'`.
+pub fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn uuid_literal(value: Uuid) -> String {
+/// Formats a UUID as an XTDB `UUID '...'` SQL literal.
+pub fn uuid_literal(value: Uuid) -> String {
     format!("UUID '{value}'")
 }
 
-fn optional_uuid_literal(value: Option<Uuid>) -> String {
+/// Formats an optional UUID as `NULL` or an XTDB UUID SQL literal.
+pub fn optional_uuid_literal(value: Option<Uuid>) -> String {
     value
         .map(uuid_literal)
         .unwrap_or_else(|| "NULL".to_string())
+}
+
+/// Formats a UTC timestamp as an XTDB microsecond RFC 3339 string with `Z`.
+pub fn format_xtdb_timestamp(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
 fn validate_json(field: &str, value: &str) -> Result<(), XtdbError> {
@@ -263,10 +271,7 @@ fn audit_event_insert_sql(
 }
 
 fn idempotency_insert_sql(organization_id: Uuid, idempotency: &IdempotencyWrite<'_>) -> String {
-    let expires_at = idempotency
-        .request
-        .expires_at
-        .to_rfc3339_opts(SecondsFormat::Micros, true);
+    let expires_at = format_xtdb_timestamp(idempotency.request.expires_at);
     format!(
         "INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: {}, principal_id: {}, method: {}, path: {}, request_hash: {}, result_entity_type: {}, result_entity_id: {}, response_status: {}::BIGINT, response_body: {}, expires_at: TIMESTAMP {} }}; ",
         sql_literal(idempotency.record_id),
@@ -1683,6 +1688,47 @@ mod tests {
         assert_eq!(
             dag_retry_seed(&request),
             Uuid::from_u128(0x02b0_0000_0000_9001_8000_0000_0000_006b)
+        );
+    }
+
+    #[test]
+    fn sql_literal_escapes_single_quotes() {
+        assert_eq!(sql_literal("plain"), "'plain'");
+        assert_eq!(sql_literal("it's"), "'it''s'");
+        assert_eq!(sql_literal("a'b''c"), "'a''b''''c'");
+    }
+
+    #[test]
+    fn uuid_literal_formats_uuid_keyword() {
+        let value = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0002);
+        assert_eq!(
+            uuid_literal(value),
+            "UUID '01900000-0000-7000-8000-000000000002'"
+        );
+    }
+
+    #[test]
+    fn optional_uuid_literal_formats_null_and_some() {
+        assert_eq!(optional_uuid_literal(None), "NULL");
+        let value = Uuid::from_u128(0x0190_0000_0000_7000_8000_0000_0000_0003);
+        assert_eq!(
+            optional_uuid_literal(Some(value)),
+            "UUID '01900000-0000-7000-8000-000000000003'"
+        );
+    }
+
+    #[test]
+    fn format_xtdb_timestamp_pins_microseconds_and_utc_suffix() {
+        assert_eq!(
+            format_xtdb_timestamp(test_expiry()),
+            "2026-01-02T03:04:05.120000Z"
+        );
+        let Ok(offset) = DateTime::parse_from_rfc3339("2026-01-02T05:04:05.123456+02:00") else {
+            panic!("offset timestamp must parse");
+        };
+        assert_eq!(
+            format_xtdb_timestamp(offset.with_timezone(&Utc)),
+            "2026-01-02T03:04:05.123456Z"
         );
     }
 }

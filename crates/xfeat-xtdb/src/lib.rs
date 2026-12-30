@@ -21,8 +21,9 @@ pub use repository::{
     MAX_DAG_CAS_ATTEMPTS, RunTransitionOutcome, RunTransitionRequest, TaskDependencyOutcome,
     TaskDependencyRemovalOutcome, TaskDependencyRemovalRequest, TaskDependencyRequest,
     add_task_dependency, add_task_dependency_idempotent, dag_cas_backoff, execute_domain_mutation,
-    execute_domain_operation, idempotency_record_id, lookup_idempotency_record,
-    record_run_transition, remove_task_dependency, remove_task_dependency_idempotent,
+    execute_domain_operation, format_xtdb_timestamp, idempotency_record_id,
+    lookup_idempotency_record, optional_uuid_literal, record_run_transition,
+    remove_task_dependency, remove_task_dependency_idempotent, sql_literal, uuid_literal,
 };
 pub use router::{
     AttachOutcome, IsolationMode, KafkaClusterSettings, LocalClusterSettings, LogBackend,

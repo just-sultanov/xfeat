@@ -17,7 +17,9 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 use xfeat_core::{FailureKind, OrganizationId, TaskStatus, classify_failure};
 use xfeat_pg::{PgError, TenantPrincipal, TenantSigner, TenantTx};
-use xfeat_xtdb::{AuditEventInput, DomainEventInput, XtdbClient, XtdbError, XtdbTenantRouter};
+use xfeat_xtdb::{
+    AuditEventInput, DomainEventInput, XtdbClient, XtdbError, XtdbTenantRouter, uuid_literal,
+};
 
 use crate::leader::{LeaderError, LeaderFence, verify_leader_epoch};
 use crate::metrics::Metrics;
@@ -1163,10 +1165,6 @@ impl LeaseReaper {
         }
         Ok(report)
     }
-}
-
-fn uuid_literal(value: Uuid) -> String {
-    format!("UUID '{value}'")
 }
 
 fn sql_string_literal(value: &str) -> String {

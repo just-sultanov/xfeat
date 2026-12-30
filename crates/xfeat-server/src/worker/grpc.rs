@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::Row as _;
 use tokio::net::TcpListener;
@@ -45,7 +45,8 @@ use xfeat_proto::worker_v1::{
 use xfeat_store::{BlobStoreContext, S3BlobStore};
 use xfeat_xtdb::{
     AuditEventInput, DomainEventInput, RunTransitionRequest, XtdbClient, XtdbError,
-    XtdbTenantRouter, execute_domain_operation, record_run_transition,
+    XtdbTenantRouter, execute_domain_operation, format_xtdb_timestamp, record_run_transition,
+    sql_literal, uuid_literal as uuid_sql_literal,
 };
 
 use super::ca::{
@@ -525,14 +526,6 @@ fn grpc_error_from_xtdb(error: XtdbError) -> Status {
     }
 }
 
-fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn uuid_sql_literal(value: Uuid) -> String {
-    format!("UUID '{value}'")
-}
-
 fn proto_timestamp(value: DateTime<Utc>) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: value.timestamp(),
@@ -553,10 +546,6 @@ fn parse_xtdb_timestamp(text: &str) -> Result<DateTime<Utc>, Status> {
     DateTime::parse_from_rfc3339(&spaced)
         .map(|value| value.with_timezone(&Utc))
         .map_err(|error| Status::internal(format!("invalid XTDB timestamp '{text}': {error}")))
-}
-
-fn format_xtdb_timestamp(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
 fn scope_from_proto(value: i32) -> Result<WorkerNodeScope, Status> {
@@ -2952,7 +2941,7 @@ impl WorkerGrpcService {
                 + chrono::Duration::seconds(
                     i64::try_from(human_wait_timeout_sec).unwrap_or(i64::MAX),
                 );
-            let deadline_text = deadline.to_rfc3339_opts(SecondsFormat::Micros, true);
+            let deadline_text = format_xtdb_timestamp(deadline);
             domain_sql.push_str(&format!(
                 "UPDATE approvals SET expires_at = TIMESTAMP {} \
                  WHERE run_id = {} AND status = 'pending'; ",

@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::Mutex;
@@ -14,7 +14,7 @@ use tokio_postgres::Row;
 use uuid::Uuid;
 use xfeat_core::OrganizationId;
 use xfeat_pg::{TenantPrincipal, TenantSigner, TenantTx};
-use xfeat_xtdb::{XtdbClient, XtdbTenantRouter};
+use xfeat_xtdb::{XtdbClient, XtdbTenantRouter, format_xtdb_timestamp};
 
 use crate::leader::LeaderFence;
 use crate::metrics::Metrics;
@@ -361,7 +361,7 @@ impl Reconciler {
         client: &XtdbClient,
         since: DateTime<Utc>,
     ) -> Result<(u64, HashMap<String, HashSet<Uuid>>), ProjectorError> {
-        let timestamp = since.to_rfc3339_opts(SecondsFormat::Micros, true);
+        let timestamp = format_xtdb_timestamp(since);
         let rows = client
             .query(
                 "SELECT CAST(d.entity_type AS VARCHAR) AS entity_type, \

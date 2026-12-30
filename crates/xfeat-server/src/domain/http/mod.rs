@@ -192,19 +192,7 @@ pub(super) fn validate_display_name(value: &str) -> Result<String, AuthError> {
     Ok(value.to_string())
 }
 
-pub(super) fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-pub(super) fn uuid_literal(value: Uuid) -> String {
-    format!("UUID '{value}'")
-}
-
-pub(super) fn optional_uuid_literal(value: Option<Uuid>) -> String {
-    value
-        .map(uuid_literal)
-        .unwrap_or_else(|| "NULL".to_string())
-}
+pub(super) use xfeat_xtdb::{optional_uuid_literal, sql_literal, uuid_literal};
 
 pub(super) fn hex_encode(bytes: &[u8]) -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";

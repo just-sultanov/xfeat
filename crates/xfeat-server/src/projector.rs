@@ -16,7 +16,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 use xfeat_core::OrganizationId;
 use xfeat_pg::{PgError, TenantPrincipal, TenantSigner, TenantTx};
-use xfeat_xtdb::{XtdbClient, XtdbError, XtdbTenantRouter};
+use xfeat_xtdb::{XtdbClient, XtdbError, XtdbTenantRouter, format_xtdb_timestamp};
 
 use crate::leader::{LeaderError, LeaderFence, verify_leader_epoch};
 use crate::metrics::Metrics;
@@ -259,10 +259,6 @@ impl HandlerRegistry {
             Ok(HandlerOutcome::Applied)
         }
     }
-}
-
-fn format_xtdb_timestamp(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
 fn parse_xtdb_timestamp(text: &str) -> Result<DateTime<Utc>, HandlerError> {

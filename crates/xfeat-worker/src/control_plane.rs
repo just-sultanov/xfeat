@@ -11,7 +11,7 @@ use std::fmt;
 use serde_json::json;
 use tokio_postgres::{Client, Row};
 use uuid::Uuid;
-use xfeat_xtdb::XtdbClient;
+use xfeat_xtdb::{XtdbClient, sql_literal, uuid_literal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseOutcome {
@@ -121,14 +121,6 @@ impl From<tokio_postgres::Error> for ControlPlaneError {
     fn from(error: tokio_postgres::Error) -> Self {
         Self::Pg(error)
     }
-}
-
-fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn uuid_literal(value: Uuid) -> String {
-    format!("UUID '{value}'")
 }
 
 fn xtdb_error(committed: bool, error: impl fmt::Display) -> ControlPlaneError {
