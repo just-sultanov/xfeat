@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
-use xfeat_pg::{TenantPrincipal, TenantTx};
+use xfeat_pg::TenantPrincipal;
 use xfeat_proto::{
     IDEMPOTENCY_KEY_HEADER, MAX_REQUEST_BODY_BYTES, X_ALLOW_STALE_READ_HEADER, X_MIN_TX_ID_HEADER,
     X_TX_ID_HEADER,
@@ -34,12 +34,9 @@ use crate::auth_context::{
     AuthContext, OrganizationRole, ProjectRole, list_user_organizations, parse_organization_id,
     resolve_project_organization,
 };
-use crate::http_response::{JsonResponseEnvelope, NoContentBehavior, build_json_response};
 use crate::http_support::{load_context, map_db_error, min_tx_id_middleware, parse_json};
-use crate::idempotency::{
-    HttpReply, IdempotentOutcome, PendingTenantIdempotency, TenantIdempotencyStart,
-    begin_tenant_pg_idempotency, finish_tenant_pg_idempotency, idempotency_key,
-};
+use crate::idempotency::HttpReply;
+use crate::tenant_mutation::{MutationStart, TenantMutation, begin_tenant_mutation};
 
 pub fn iam_router(service: IamService) -> Router {
     Router::new()
@@ -130,85 +127,6 @@ pub async fn spawn_api_server(
         shutdown_tx,
         task,
     })
-}
-
-pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
-    let replayed = outcome.replayed();
-    let reply = outcome.into_reply();
-    build_json_response(JsonResponseEnvelope {
-        status: reply.status,
-        body: reply.body,
-        replayed,
-        cache_control_no_store: false,
-        tx_id: None,
-        no_content: NoContentBehavior::EmptyBody,
-    })
-}
-
-pub(crate) enum MutationStart {
-    Execute {
-        tx: TenantTx,
-        pending: Option<crate::idempotency::PendingTenantIdempotency>,
-    },
-    Replayed(Response),
-}
-
-pub(crate) async fn begin_tenant_mutation(
-    service: &IamService,
-    identity_user_id: UserId,
-    organization_id: OrganizationId,
-    method: &str,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<MutationStart, AuthError> {
-    let key = idempotency_key(headers)?;
-    let mut tx = service
-        .pools
-        .begin_tenant_tx(
-            organization_id,
-            TenantPrincipal::InteractiveUser(identity_user_id),
-            &service.signer,
-        )
-        .await?;
-    let pending = match begin_tenant_pg_idempotency(
-        &mut tx,
-        organization_id,
-        identity_user_id,
-        method,
-        path,
-        key.as_deref(),
-        body,
-        service.idempotency_ttl,
-    )
-    .await?
-    {
-        TenantIdempotencyStart::Execute(pending) => pending,
-        TenantIdempotencyStart::Replayed(reply) => {
-            tx.rollback().await?;
-            return Ok(MutationStart::Replayed(reply_response(
-                IdempotentOutcome::Replayed(reply),
-            )));
-        }
-    };
-    Ok(MutationStart::Execute { tx, pending })
-}
-
-struct TenantMutation {
-    tx: TenantTx,
-    pending: Option<PendingTenantIdempotency>,
-}
-
-impl TenantMutation {
-    fn connection(&mut self) -> &mut PgConnection {
-        self.tx.connection()
-    }
-
-    async fn finish(mut self, reply: HttpReply) -> Result<Response, AuthError> {
-        finish_tenant_pg_idempotency(&mut self.tx, &self.pending, &reply).await?;
-        self.tx.commit().await?;
-        Ok(reply_response(IdempotentOutcome::Executed(reply)))
-    }
 }
 
 fn validate_display_name(display_name: &str) -> Result<(), AuthError> {
@@ -385,9 +303,9 @@ pub(crate) async fn update_organization(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     ctx.require_organization_admin()?;
     let current_summary = fetch_organization_summary(mutation.connection()).await?;
     let validated = validate_update_organization(&ctx, &current_summary, request)?;
@@ -586,9 +504,9 @@ async fn create_organization_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     if fetch_membership_role(mutation.connection(), organization_id, request.user_id)
         .await?
         .is_some()
@@ -697,9 +615,9 @@ async fn update_organization_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     lock_organization_owners(mutation.connection(), organization_id).await?;
     let existing_role =
         fetch_membership_role(mutation.connection(), organization_id, user_uuid).await?;
@@ -755,9 +673,9 @@ async fn delete_organization_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     lock_organization_owners(mutation.connection(), organization_id).await?;
     let existing_role =
         fetch_membership_role(mutation.connection(), organization_id, user_uuid).await?;
@@ -894,9 +812,9 @@ async fn create_project_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     ctx.require_can_manage_project(project_id)?;
     if fetch_membership_role(mutation.connection(), organization_id, request.user_id)
         .await?
@@ -985,9 +903,9 @@ async fn update_project_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     ctx.require_can_manage_project(project_id)?;
     let updated = sqlx::query(
         "UPDATE organization_membership_projects SET project_role = $4 \
@@ -1052,9 +970,9 @@ async fn delete_project_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     ctx.require_can_manage_project(project_id)?;
     let deleted = sqlx::query(
         "DELETE FROM organization_membership_projects \
@@ -1176,9 +1094,9 @@ async fn update_my_profile(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     ctx.require_not_auditor()?;
     if request.display_name.is_none() && request.email.is_none() {
         return Err(AuthError::validation(
@@ -1345,9 +1263,9 @@ async fn create_agent_grant(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     for project_id in &request.project_ids {
         ctx.require_can_manage_project(*project_id)?;
     }
@@ -1530,9 +1448,9 @@ async fn delete_agent_grant(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     ctx.require_not_auditor()?;
     let project_ids: Option<Vec<Uuid>> = sqlx::query_scalar(
         "SELECT project_ids FROM agent_grants \
@@ -1654,9 +1572,9 @@ pub(crate) async fn create_invitation(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     ctx.require_can_invite(request.role)?;
     let token = random_hex_token()?;
     let token_sha256 = sha256_hex(token.as_bytes());

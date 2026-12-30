@@ -18,21 +18,20 @@ use xfeat_xtdb::{AuditEventInput, DomainEventInput, MAX_DAG_CAS_ATTEMPTS, dag_ca
 
 use super::{
     DomainMutation, DomainMutationHttpOutcome, RecordTable, audit_ip_hmac,
-    begin_tenant_pg_mutation, execute_domain_mutation_http, execute_domain_mutation_http_attempt,
-    find_record_organization_in_table, finish_tenant_pg_mutation, load_context_snapshot,
-    load_organization_snapshot, map_policy_error, map_sql_error, map_xtdb_error,
-    optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
-    parse_json_text, parse_optional_i64_text, parse_optional_uuid_text, parse_sandbox_policy,
-    parse_uuid_text, policy_floor, resolve_single_organization, response_for_tenant_mutation,
-    row_opt_text, row_text, sql_literal, uuid_literal, validate_display_name, validate_slug,
-    xtdb_client_for,
+    execute_domain_mutation_http, execute_domain_mutation_http_attempt,
+    find_record_organization_in_table, load_context_snapshot, load_organization_snapshot,
+    map_policy_error, map_sql_error, map_xtdb_error, optional_uuid_literal,
+    organization_sandbox_policy, parse_bool_text, parse_json_body, parse_json_text,
+    parse_optional_i64_text, parse_optional_uuid_text, parse_sandbox_policy, parse_uuid_text,
+    policy_floor, resolve_single_organization, row_opt_text, row_text, sql_literal, uuid_literal,
+    validate_display_name, validate_slug, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::AuthContext;
 use crate::http_support::load_context;
 use crate::iam::IamService;
-use crate::iam::http::MutationStart;
 use crate::idempotency::HttpReply;
+use crate::tenant_mutation::{MutationStart, TenantMutation, begin_tenant_mutation};
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ProjectView {
@@ -1182,7 +1181,7 @@ pub(super) async fn add_team_member(
     if !team_exists(&client, organization_id.as_uuid(), team_id).await? {
         return Err(AuthError::not_found("team not found"));
     }
-    let (mut tx, pending) = match begin_tenant_pg_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1194,17 +1193,17 @@ pub(super) async fn add_team_member(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
-    require_team_manager(&mut tx, &ctx, organization_id, team_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
+    require_team_manager(mutation.transaction(), &ctx, organization_id, team_id).await?;
     let member_role: Option<String> = sqlx::query_scalar(
         "SELECT role FROM organization_memberships \
          WHERE organization_id = $1::UUID AND user_id = $2::UUID",
     )
     .bind(organization_id.as_uuid())
     .bind(request.user_id)
-    .fetch_optional(tx.connection())
+    .fetch_optional(mutation.connection())
     .await?;
     let Some(member_role) = member_role else {
         return Err(AuthError::validation(
@@ -1216,7 +1215,13 @@ pub(super) async fn add_team_member(
             "organization_auditor role cannot hold a team membership",
         ));
     }
-    let existing = team_membership_role(&mut tx, organization_id, team_id, request.user_id).await?;
+    let existing = team_membership_role(
+        mutation.transaction(),
+        organization_id,
+        team_id,
+        request.user_id,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO team_memberships (organization_id, team_id, user_id, team_role) \
          VALUES ($1::UUID, $2::UUID, $3::UUID, $4) \
@@ -1227,7 +1232,7 @@ pub(super) async fn add_team_member(
     .bind(team_id)
     .bind(request.user_id)
     .bind(team_role.as_str())
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_sql_error)?;
     let created_at: DateTime<Utc> = sqlx::query_scalar(
@@ -1237,7 +1242,7 @@ pub(super) async fn add_team_member(
     .bind(organization_id.as_uuid())
     .bind(team_id)
     .bind(request.user_id)
-    .fetch_one(tx.connection())
+    .fetch_one(mutation.connection())
     .await?;
     let reply = HttpReply {
         status: if existing.is_some() { 200 } else { 201 },
@@ -1248,9 +1253,7 @@ pub(super) async fn add_team_member(
             created_at,
         })?,
     };
-    finish_tenant_pg_mutation(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(response_for_tenant_mutation(reply, false))
+    mutation.finish(reply).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1279,7 +1282,7 @@ pub(super) async fn remove_team_member(
     };
     let (organization_id, client) = locate_team(&service, identity.user_id, team_id).await?;
     let _ = client;
-    let (mut tx, pending) = match begin_tenant_pg_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1291,10 +1294,10 @@ pub(super) async fn remove_team_member(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
-    require_team_manager(&mut tx, &ctx, organization_id, team_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
+    require_team_manager(mutation.transaction(), &ctx, organization_id, team_id).await?;
     let deleted = sqlx::query(
         "DELETE FROM team_memberships \
          WHERE organization_id = $1::UUID AND team_id = $2::UUID AND user_id = $3::UUID",
@@ -1302,7 +1305,7 @@ pub(super) async fn remove_team_member(
     .bind(organization_id.as_uuid())
     .bind(team_id)
     .bind(user_id)
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_sql_error)?;
     if deleted.rows_affected() == 0 {
@@ -1312,9 +1315,7 @@ pub(super) async fn remove_team_member(
         status: 204,
         body: Value::Null,
     };
-    finish_tenant_pg_mutation(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(response_for_tenant_mutation(reply, false))
+    mutation.finish(reply).await
 }
 
 #[cfg(test)]

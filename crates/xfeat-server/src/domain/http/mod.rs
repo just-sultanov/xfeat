@@ -43,11 +43,7 @@ pub(super) use crate::http_support::{
     RecordTable, find_record_organization_in_table, map_db_error as map_sql_error, map_xtdb_error,
     parse_json as parse_json_body, xtdb_client_for,
 };
-pub(super) use crate::iam::http::begin_tenant_mutation as begin_tenant_pg_mutation;
-pub(super) use crate::idempotency::{
-    finish_tenant_pg_idempotency as finish_tenant_pg_mutation,
-    idempotency_key as idempotency_key_header,
-};
+pub(super) use crate::idempotency::idempotency_key as idempotency_key_header;
 
 pub fn domain_router(service: IamService) -> Router {
     Router::new()
@@ -282,17 +278,6 @@ pub(super) fn json_response(
 
 pub(super) fn bootstrap_replay_response(reply: HttpReply, replayed: bool) -> Response {
     json_response(reply.status, reply.body, replayed, None)
-}
-
-pub(super) fn response_for_tenant_mutation(reply: HttpReply, replayed: bool) -> Response {
-    build_json_response(JsonResponseEnvelope {
-        status: reply.status,
-        body: reply.body,
-        replayed,
-        cache_control_no_store: false,
-        tx_id: None,
-        no_content: NoContentBehavior::EmptyBody,
-    })
 }
 
 fn read_column<'r, T>(row: &'r tokio_postgres::Row, column: &str) -> Result<T, AuthError>

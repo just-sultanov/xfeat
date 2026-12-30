@@ -25,13 +25,9 @@ use crate::auth_context::list_user_organizations;
 use crate::domain::xtdb_schema::organization_database_initialization_sql;
 use crate::http_support::load_context;
 use crate::iam::IamService;
-use crate::iam::http::{
-    MutationStart, OrganizationView, begin_tenant_mutation, fetch_organization_summary,
-};
-use crate::idempotency::{
-    BootstrapIdempotencyStart, HttpReply, finish_bootstrap_pg_idempotency,
-    finish_tenant_pg_idempotency,
-};
+use crate::iam::http::{OrganizationView, fetch_organization_summary};
+use crate::idempotency::{BootstrapIdempotencyStart, HttpReply, finish_bootstrap_pg_idempotency};
+use crate::tenant_mutation::{MutationStart, TenantMutation, begin_tenant_mutation};
 
 #[derive(sqlx::FromRow)]
 struct ChildOrganizationRow {
@@ -1004,7 +1000,7 @@ pub(super) async fn update_child_policy_floor(
         (parent_id, child_uuid)
     };
 
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         parent_organization_id,
@@ -1016,15 +1012,20 @@ pub(super) async fn update_child_policy_floor(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut tx, identity.user_id, parent_organization_id).await?;
+    let ctx = load_context(
+        mutation.transaction(),
+        identity.user_id,
+        parent_organization_id,
+    )
+    .await?;
     ctx.require_organization_owner()?;
     let current_row: Option<(Uuid, Value)> = sqlx::query_as(
         "SELECT id, parent_policy_floor FROM list_child_organizations() WHERE id = $1::UUID",
     )
     .bind(child_uuid)
-    .fetch_optional(tx.connection())
+    .fetch_optional(mutation.connection())
     .await?;
     let Some((_, current_floor)) = current_row else {
         return Err(AuthError::not_found("child organization not found"));
@@ -1034,7 +1035,7 @@ pub(super) async fn update_child_policy_floor(
     sqlx::query("SELECT update_child_policy_floor($1::UUID, $2::JSONB)")
         .bind(child_uuid)
         .bind(sqlx::types::Json(&proposed_policy))
-        .execute(tx.connection())
+        .execute(mutation.connection())
         .await
         .map_err(map_sql_error)?;
     let reply = HttpReply {
@@ -1044,9 +1045,7 @@ pub(super) async fn update_child_policy_floor(
             "parent_policy_floor": proposed_policy,
         }),
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(super::response_for_tenant_mutation(reply, false))
+    mutation.finish(reply).await
 }
 
 #[derive(Debug, Serialize)]
@@ -1172,7 +1171,7 @@ pub(super) async fn delete_invitation(
             request.invitation_id
         }
     };
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1184,16 +1183,16 @@ pub(super) async fn delete_invitation(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation::new(tx, pending),
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(mutation.transaction(), identity.user_id, organization_id).await?;
     let role: Option<String> = sqlx::query_scalar(
         "SELECT role FROM organization_invitations \
          WHERE organization_id = $1::UUID AND id = $2::UUID FOR UPDATE",
     )
     .bind(organization_id.as_uuid())
     .bind(invitation_id)
-    .fetch_optional(tx.connection())
+    .fetch_optional(mutation.connection())
     .await?;
     let Some(role) = role
         .as_deref()
@@ -1207,16 +1206,14 @@ pub(super) async fn delete_invitation(
     )
     .bind(organization_id.as_uuid())
     .bind(invitation_id)
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_sql_error)?;
     let reply = HttpReply {
         status: 204,
         body: Value::Null,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(super::response_for_tenant_mutation(reply, false))
+    mutation.finish(reply).await
 }
 
 #[derive(Debug, Serialize)]

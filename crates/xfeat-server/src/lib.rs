@@ -24,6 +24,7 @@ pub mod reaper;
 pub mod reconciler;
 pub mod run_jwt;
 pub mod stale_read;
+pub(crate) mod tenant_mutation;
 pub mod worker;
 pub mod worm_audit;
 
