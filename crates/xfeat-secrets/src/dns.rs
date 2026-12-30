@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 
 use crate::EgressError;
@@ -16,15 +17,19 @@ impl IpResolver for SystemIpResolver {
         let addresses = (host, port)
             .to_socket_addrs()
             .map_err(|error| EgressError::ResolveFailed(error.to_string()))?;
-        let mut ips = Vec::new();
-        for address in addresses {
-            let ip = address.ip();
-            if !ips.contains(&ip) {
-                ips.push(ip);
-            }
-        }
-        Ok(ips)
+        Ok(deduplicate_ips(addresses.map(|address| address.ip())))
     }
+}
+
+fn deduplicate_ips(addresses: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut seen = HashSet::new();
+    let mut ips = Vec::new();
+    for ip in addresses {
+        if seen.insert(ip) {
+            ips.push(ip);
+        }
+    }
+    ips
 }
 
 /// Resolves the upstream name and pins the single verified IP address.
@@ -40,18 +45,13 @@ pub fn resolve_and_pin(
         return Err(EgressError::InvalidUpstream("invalid host length"));
     }
     let addresses = resolver.resolve(host, port)?;
-    if addresses.is_empty() {
+    let Some(&first) = addresses.first() else {
         return Err(EgressError::NoGlobalAddress);
+    };
+    if let Some(address) = addresses.iter().find(|address| !is_global_ip(**address)) {
+        return Err(EgressError::NonGlobalAddress(address.to_string()));
     }
-    for address in &addresses {
-        if !is_global_ip(*address) {
-            return Err(EgressError::NonGlobalAddress(address.to_string()));
-        }
-    }
-    addresses
-        .first()
-        .copied()
-        .ok_or(EgressError::NoGlobalAddress)
+    Ok(first)
 }
 
 /// Strict `is_global` filter for IPv4 and IPv6 addresses.
@@ -140,7 +140,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Mutex;
 
-    use super::{IpResolver, is_global_ip, resolve_and_pin};
+    use super::{IpResolver, deduplicate_ips, is_global_ip, resolve_and_pin};
     use crate::EgressError;
 
     fn ipv4(value: &str) -> Result<IpAddr, std::net::AddrParseError> {
@@ -250,6 +250,44 @@ mod tests {
         assert!(matches!(rebound, Err(EgressError::NonGlobalAddress(_))));
         let mapped = resolve_and_pin("api.example.test", 443, &resolver);
         assert!(matches!(mapped, Err(EgressError::NonGlobalAddress(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_and_pin_rejects_empty_and_mixed_answers() -> Result<(), Box<dyn std::error::Error>> {
+        let resolver = ScriptedResolver {
+            answers: Mutex::new(vec![
+                vec![],
+                vec![ipv4("93.184.216.34")?, ipv4("169.254.169.254")?],
+                vec![ipv4("169.254.169.254")?, ipv4("93.184.216.34")?],
+                vec![ipv4("93.184.216.34")?, ipv6("2606:4700:4700::1111")?],
+            ]),
+        };
+        assert!(matches!(
+            resolve_and_pin("api.example.test", 443, &resolver),
+            Err(EgressError::NoGlobalAddress)
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                resolve_and_pin("api.example.test", 443, &resolver),
+                Err(EgressError::NonGlobalAddress(_))
+            ));
+        }
+        assert_eq!(
+            resolve_and_pin("api.example.test", 443, &resolver)?,
+            ipv4("93.184.216.34")?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicate_ips_preserves_first_seen_order() -> Result<(), Box<dyn std::error::Error>> {
+        let first = ipv4("93.184.216.34")?;
+        let second = ipv6("2606:4700:4700::1111")?;
+        let third = ipv4("8.8.8.8")?;
+        let deduplicated = deduplicate_ips([second, first, second, third, first]);
+        assert_eq!(deduplicated, vec![second, first, third]);
+        assert!(deduplicate_ips([]).is_empty());
         Ok(())
     }
 }
