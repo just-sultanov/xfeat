@@ -9,7 +9,6 @@ pub mod runs;
 
 use std::net::SocketAddr;
 
-use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -18,7 +17,6 @@ use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::Sha256;
 use sqlx::PgConnection;
@@ -31,14 +29,20 @@ use crate::auth::AuthError;
 use crate::auth_context::{AuthContext, list_user_organizations};
 use crate::iam::IamService;
 use crate::iam::http::{
-    MutationStart, OrganizationView, begin_tenant_mutation, fetch_organization_summary,
-    idempotency_key, load_context, map_db_error, parse_json, parse_organization_id, reply_response,
+    OrganizationView, fetch_organization_summary, load_context, reply_response,
 };
 use crate::idempotency::{
     DEFAULT_IDEMPOTENCY_TTL, HttpReply, IdempotentDomainOutcome, IdempotentOutcome,
     begin_bootstrap_pg_idempotency, build_domain_idempotency_request, execute_domain_idempotent,
     validate_idempotency_key,
 };
+
+pub(super) use crate::iam::http::{
+    begin_tenant_mutation as begin_tenant_pg_mutation, idempotency_key as idempotency_key_header,
+    map_db_error as map_sql_error, parse_json as parse_json_body,
+    parse_organization_id as parse_organization_uuid,
+};
+pub(super) use crate::idempotency::finish_tenant_pg_idempotency as finish_tenant_pg_mutation;
 
 const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 
@@ -164,22 +168,6 @@ async fn domain_min_tx_id_middleware(
     crate::iam::http::min_tx_id_middleware(State(service), request, next).await
 }
 
-pub(super) fn parse_json_body<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
-    parse_json(bytes)
-}
-
-pub(super) fn idempotency_key_header(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
-    idempotency_key(headers)
-}
-
-pub(super) fn parse_organization_uuid(uuid: Uuid) -> Result<OrganizationId, AuthError> {
-    parse_organization_id(uuid)
-}
-
-pub(super) fn map_sql_error(error: sqlx::Error) -> AuthError {
-    map_db_error(error)
-}
-
 pub(super) fn validate_slug(value: &str) -> Result<String, AuthError> {
     let value = value.trim();
     if value.is_empty() || value.chars().count() > 100 {
@@ -289,11 +277,11 @@ pub(super) async fn xtdb_client_for(
     }
 }
 
-pub(super) async fn load_context_snapshot(
+async fn begin_context_snapshot_tx(
     service: &IamService,
     user_id: UserId,
     organization_id: OrganizationId,
-) -> Result<AuthContext, AuthError> {
+) -> Result<(TenantTx, AuthContext), AuthError> {
     let mut tx = service
         .pools
         .begin_tenant_tx(
@@ -303,6 +291,15 @@ pub(super) async fn load_context_snapshot(
         )
         .await?;
     let ctx = load_context(&mut tx, user_id, organization_id).await?;
+    Ok((tx, ctx))
+}
+
+pub(super) async fn load_context_snapshot(
+    service: &IamService,
+    user_id: UserId,
+    organization_id: OrganizationId,
+) -> Result<AuthContext, AuthError> {
+    let (tx, ctx) = begin_context_snapshot_tx(service, user_id, organization_id).await?;
     tx.rollback().await?;
     Ok(ctx)
 }
@@ -312,15 +309,7 @@ pub(super) async fn load_organization_snapshot(
     user_id: UserId,
     organization_id: OrganizationId,
 ) -> Result<(AuthContext, OrganizationView), AuthError> {
-    let mut tx = service
-        .pools
-        .begin_tenant_tx(
-            organization_id,
-            TenantPrincipal::InteractiveUser(user_id),
-            &service.signer,
-        )
-        .await?;
-    let ctx = load_context(&mut tx, user_id, organization_id).await?;
+    let (mut tx, ctx) = begin_context_snapshot_tx(service, user_id, organization_id).await?;
     let summary = fetch_organization_summary(tx.connection()).await?;
     tx.rollback().await?;
     Ok((ctx, summary))
@@ -332,7 +321,7 @@ pub(super) async fn resolve_single_organization(
     requested: Option<Uuid>,
 ) -> Result<OrganizationId, AuthError> {
     if let Some(uuid) = requested {
-        return parse_organization_id(uuid);
+        return parse_organization_uuid(uuid);
     }
     let organizations = list_user_organizations(&service.pools, &service.signer, user_id).await?;
     match organizations.as_slice() {
@@ -347,17 +336,73 @@ pub(super) async fn resolve_single_organization(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordTable {
+    Agents,
+    Approvals,
+    Projects,
+    Runs,
+    Tasks,
+    Teams,
+}
+
+impl RecordTable {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "agents" => Some(Self::Agents),
+            "approvals" => Some(Self::Approvals),
+            "projects" => Some(Self::Projects),
+            "runs" => Some(Self::Runs),
+            "tasks" => Some(Self::Tasks),
+            "teams" => Some(Self::Teams),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agents => "agents",
+            Self::Approvals => "approvals",
+            Self::Projects => "projects",
+            Self::Runs => "runs",
+            Self::Tasks => "tasks",
+            Self::Teams => "teams",
+        }
+    }
+
+    fn lookup_by_id_sql(self) -> String {
+        format!(
+            "SELECT CAST(_id AS VARCHAR) AS id FROM {} WHERE _id = $1::UUID",
+            self.as_str()
+        )
+    }
+}
+
 pub(crate) async fn find_record_organization(
     service: &IamService,
     user_id: UserId,
     table: &str,
     record_id: Uuid,
 ) -> Result<Option<(OrganizationId, XtdbClient)>, AuthError> {
+    let Some(table) = RecordTable::from_name(table) else {
+        return Err(AuthError::internal(format!(
+            "unknown record table '{table}'"
+        )));
+    };
+    find_record_organization_in_table(service, user_id, table, record_id).await
+}
+
+pub(super) async fn find_record_organization_in_table(
+    service: &IamService,
+    user_id: UserId,
+    table: RecordTable,
+    record_id: Uuid,
+) -> Result<Option<(OrganizationId, XtdbClient)>, AuthError> {
+    let sql = table.lookup_by_id_sql();
     for entry in list_user_organizations(&service.pools, &service.signer, user_id).await? {
         let Ok(client) = xtdb_client_for(service, entry.organization_id.as_uuid()).await else {
             continue;
         };
-        let sql = format!("SELECT CAST(_id AS VARCHAR) AS id FROM {table} WHERE _id = $1::UUID");
         let rows = match client.query(&sql, &[&record_id.to_string()]).await {
             Ok(rows) => rows,
             Err(XtdbError::Postgres(_)) => continue,
@@ -368,6 +413,17 @@ pub(crate) async fn find_record_organization(
         }
     }
     Ok(None)
+}
+
+fn mark_idempotency_replayed(response: &mut Response) {
+    response.headers_mut().insert(
+        HeaderName::from_static("idempotency-replayed"),
+        HeaderValue::from_static("true"),
+    );
+}
+
+fn stored_idempotency_body(response_body: &str) -> Value {
+    serde_json::from_str(response_body).unwrap_or(Value::Null)
 }
 
 pub(super) fn json_response(
@@ -383,10 +439,7 @@ pub(super) fn json_response(
         (status_code, Json(body)).into_response()
     };
     if replayed {
-        response.headers_mut().insert(
-            HeaderName::from_static("idempotency-replayed"),
-            HeaderValue::from_static("true"),
-        );
+        mark_idempotency_replayed(&mut response);
     }
     if let Some(tx_id) = tx_id
         && let Ok(value) = HeaderValue::from_str(&tx_id.to_string())
@@ -409,10 +462,7 @@ pub(super) fn bootstrap_replay_response(reply: HttpReply, replayed: bool) -> Res
 pub(super) fn response_for_tenant_mutation(reply: HttpReply, replayed: bool) -> Response {
     let mut response = reply_response(IdempotentOutcome::Executed(reply));
     if replayed {
-        response.headers_mut().insert(
-            HeaderName::from_static("idempotency-replayed"),
-            HeaderValue::from_static("true"),
-        );
+        mark_idempotency_replayed(&mut response);
     }
     response
 }
@@ -639,7 +689,7 @@ pub(super) async fn execute_domain_mutation_http_attempt(
                 status,
                 response_body,
             } => {
-                let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
+                let body = stored_idempotency_body(&response_body);
                 Ok(DomainMutationHttpOutcome::Response(json_response(
                     status,
                     body,
@@ -651,7 +701,7 @@ pub(super) async fn execute_domain_mutation_http_attempt(
                 status,
                 response_body,
             } => {
-                let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
+                let body = stored_idempotency_body(&response_body);
                 Ok(DomainMutationHttpOutcome::Response(json_response(
                     status, body, true, None,
                 )))
@@ -683,35 +733,6 @@ pub(super) async fn execute_domain_mutation_http_attempt(
         false,
         Some(tx_id),
     )))
-}
-
-pub(super) async fn begin_tenant_pg_mutation(
-    service: &IamService,
-    identity_user_id: UserId,
-    organization_id: OrganizationId,
-    method: &str,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-) -> Result<MutationStart, AuthError> {
-    begin_tenant_mutation(
-        service,
-        identity_user_id,
-        organization_id,
-        method,
-        path,
-        headers,
-        body,
-    )
-    .await
-}
-
-pub(super) async fn finish_tenant_pg_mutation(
-    tx: &mut TenantTx,
-    pending: &Option<crate::idempotency::PendingTenantIdempotency>,
-    reply: &HttpReply,
-) -> Result<(), AuthError> {
-    crate::idempotency::finish_tenant_pg_idempotency(tx, pending, reply).await
 }
 
 // Re-exported for handlers that build a `TenantTx` directly.
