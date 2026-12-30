@@ -13,6 +13,7 @@ pub mod auth_context;
 pub mod background;
 pub mod domain;
 pub mod http;
+pub(crate) mod http_response;
 pub(crate) mod http_support;
 pub mod iam;
 pub mod idempotency;

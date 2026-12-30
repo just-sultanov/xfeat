@@ -9,12 +9,12 @@ pub mod runs;
 
 use std::net::SocketAddr;
 
+use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::HeaderMap;
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::routing::{delete, get, patch, post};
-use axum::{Json, Router};
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
@@ -23,19 +23,19 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::{TenantPrincipal, TenantTx};
-use xfeat_proto::{IDEMPOTENCY_REPLAYED_HEADER, MAX_REQUEST_BODY_BYTES, X_TX_ID_HEADER};
+use xfeat_proto::MAX_REQUEST_BODY_BYTES;
 use xfeat_xtdb::{AuditEventInput, DomainEventInput, XtdbClient, XtdbError};
 
 use crate::auth::AuthError;
 use crate::auth::crypto::hex_lower;
 use crate::auth_context::AuthContext;
+use crate::http_response::{JsonResponseEnvelope, NoContentBehavior, build_json_response};
 use crate::http_support::load_context;
 use crate::iam::IamService;
-use crate::iam::http::{OrganizationView, fetch_organization_summary, reply_response};
+use crate::iam::http::{OrganizationView, fetch_organization_summary};
 use crate::idempotency::{
-    DEFAULT_IDEMPOTENCY_TTL, HttpReply, IdempotentDomainOutcome, IdempotentOutcome,
-    begin_bootstrap_pg_idempotency, build_domain_idempotency_request, execute_domain_idempotent,
-    validate_idempotency_key,
+    DEFAULT_IDEMPOTENCY_TTL, HttpReply, IdempotentDomainOutcome, begin_bootstrap_pg_idempotency,
+    build_domain_idempotency_request, execute_domain_idempotent, validate_idempotency_key,
 };
 
 pub(super) use crate::auth_context::parse_organization_id as parse_organization_uuid;
@@ -260,13 +260,6 @@ pub(super) async fn resolve_single_organization(
     .await
 }
 
-fn mark_idempotency_replayed(response: &mut Response) {
-    response.headers_mut().insert(
-        IDEMPOTENCY_REPLAYED_HEADER,
-        HeaderValue::from_static("true"),
-    );
-}
-
 fn stored_idempotency_body(response_body: &str) -> Value {
     serde_json::from_str(response_body).unwrap_or(Value::Null)
 }
@@ -277,25 +270,14 @@ pub(super) fn json_response(
     replayed: bool,
     tx_id: Option<i64>,
 ) -> Response {
-    let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut response = if status_code == StatusCode::NO_CONTENT {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        (status_code, Json(body)).into_response()
-    };
-    if replayed {
-        mark_idempotency_replayed(&mut response);
-    }
-    if let Some(tx_id) = tx_id
-        && let Ok(value) = HeaderValue::from_str(&tx_id.to_string())
-    {
-        response.headers_mut().insert(X_TX_ID_HEADER, value);
-    }
-    response.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    response
+    build_json_response(JsonResponseEnvelope {
+        status,
+        body,
+        replayed,
+        cache_control_no_store: true,
+        tx_id,
+        no_content: NoContentBehavior::EmptyBody,
+    })
 }
 
 pub(super) fn bootstrap_replay_response(reply: HttpReply, replayed: bool) -> Response {
@@ -303,11 +285,14 @@ pub(super) fn bootstrap_replay_response(reply: HttpReply, replayed: bool) -> Res
 }
 
 pub(super) fn response_for_tenant_mutation(reply: HttpReply, replayed: bool) -> Response {
-    let mut response = reply_response(IdempotentOutcome::Executed(reply));
-    if replayed {
-        mark_idempotency_replayed(&mut response);
-    }
-    response
+    build_json_response(JsonResponseEnvelope {
+        status: reply.status,
+        body: reply.body,
+        replayed,
+        cache_control_no_store: false,
+        tx_id: None,
+        no_content: NoContentBehavior::EmptyBody,
+    })
 }
 
 fn read_column<'r, T>(row: &'r tokio_postgres::Row, column: &str) -> Result<T, AuthError>

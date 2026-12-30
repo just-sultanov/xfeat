@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -23,8 +23,8 @@ use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::{TenantPrincipal, TenantTx};
 use xfeat_proto::{
-    IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER, MAX_REQUEST_BODY_BYTES,
-    X_ALLOW_STALE_READ_HEADER, X_MIN_TX_ID_HEADER, X_TX_ID_HEADER,
+    IDEMPOTENCY_KEY_HEADER, MAX_REQUEST_BODY_BYTES, X_ALLOW_STALE_READ_HEADER, X_MIN_TX_ID_HEADER,
+    X_TX_ID_HEADER,
 };
 
 use super::IamService;
@@ -34,6 +34,7 @@ use crate::auth_context::{
     AuthContext, OrganizationRole, ProjectRole, list_user_organizations, parse_organization_id,
     resolve_project_organization,
 };
+use crate::http_response::{JsonResponseEnvelope, NoContentBehavior, build_json_response};
 use crate::http_support::{load_context, map_db_error, min_tx_id_middleware, parse_json};
 use crate::idempotency::{
     HttpReply, IdempotentOutcome, PendingTenantIdempotency, TenantIdempotencyStart,
@@ -134,19 +135,14 @@ pub async fn spawn_api_server(
 pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
     let replayed = outcome.replayed();
     let reply = outcome.into_reply();
-    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut response = if status == StatusCode::NO_CONTENT {
-        StatusCode::NO_CONTENT.into_response()
-    } else {
-        (status, Json(reply.body)).into_response()
-    };
-    if replayed {
-        response.headers_mut().insert(
-            IDEMPOTENCY_REPLAYED_HEADER,
-            HeaderValue::from_static("true"),
-        );
-    }
-    response
+    build_json_response(JsonResponseEnvelope {
+        status: reply.status,
+        body: reply.body,
+        replayed,
+        cache_control_no_store: false,
+        tx_id: None,
+        no_content: NoContentBehavior::EmptyBody,
+    })
 }
 
 pub(crate) enum MutationStart {
