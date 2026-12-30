@@ -256,8 +256,19 @@ pub(super) async fn resolve_single_organization(
     .await
 }
 
-fn stored_idempotency_body(response_body: &str) -> Value {
+pub(super) fn stored_idempotency_body(response_body: &str) -> Value {
     serde_json::from_str(response_body).unwrap_or(Value::Null)
+}
+
+pub(super) fn replayed_idempotency_response(status: u16, response_body: &str) -> Response {
+    json_response(status, stored_idempotency_body(response_body), true, None)
+}
+
+pub(super) fn idempotency_key_mismatch_error() -> AuthError {
+    AuthError::conflict(
+        "IDEMPOTENCY_KEY_MISMATCH",
+        "Idempotency-Key was reused with a different request body",
+    )
 }
 
 pub(super) fn json_response(
@@ -443,16 +454,10 @@ fn idempotent_domain_outcome_response(
         IdempotentDomainOutcome::Replayed {
             status,
             response_body,
-        } => {
-            let body = stored_idempotency_body(&response_body);
-            Ok(DomainMutationHttpOutcome::Response(json_response(
-                status, body, true, None,
-            )))
-        }
-        IdempotentDomainOutcome::Conflict409 => Err(AuthError::conflict(
-            "IDEMPOTENCY_KEY_MISMATCH",
-            "Idempotency-Key was reused with a different request body",
+        } => Ok(DomainMutationHttpOutcome::Response(
+            replayed_idempotency_response(status, &response_body),
         )),
+        IdempotentDomainOutcome::Conflict409 => Err(idempotency_key_mismatch_error()),
     }
 }
 
@@ -549,4 +554,67 @@ pub(super) async fn begin_bootstrap_idempotency_for_tx(
         DEFAULT_IDEMPOTENCY_TTL,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::{StatusCode, header};
+    use axum::response::Response;
+    use serde_json::Value;
+    use xfeat_proto::{IDEMPOTENCY_REPLAYED_HEADER, X_TX_ID_HEADER};
+
+    use super::{
+        idempotency_key_mismatch_error, replayed_idempotency_response, stored_idempotency_body,
+    };
+
+    async fn body_bytes(response: Response) -> Vec<u8> {
+        match axum::body::to_bytes(response.into_body(), usize::MAX).await {
+            Ok(body) => body.to_vec(),
+            Err(error) => panic!("response body should be readable: {error}"),
+        }
+    }
+
+    #[test]
+    fn stored_idempotency_body_parses_json_and_falls_back_to_null() {
+        assert_eq!(
+            stored_idempotency_body(r#"{"status":"approved"}"#),
+            serde_json::json!({"status": "approved"})
+        );
+        assert_eq!(stored_idempotency_body("not json"), Value::Null);
+        assert_eq!(stored_idempotency_body(""), Value::Null);
+    }
+
+    #[tokio::test]
+    async fn replayed_idempotency_response_preserves_status_body_and_replay_headers() {
+        let response = replayed_idempotency_response(200, r#"{"ok":true}"#);
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(IDEMPOTENCY_REPLAYED_HEADER)
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(b"true".as_slice())
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .map(axum::http::HeaderValue::as_bytes),
+            Some(b"no-store".as_slice())
+        );
+        assert!(response.headers().get(X_TX_ID_HEADER).is_none());
+        assert_eq!(body_bytes(response).await, br#"{"ok":true}"#.to_vec());
+    }
+
+    #[test]
+    fn idempotency_key_mismatch_error_has_exact_conflict_details() {
+        let error = idempotency_key_mismatch_error();
+        assert_eq!(error.status(), 409);
+        assert_eq!(error.code(), "IDEMPOTENCY_KEY_MISMATCH");
+        assert_eq!(
+            error.message(),
+            "Idempotency-Key was reused with a different request body"
+        );
+        assert_eq!(error.reason(), None);
+    }
 }

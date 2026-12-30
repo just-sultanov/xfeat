@@ -25,12 +25,13 @@ use super::projects::{ProjectView, dag_version, fetch_project};
 use super::{
     DomainMutation, DomainMutationHttpOutcome, RecordTable, audit_ip_hmac,
     execute_domain_mutation_http, execute_domain_mutation_http_attempt,
-    find_record_organization_in_table, idempotency_key_header, idempotency_ttl_chrono,
-    json_response, load_context_snapshot, load_organization_snapshot, map_policy_error,
-    map_xtdb_error, optional_uuid_literal, organization_sandbox_policy, parse_bool_text,
-    parse_json_body, parse_json_text, parse_optional_uuid_text, parse_sandbox_policy,
-    parse_uuid_text, policy_floor, resolve_single_organization, row_i64, row_opt_text, row_text,
-    sql_literal, uuid_literal, xtdb_client_for,
+    find_record_organization_in_table, idempotency_key_header, idempotency_key_mismatch_error,
+    idempotency_ttl_chrono, json_response, load_context_snapshot, load_organization_snapshot,
+    map_policy_error, map_xtdb_error, optional_uuid_literal, organization_sandbox_policy,
+    parse_bool_text, parse_json_body, parse_json_text, parse_optional_uuid_text,
+    parse_sandbox_policy, parse_uuid_text, policy_floor, replayed_idempotency_response,
+    resolve_single_organization, row_i64, row_opt_text, row_text, sql_literal, uuid_literal,
+    xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::AuthContext;
@@ -1514,19 +1515,13 @@ pub(super) async fn add_task_dependency(
             Ok(IdempotentTaskDependencyOutcome::Replayed {
                 status,
                 response_body,
-            }) => {
-                let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
-                Ok(json_response(
-                    u16::try_from(status).unwrap_or(201),
-                    body,
-                    true,
-                    None,
-                ))
-            }
-            Ok(IdempotentTaskDependencyOutcome::Conflict409) => Err(AuthError::conflict(
-                "IDEMPOTENCY_KEY_MISMATCH",
-                "Idempotency-Key was reused with a different request body",
+            }) => Ok(replayed_idempotency_response(
+                u16::try_from(status).unwrap_or(201),
+                &response_body,
             )),
+            Ok(IdempotentTaskDependencyOutcome::Conflict409) => {
+                Err(idempotency_key_mismatch_error())
+            }
             Err(error) => Err(map_xtdb_error(error)),
         };
     }
@@ -1625,19 +1620,13 @@ pub(super) async fn remove_task_dependency(
             Ok(IdempotentTaskDependencyRemovalOutcome::Replayed {
                 status,
                 response_body,
-            }) => {
-                let body: Value = serde_json::from_str(&response_body).unwrap_or(Value::Null);
-                Ok(json_response(
-                    u16::try_from(status).unwrap_or(200),
-                    body,
-                    true,
-                    None,
-                ))
-            }
-            Ok(IdempotentTaskDependencyRemovalOutcome::Conflict409) => Err(AuthError::conflict(
-                "IDEMPOTENCY_KEY_MISMATCH",
-                "Idempotency-Key was reused with a different request body",
+            }) => Ok(replayed_idempotency_response(
+                u16::try_from(status).unwrap_or(200),
+                &response_body,
             )),
+            Ok(IdempotentTaskDependencyRemovalOutcome::Conflict409) => {
+                Err(idempotency_key_mismatch_error())
+            }
             Ok(IdempotentTaskDependencyRemovalOutcome::NotFound) => {
                 Err(AuthError::not_found("task dependency not found"))
             }

@@ -18,9 +18,10 @@ use xfeat_pg::TenantPrincipal;
 use super::projects::is_team_lead;
 use super::{
     RecordTable, audit_ip_hmac, find_record_organization_in_table, idempotency_key_header,
-    idempotency_ttl_chrono, json_response, load_context_snapshot, map_xtdb_error, parse_json_body,
-    parse_optional_i64_text, parse_optional_uuid_text, parse_uuid_text, row_i64, row_opt_text,
-    row_text, sql_literal, uuid_literal, xtdb_client_for,
+    idempotency_key_mismatch_error, idempotency_ttl_chrono, json_response, load_context_snapshot,
+    map_xtdb_error, parse_json_body, parse_optional_i64_text, parse_optional_uuid_text,
+    parse_uuid_text, row_i64, row_opt_text, row_text, sql_literal, stored_idempotency_body,
+    uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::OrganizationRole;
@@ -374,14 +375,10 @@ async fn execute_approval_mutation(
                 status,
                 response_body,
             } => {
-                let body: serde_json::Value =
-                    serde_json::from_str(&response_body).unwrap_or(serde_json::Value::Null);
+                let body: serde_json::Value = stored_idempotency_body(&response_body);
                 Ok(ApprovalMutationOutcome::Replayed { status, body })
             }
-            IdempotentDomainOutcome::Conflict409 => Err(AuthError::conflict(
-                "IDEMPOTENCY_KEY_MISMATCH",
-                "Idempotency-Key was reused with a different request body",
-            )),
+            IdempotentDomainOutcome::Conflict409 => Err(idempotency_key_mismatch_error()),
         };
     }
     match xfeat_xtdb::execute_domain_operation(
