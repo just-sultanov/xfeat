@@ -20,7 +20,7 @@ use sqlx::PgPool;
 use sqlx::migrate::MigrateError;
 use sqlx::postgres::PgPoolOptions;
 
-pub use context::{TenantEnvelope, TenantPrincipal, TenantSigner};
+pub use context::{TenantEnvelope, TenantPrincipal, TenantSigner, sign_tenant_payload};
 pub use pools::{PgPools, PgPoolsConfig};
 pub use tenant_tx::TenantTx;
 

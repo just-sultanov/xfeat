@@ -8,13 +8,9 @@
 use std::error::Error;
 use std::fmt::{self, Write as _};
 
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
 use zeroize::Zeroize;
-
-type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug)]
 pub enum TenantContextError {
@@ -159,10 +155,8 @@ impl TenantContextSigner {
             )
             .await?;
         let payload: String = payload_row.get(0);
-        let mut mac = HmacSha256::new_from_slice(&self.key_material)
-            .map_err(|_| TenantContextError::Crypto("invalid HMAC key".to_string()))?;
-        mac.update(payload.as_bytes());
-        Ok(hex_encode(&mac.finalize().into_bytes()))
+        xfeat_pg::sign_tenant_payload(&self.key_material, payload.as_bytes())
+            .map_err(TenantContextError::Crypto)
     }
 
     async fn apply_context_gucs<C: GenericClient>(

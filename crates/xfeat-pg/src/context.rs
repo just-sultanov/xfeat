@@ -177,11 +177,22 @@ impl TenantSigner {
     }
 
     pub fn sign_payload(&self, payload: &[u8]) -> Result<String, PgError> {
-        let mut mac = HmacSha256::new_from_slice(&self.key_material)
-            .map_err(|_| PgError::Crypto("invalid HMAC key".to_string()))?;
-        mac.update(payload);
-        Ok(hex_encode(&mac.finalize().into_bytes()))
+        sign_tenant_payload(&self.key_material, payload).map_err(PgError::Crypto)
     }
+}
+
+/// Signs a canonical tenant-context payload with HMAC-SHA256 and encodes the
+/// result as 64 lowercase hexadecimal characters.
+///
+/// # Errors
+///
+/// Returns the crypto reason (`"invalid HMAC key"`) when the key material
+/// cannot be loaded into an HMAC-SHA256 instance.
+pub fn sign_tenant_payload(key_material: &[u8; 32], payload: &[u8]) -> Result<String, String> {
+    let mut mac =
+        HmacSha256::new_from_slice(key_material).map_err(|_| "invalid HMAC key".to_string())?;
+    mac.update(payload);
+    Ok(hex_encode(&mac.finalize().into_bytes()))
 }
 
 impl Drop for TenantSigner {
@@ -294,6 +305,29 @@ mod tests {
             signer.sign_envelope(&envelope)?,
             "66f7a9105d11c786b63752a0c145ab637d6a3d6976a0ab16cda49828f4ea17d7"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sign_tenant_payload_matches_postgres_golden_vector() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let payload = concat!(
+            "[\"v1\", \"01900000-0000-7000-8000-000000000001\", ",
+            "\"01900000-0000-7000-8000-000000000002\", \"interactive_user\", ",
+            "\"xf16-k1\", 4242, \"987654\", \"nonce-0123456789abcdef\"]"
+        );
+        let expected = "b2a6a49d1073b8da676e97a10a577f28995166a0254a3e15b0450690fa1c65a0";
+        let helper_signature = sign_tenant_payload(&KEY, payload.as_bytes())?;
+        assert_eq!(helper_signature, expected);
+        assert_eq!(helper_signature.len(), 64);
+        assert!(
+            helper_signature
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "signature must be lowercase hexadecimal"
+        );
+        let signer = TenantSigner::new("xf16-k1", KEY);
+        assert_eq!(helper_signature, signer.sign_payload(payload.as_bytes())?);
         Ok(())
     }
 
