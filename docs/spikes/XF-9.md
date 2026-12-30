@@ -22,7 +22,7 @@
 - Check date: 2026-12-28.
 - Base commit: `8d92183` (`main` at task start; spike changes are in the same change as this record).
 - Local environment: macOS 27.3.1 arm64, Docker `29.10.2`, Docker Compose `v5.8.1`, `mise` `2026.12.19 macos-arm64`, `fnox` `1.55.0`.
-- Toolchains verified by `mise run store:spike`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- Toolchains verified by `mise run spike:xf9:test`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 - Rust dependencies pinned by `Cargo.lock` for `crates/xfeat-store`: `base64 0.23.1`, `chacha20poly1305 0.10.1`, `chrono 0.4.46`, `ed25519-dalek 2.2.0`, `getrandom 0.4.4`, `hmac 0.13.0`, `serde 1.0.230`, `serde_json 1.0.157`, `sha2 0.11.3`, `tokio 1.55.1`, `tokio-postgres 0.7.19`, `uuid 1.30.0`.
 - Pinned images from `deploy/docker-compose.dev.yml` and the ephemeral XF-9 stack:
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c`;
@@ -41,11 +41,11 @@
 From the repository root (requires Docker; starts dedicated ephemeral XF-9 containers/volumes, runs the WORM, purge and restore tests sequentially, then removes all containers and volumes):
 
 ```bash
-mise run store:spike
+mise run spike:xf9:test
 mise run check
 ```
 
-`mise run store:spike` creates the data and WORM SeaweedFS instances, Kafka, PostgreSQL with WAL archiving, and XTDB, loads the full PostgreSQL reference schema, then executes:
+`mise run spike:xf9:test` creates the data and WORM SeaweedFS instances, Kafka, PostgreSQL with WAL archiving, and XTDB, loads the full PostgreSQL reference schema, then executes:
 
 ```bash
 cargo test -p xfeat-store --lib
@@ -54,7 +54,7 @@ cargo test -p xfeat-store --test spike organization_purge_and_async_detach -- --
 cargo test -p xfeat-store --test spike backup_restore_erasure_ledger_replay -- --ignored --exact --nocapture
 ```
 
-The key output excerpts are below and the run is reproducible with `mise run store:spike`. The operational procedure is in the [Disaster Recovery Runbook](../process/dr-runbook.md).
+The key output excerpts are below and the run is reproducible with `mise run spike:xf9:test`. The operational procedure is in the [Disaster Recovery Runbook](../process/dr-runbook.md).
 
 ## Evidence
 

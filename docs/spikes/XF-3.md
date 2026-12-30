@@ -18,7 +18,7 @@
 - Check date: 2026-12-28.
 - Base commit: `a721b9a` (`main` at task start; spike changes are in the same change as this record).
 - Local environment: macOS 27.3.1 arm64 (Apple M4 Max), Docker `29.10.2`, Docker Compose `v5.8.1`, `mise` `2026.12.19 macos-arm64`, `fnox` `1.55.0`.
-- Toolchains verified by `mise run xtdb:spike` / `mise run check`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- Toolchains verified by `mise run spike:xf2:test` / `mise run check`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 - Rust dependencies pinned by `Cargo.lock`: `tokio-postgres 0.7.19`, `deadpool-postgres 0.15.0`, `tokio 1.55.1`, `uuid 1.30.0`, `chrono 0.4.46`, `serde_json 1.0.157` (no new crate dependencies were added for this spike).
 - Image from `deploy/docker-compose.dev.yml` and the ephemeral spike containers:
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` (reports `Starting 2.2.1 [73ec0f0]`); the local image is `arm64/linux`.
@@ -33,11 +33,11 @@
 From the repository root (requires Docker/Compose; starts the dev stack, runs the XF-2 and XF-3 tests, and removes ephemeral containers plus `xtdb-spike-*` topics, `spike/` prefix and the per-test organization prefixes):
 
 ```bash
-mise run xtdb:spike
+mise run spike:xf2:test
 mise run check
 ```
 
-`mise run xtdb:spike` now executes:
+`mise run spike:xf2:test` now executes:
 
 ```bash
 cargo test -p xfeat-xtdb --lib
@@ -49,7 +49,7 @@ XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
   cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
 ```
 
-Key output excerpts are below and the run is reproducible with `mise run xtdb:spike`. `mise run dev:down` stops the dev stack after the spike.
+Key output excerpts are below and the run is reproducible with `mise run spike:xf2:test`. `mise run dev:down` stops the dev stack after the spike.
 
 ## Evidence
 
