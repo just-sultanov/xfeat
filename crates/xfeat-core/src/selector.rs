@@ -40,6 +40,20 @@ fn selector_conflict(field: &str) -> AppError {
     )
 }
 
+fn merge_agreed<T: Copy + PartialEq>(
+    field: &str,
+    parent: Option<T>,
+    child: Option<T>,
+) -> Result<Option<T>, AppError> {
+    match (parent, child) {
+        (Some(parent_value), Some(child_value)) if parent_value != child_value => {
+            Err(selector_conflict(field))
+        }
+        (Some(parent_value), _) => Ok(Some(parent_value)),
+        (None, child_value) => Ok(child_value),
+    }
+}
+
 impl NodeSelector {
     /// Derives the project selector layer from its `SandboxPolicy` and
     /// `require_attested_sandbox` flag.
@@ -59,13 +73,8 @@ impl NodeSelector {
 
     /// Merges `child` on top of `self` in strict narrowing order.
     pub fn merge_floor(&self, child: &Self) -> Result<Self, AppError> {
-        let required_scope = match (self.required_scope, child.required_scope) {
-            (Some(parent), Some(child_value)) if parent != child_value => {
-                return Err(selector_conflict("required_scope"));
-            }
-            (Some(parent), _) => Some(parent),
-            (None, child_value) => child_value,
-        };
+        let required_scope =
+            merge_agreed("required_scope", self.required_scope, child.required_scope)?;
 
         let required_isolation_tier =
             match (self.required_isolation_tier, child.required_isolation_tier) {
@@ -74,14 +83,11 @@ impl NodeSelector {
                 (None, child_value) => child_value,
             };
 
-        let require_attested_sandbox = match (
-            self.require_attested_sandbox,
-            child.require_attested_sandbox,
-        ) {
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            _ => None,
-        };
+        let require_attested_sandbox = self
+            .require_attested_sandbox
+            .into_iter()
+            .chain(child.require_attested_sandbox)
+            .max();
 
         let allowed_sandbox_runtimes = if self.allowed_sandbox_runtimes.is_empty() {
             child.allowed_sandbox_runtimes.clone()
@@ -105,17 +111,15 @@ impl NodeSelector {
             intersection
         };
 
-        let agent_runtime_kind = match (self.agent_runtime_kind, child.agent_runtime_kind) {
-            (Some(parent), Some(child_value)) if parent != child_value => {
-                return Err(selector_conflict("agent_runtime_kind"));
-            }
-            (Some(parent), _) => Some(parent),
-            (None, child_value) => child_value,
-        };
+        let agent_runtime_kind = merge_agreed(
+            "agent_runtime_kind",
+            self.agent_runtime_kind,
+            child.agent_runtime_kind,
+        )?;
 
         let mut required_labels = self.required_labels.clone();
         for (key, value) in &child.required_labels {
-            if let Some(existing) = required_labels.get(key) {
+            if let Some(existing) = required_labels.get_mut(key) {
                 if existing != value {
                     return Err(selector_conflict("required_labels"));
                 }
@@ -124,13 +128,8 @@ impl NodeSelector {
             }
         }
 
-        let target_node_id = match (self.target_node_id, child.target_node_id) {
-            (Some(parent), Some(child_value)) if parent != child_value => {
-                return Err(selector_conflict("target_node_id"));
-            }
-            (Some(parent), _) => Some(parent),
-            (None, child_value) => child_value,
-        };
+        let target_node_id =
+            merge_agreed("target_node_id", self.target_node_id, child.target_node_id)?;
 
         let priority = child.priority.or(self.priority);
 
@@ -161,6 +160,7 @@ pub fn merge_effective_node_selector(layers: &[NodeSelector]) -> Result<NodeSele
 mod tests {
     use super::*;
     use crate::status::IsolationTier;
+    use uuid::Uuid;
 
     #[test]
     fn merges_five_layers_strictly() {
@@ -182,12 +182,10 @@ mod tests {
             "require_attested_sandbox":true
         }"#;
         let policy: Result<SandboxPolicy, _> = serde_json::from_str(project_policy_text);
-        assert!(policy.is_ok());
-        let project = if let Ok(policy) = policy {
-            NodeSelector::from_sandbox_policy(&policy, true)
-        } else {
-            NodeSelector::default()
+        let Ok(policy) = policy else {
+            panic!("project policy JSON should parse");
         };
+        let project = NodeSelector::from_sandbox_policy(&policy, true);
         let agent = NodeSelector {
             agent_runtime_kind: Some(AgentRuntimeKind::CodexCli),
             allowed_sandbox_runtimes: vec![SandboxRuntime::Kata],
@@ -202,25 +200,25 @@ mod tests {
         };
 
         let merged = merge_effective_node_selector(&[parent, organization, project, agent, task]);
-        assert!(merged.is_ok());
-        if let Ok(merged) = merged {
-            assert_eq!(
-                merged.required_scope,
-                Some(WorkerNodeScope::SharedOrganization)
-            );
-            assert_eq!(merged.required_isolation_tier, Some(IsolationTier::Microvm));
-            assert_eq!(merged.require_attested_sandbox, Some(true));
-            assert_eq!(merged.allowed_sandbox_runtimes, vec![SandboxRuntime::Kata]);
-            assert_eq!(merged.agent_runtime_kind, Some(AgentRuntimeKind::CodexCli));
-            assert_eq!(
-                merged.required_labels,
-                BTreeMap::from([
-                    ("region".to_string(), "eu".to_string()),
-                    ("gpu".to_string(), "no".to_string()),
-                ])
-            );
-            assert_eq!(merged.priority, Some(20));
-        }
+        let Ok(merged) = merged else {
+            panic!("compatible selector layers should merge");
+        };
+        assert_eq!(
+            merged.required_scope,
+            Some(WorkerNodeScope::SharedOrganization)
+        );
+        assert_eq!(merged.required_isolation_tier, Some(IsolationTier::Microvm));
+        assert_eq!(merged.require_attested_sandbox, Some(true));
+        assert_eq!(merged.allowed_sandbox_runtimes, vec![SandboxRuntime::Kata]);
+        assert_eq!(merged.agent_runtime_kind, Some(AgentRuntimeKind::CodexCli));
+        assert_eq!(
+            merged.required_labels,
+            BTreeMap::from([
+                ("region".to_string(), "eu".to_string()),
+                ("gpu".to_string(), "no".to_string()),
+            ])
+        );
+        assert_eq!(merged.priority, Some(20));
     }
 
     #[test]
@@ -234,11 +232,11 @@ mod tests {
             ..NodeSelector::default()
         };
         let merged = merge_effective_node_selector(&[parent, child]);
-        assert!(merged.is_err());
-        if let Err(error) = merged {
-            assert_eq!(error.http_status(), 422);
-            assert_eq!(error.code(), "NODE_SELECTOR_EMPTY_INTERSECTION");
-        }
+        let Err(error) = merged else {
+            panic!("empty runtime intersection should be rejected");
+        };
+        assert_eq!(error.http_status(), 422);
+        assert_eq!(error.code(), "NODE_SELECTOR_EMPTY_INTERSECTION");
     }
 
     #[test]
@@ -252,11 +250,15 @@ mod tests {
             ..NodeSelector::default()
         };
         let conflict = merge_effective_node_selector(&[label_parent, label_child]);
-        assert!(conflict.is_err());
-        if let Err(error) = conflict {
-            assert_eq!(error.http_status(), 422);
-            assert_eq!(error.code(), "NODE_SELECTOR_CONFLICT");
-        }
+        let Err(error) = conflict else {
+            panic!("conflicting required labels should be rejected");
+        };
+        assert_eq!(error.http_status(), 422);
+        assert_eq!(error.code(), "NODE_SELECTOR_CONFLICT");
+        assert_eq!(
+            error.message(),
+            "conflicting node selector constraint: required_labels"
+        );
 
         let kind_parent = NodeSelector {
             agent_runtime_kind: Some(AgentRuntimeKind::ClaudeCodeCli),
@@ -267,11 +269,63 @@ mod tests {
             ..NodeSelector::default()
         };
         let conflict = merge_effective_node_selector(&[kind_parent, kind_child]);
-        assert!(conflict.is_err());
-        if let Err(error) = conflict {
-            assert_eq!(error.http_status(), 422);
-            assert_eq!(error.code(), "NODE_SELECTOR_CONFLICT");
-        }
+        let Err(error) = conflict else {
+            panic!("conflicting agent runtime kinds should be rejected");
+        };
+        assert_eq!(error.http_status(), 422);
+        assert_eq!(error.code(), "NODE_SELECTOR_CONFLICT");
+        assert_eq!(
+            error.message(),
+            "conflicting node selector constraint: agent_runtime_kind"
+        );
+
+        let scope_parent = NodeSelector {
+            required_scope: Some(WorkerNodeScope::SharedOrganization),
+            ..NodeSelector::default()
+        };
+        let scope_child = NodeSelector {
+            required_scope: Some(WorkerNodeScope::ProjectDedicated),
+            ..NodeSelector::default()
+        };
+        let conflict = merge_effective_node_selector(&[scope_parent, scope_child]);
+        let Err(error) = conflict else {
+            panic!("conflicting required scopes should be rejected");
+        };
+        assert_eq!(error.http_status(), 422);
+        assert_eq!(error.code(), "NODE_SELECTOR_CONFLICT");
+        assert_eq!(
+            error.message(),
+            "conflicting node selector constraint: required_scope"
+        );
+
+        let parent_node =
+            NodeId::from_uuid(Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0001));
+        let Ok(parent_node) = parent_node else {
+            panic!("parent target node id should be a valid UUIDv7");
+        };
+        let child_node =
+            NodeId::from_uuid(Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0002));
+        let Ok(child_node) = child_node else {
+            panic!("child target node id should be a valid UUIDv7");
+        };
+        let node_parent = NodeSelector {
+            target_node_id: Some(parent_node),
+            ..NodeSelector::default()
+        };
+        let node_child = NodeSelector {
+            target_node_id: Some(child_node),
+            ..NodeSelector::default()
+        };
+        let conflict = merge_effective_node_selector(&[node_parent, node_child]);
+        let Err(error) = conflict else {
+            panic!("conflicting target node ids should be rejected");
+        };
+        assert_eq!(error.http_status(), 422);
+        assert_eq!(error.code(), "NODE_SELECTOR_CONFLICT");
+        assert_eq!(
+            error.message(),
+            "conflicting node selector constraint: target_node_id"
+        );
     }
 
     #[test]
@@ -285,10 +339,10 @@ mod tests {
             ..NodeSelector::default()
         };
         let merged = merge_effective_node_selector(&[parent, child]);
-        assert!(merged.is_ok());
-        if let Ok(merged) = merged {
-            assert_eq!(merged.require_attested_sandbox, Some(true));
-        }
+        let Ok(merged) = merged else {
+            panic!("attested requirement merge should succeed");
+        };
+        assert_eq!(merged.require_attested_sandbox, Some(true));
     }
 
     #[test]
@@ -304,20 +358,20 @@ mod tests {
             "priority":20
         }"#;
         let parsed: Result<NodeSelector, _> = serde_json::from_str(reference);
-        assert!(parsed.is_ok());
-        if let Ok(parsed) = parsed {
-            assert_eq!(
-                parsed.required_scope,
-                Some(WorkerNodeScope::SharedOrganization)
-            );
-            assert_eq!(parsed.required_isolation_tier, Some(IsolationTier::Microvm));
-            assert_eq!(parsed.allowed_sandbox_runtimes, vec![SandboxRuntime::Kata]);
-            assert_eq!(
-                parsed.agent_runtime_kind,
-                Some(AgentRuntimeKind::ClaudeCodeCli)
-            );
-            assert_eq!(parsed.priority, Some(20));
-        }
+        let Ok(parsed) = parsed else {
+            panic!("reference selector JSON should parse");
+        };
+        assert_eq!(
+            parsed.required_scope,
+            Some(WorkerNodeScope::SharedOrganization)
+        );
+        assert_eq!(parsed.required_isolation_tier, Some(IsolationTier::Microvm));
+        assert_eq!(parsed.allowed_sandbox_runtimes, vec![SandboxRuntime::Kata]);
+        assert_eq!(
+            parsed.agent_runtime_kind,
+            Some(AgentRuntimeKind::ClaudeCodeCli)
+        );
+        assert_eq!(parsed.priority, Some(20));
         let unknown: Result<NodeSelector, _> =
             serde_json::from_str(r#"{"required_isolation_tier":"host_direct"}"#);
         assert!(unknown.is_err());

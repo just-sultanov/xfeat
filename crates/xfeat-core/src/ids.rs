@@ -44,6 +44,14 @@ macro_rules! uuid_v7_id {
             }
         }
 
+        impl TryFrom<Uuid> for $name {
+            type Error = AppError;
+
+            fn try_from(value: Uuid) -> Result<Self, Self::Error> {
+                Self::from_uuid(value)
+            }
+        }
+
         impl fmt::Debug for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(formatter, "{}({})", stringify!($name), self.0)
@@ -132,17 +140,45 @@ mod tests {
     fn identifiers_enforce_uuidv7_and_roundtrip_serde() {
         let run_id = RunId::generate();
         let json = serde_json::to_string(&run_id);
-        assert!(json.is_ok());
-        if let Ok(json) = json {
-            let decoded: Result<RunId, _> = serde_json::from_str(&json);
-            assert!(decoded.is_ok());
-            if let Ok(decoded) = decoded {
-                assert_eq!(decoded, run_id);
-            }
-        }
+        let Ok(json) = json else {
+            panic!("run identifier should serialize");
+        };
+        let decoded: Result<RunId, _> = serde_json::from_str(&json);
+        let Ok(decoded) = decoded else {
+            panic!("run identifier should deserialize");
+        };
+        assert_eq!(decoded, run_id);
+
+        let uuid_v7 = Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0002);
+        let from_uuid = ProjectId::from_uuid(uuid_v7);
+        let try_from = ProjectId::try_from(uuid_v7);
+        let Ok(from_uuid) = from_uuid else {
+            panic!("UUIDv7 should convert through from_uuid");
+        };
+        let Ok(try_from) = try_from else {
+            panic!("UUIDv7 should convert through TryFrom");
+        };
+        assert_eq!(try_from, from_uuid);
 
         let uuid_v4 = Uuid::from_u128(0x0193_f1a0_0000_4000_8000_0000_0000_0001);
-        assert!(ProjectId::from_uuid(uuid_v4).is_err());
+        let from_uuid_v4 = ProjectId::from_uuid(uuid_v4);
+        let Err(from_uuid_v4) = from_uuid_v4 else {
+            panic!("UUIDv4 should be rejected by from_uuid");
+        };
+        assert_eq!(from_uuid_v4.code(), "VALIDATION_FAILED");
+        assert_eq!(from_uuid_v4.message(), "ProjectId requires a UUIDv7 value");
+        let try_from_v4 = ProjectId::try_from(uuid_v4);
+        let Err(try_from_v4) = try_from_v4 else {
+            panic!("UUIDv4 should be rejected by TryFrom");
+        };
+        assert_eq!(try_from_v4.code(), "VALIDATION_FAILED");
+        assert_eq!(try_from_v4.message(), "ProjectId requires a UUIDv7 value");
+        let try_from_nil = ProjectId::try_from(Uuid::nil());
+        let Err(try_from_nil) = try_from_nil else {
+            panic!("nil UUID should be rejected by TryFrom");
+        };
+        assert_eq!(try_from_nil.code(), "VALIDATION_FAILED");
+        assert_eq!(try_from_nil.message(), "ProjectId requires a UUIDv7 value");
         assert!("not-a-uuid".parse::<ProjectId>().is_err());
     }
 

@@ -81,11 +81,13 @@ impl AppError {
         Self::new(500, "INTERNAL_ERROR", message, false)
     }
 
+    #[must_use]
     pub fn with_request_id(mut self, request_id: impl Into<String>) -> Self {
         self.inner.request_id = Some(request_id.into());
         self
     }
 
+    #[must_use]
     pub fn with_details(mut self, details: Value) -> Self {
         self.inner.details = details;
         self
@@ -128,20 +130,34 @@ impl fmt::Display for AppError {
 
 impl std::error::Error for AppError {}
 
+#[derive(Serialize)]
+struct ErrorEnvelope<'a> {
+    error: ErrorBody<'a>,
+}
+
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    code: &'a str,
+    message: &'a str,
+    retryable: bool,
+    request_id: Option<&'a str>,
+    details: &'a Value,
+}
+
 impl Serialize for AppError {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
     {
-        json!({
-            "error": {
-                "code": &self.inner.code,
-                "message": &self.inner.message,
-                "retryable": self.inner.retryable,
-                "request_id": &self.inner.request_id,
-                "details": &self.inner.details,
-            }
-        })
+        ErrorEnvelope {
+            error: ErrorBody {
+                code: &self.inner.code,
+                message: &self.inner.message,
+                retryable: self.inner.retryable,
+                request_id: self.inner.request_id.as_deref(),
+                details: &self.inner.details,
+            },
+        }
         .serialize(serializer)
     }
 }
@@ -161,17 +177,39 @@ mod tests {
         assert!(!error.is_retryable());
 
         let serialized = serde_json::to_value(&error);
-        assert!(serialized.is_ok());
-        if let Ok(value) = serialized {
-            assert_eq!(value["error"]["code"], "NODE_SELECTOR_EMPTY_INTERSECTION");
-            assert_eq!(value["error"]["message"], "no runtime");
-            assert_eq!(value["error"]["retryable"], false);
-            assert_eq!(value["error"]["request_id"], "req-1");
-            assert_eq!(
-                value["error"]["details"]["fields"][0],
-                "allowed_sandbox_runtimes"
-            );
-        }
+        let Ok(value) = serialized else {
+            panic!("error envelope should serialize");
+        };
+        let Some(body) = value["error"].as_object() else {
+            panic!("error envelope should contain an object");
+        };
+        assert_eq!(body.len(), 5);
+        assert!(body.contains_key("code"));
+        assert!(body.contains_key("message"));
+        assert!(body.contains_key("retryable"));
+        assert!(body.contains_key("request_id"));
+        assert!(body.contains_key("details"));
+        assert_eq!(value["error"]["code"], "NODE_SELECTOR_EMPTY_INTERSECTION");
+        assert_eq!(value["error"]["message"], "no runtime");
+        assert_eq!(value["error"]["retryable"], false);
+        assert_eq!(value["error"]["request_id"], "req-1");
+        assert_eq!(
+            value["error"]["details"]["fields"][0],
+            "allowed_sandbox_runtimes"
+        );
+    }
+
+    #[test]
+    fn serializes_exact_envelope_bytes_in_documented_key_order() {
+        let error = AppError::validation("bad input");
+        let serialized = serde_json::to_string(&error);
+        let Ok(serialized) = serialized else {
+            panic!("error envelope should serialize");
+        };
+        assert_eq!(
+            serialized,
+            r#"{"error":{"code":"VALIDATION_FAILED","message":"bad input","retryable":false,"request_id":null,"details":{}}}"#
+        );
     }
 
     #[test]
