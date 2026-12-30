@@ -195,8 +195,8 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Result<Option<String>, AuthE
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn row_to_session(
+#[derive(sqlx::FromRow)]
+struct BffSessionRow {
     session_id_sha256: String,
     user_id: Uuid,
     csrf_token_sha256: String,
@@ -205,37 +205,32 @@ fn row_to_session(
     key_version: i32,
     expires_at: DateTime<Utc>,
     user_email: Option<String>,
-) -> Result<BffSessionRecord, AuthError> {
-    let user_id =
-        UserId::from_uuid(user_id).map_err(|error| AuthError::internal(error.to_string()))?;
-    Ok(BffSessionRecord {
-        session_id_sha256,
-        user_id,
-        csrf_token_sha256,
-        refresh_token_encrypted,
-        refresh_token_nonce,
-        key_version,
-        expires_at,
-        user_email,
-    })
 }
 
-type SessionRow = (
-    String,
-    Uuid,
-    String,
-    Option<Vec<u8>>,
-    Option<Vec<u8>>,
-    i32,
-    DateTime<Utc>,
-    Option<String>,
-);
+impl TryFrom<BffSessionRow> for BffSessionRecord {
+    type Error = AuthError;
+
+    fn try_from(row: BffSessionRow) -> Result<Self, Self::Error> {
+        let user_id = UserId::from_uuid(row.user_id)
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+        Ok(Self {
+            session_id_sha256: row.session_id_sha256,
+            user_id,
+            csrf_token_sha256: row.csrf_token_sha256,
+            refresh_token_encrypted: row.refresh_token_encrypted,
+            refresh_token_nonce: row.refresh_token_nonce,
+            key_version: row.key_version,
+            expires_at: row.expires_at,
+            user_email: row.user_email,
+        })
+    }
+}
 
 pub async fn fetch_active_bff_session(
     pool: &PgPool,
     session_id_sha256: &str,
 ) -> Result<Option<BffSessionRecord>, AuthError> {
-    let row: Option<SessionRow> = sqlx::query_as(
+    let row = sqlx::query_as::<_, BffSessionRow>(
         "SELECT session_id_sha256, user_id, csrf_token_sha256, \
                     refresh_token_encrypted, refresh_token_nonce, key_version, expires_at, user_email \
              FROM get_active_bff_session($1)",
@@ -243,28 +238,7 @@ pub async fn fetch_active_bff_session(
     .bind(session_id_sha256)
     .fetch_optional(pool)
     .await?;
-    match row {
-        Some((
-            session_id_sha256,
-            user_id,
-            csrf_token_sha256,
-            refresh_token_encrypted,
-            refresh_token_nonce,
-            key_version,
-            expires_at,
-            user_email,
-        )) => Ok(Some(row_to_session(
-            session_id_sha256,
-            user_id,
-            csrf_token_sha256,
-            refresh_token_encrypted,
-            refresh_token_nonce,
-            key_version,
-            expires_at,
-            user_email,
-        )?)),
-        None => Ok(None),
-    }
+    row.map(BffSessionRecord::try_from).transpose()
 }
 
 pub async fn insert_bff_session(
@@ -379,6 +353,57 @@ mod tests {
         assert!(validate_csrf_token(&headers, &hash).is_ok());
         headers.insert(CSRF_TOKEN_HEADER, HeaderValue::from_static("wrong"));
         assert!(validate_csrf_token(&headers, &hash).is_err());
+    }
+
+    #[test]
+    fn bff_session_row_maps_all_fields_and_rejects_non_v7_user_id() {
+        let Some(expires_at) = DateTime::from_timestamp(1_700_000_000, 0) else {
+            panic!("test timestamp must be valid");
+        };
+        let user_id = Uuid::now_v7();
+        let record = match BffSessionRecord::try_from(BffSessionRow {
+            session_id_sha256: "session-hash".to_string(),
+            user_id,
+            csrf_token_sha256: "csrf-hash".to_string(),
+            refresh_token_encrypted: Some(vec![1, 2, 3]),
+            refresh_token_nonce: Some(vec![4, 5, 6]),
+            key_version: 7,
+            expires_at,
+            user_email: Some("alice@example.test".to_string()),
+        }) {
+            Ok(record) => record,
+            Err(error) => panic!("valid session row must map: {error}"),
+        };
+        assert_eq!(record.session_id_sha256, "session-hash");
+        assert_eq!(record.user_id.as_uuid(), user_id);
+        assert_eq!(record.csrf_token_sha256, "csrf-hash");
+        assert_eq!(record.refresh_token_encrypted, Some(vec![1, 2, 3]));
+        assert_eq!(record.refresh_token_nonce, Some(vec![4, 5, 6]));
+        assert_eq!(record.key_version, 7);
+        assert_eq!(record.expires_at, expires_at);
+        assert_eq!(record.user_email.as_deref(), Some("alice@example.test"));
+
+        let invalid = BffSessionRecord::try_from(BffSessionRow {
+            session_id_sha256: "session-hash".to_string(),
+            user_id: Uuid::nil(),
+            csrf_token_sha256: "csrf-hash".to_string(),
+            refresh_token_encrypted: None,
+            refresh_token_nonce: None,
+            key_version: 0,
+            expires_at,
+            user_email: None,
+        });
+        let Err(error) = invalid else {
+            panic!("non-v7 user id must be rejected");
+        };
+        assert_eq!(error.status(), 500);
+        assert_eq!(error.code(), "INTERNAL_ERROR");
+        assert!(!error.retryable());
+        assert!(
+            error
+                .reason()
+                .is_some_and(|reason| reason.contains("UserId") && reason.contains("UUIDv7"))
+        );
     }
 
     #[test]
