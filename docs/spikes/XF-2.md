@@ -5,6 +5,7 @@
 - Issue: [#2](https://github.com/just-sultanov/xfeat/issues/2) (`XF-2`).
 - Gate: Block 0 start gate; `XF-2`/`XF-3`/`XF-4` run first and block Block 1.
 - Owning revision-7 control: `R7-XTDB-02` (async `DETACH`, confirmed teardown, per-organization object-store prefix/key isolation).
+- Upstream-delta register: [XTDB 2.2.1 upstream documentation delta register](../reference/xtdb-upstream-deltas.md) (rows D1, D3, D4, D5, D6, D11).
 - DoD items covered here:
   - 0 pgwire and type-mapping errors across the `xfeat-xtdb` prototype and its integration suite;
   - idempotent handling of a repeated `ATTACH`, asynchronous `DETACH` teardown and recovery after `xtdb/db-being-detached` for both `!Kafka` and `!Local`;
