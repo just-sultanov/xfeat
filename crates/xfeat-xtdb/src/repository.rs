@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::client::{XtdbClient, XtdbError, is_assert_failed, xtdb_error_message};
 
-const MAX_DAG_CAS_ATTEMPTS: u32 = 64;
+pub const MAX_DAG_CAS_ATTEMPTS: u32 = 64;
 const DAG_RETRY_BASE_MS: u64 = 25;
 const DAG_RETRY_CAP_MS: u64 = 125;
 
@@ -658,7 +658,7 @@ fn xorshift64(state: &mut u64) -> u64 {
     value
 }
 
-fn jittered_backoff(seed: Uuid, retry: u32) -> Duration {
+pub fn dag_cas_backoff(seed: Uuid, retry: u32) -> Duration {
     let cap_ms = DAG_RETRY_BASE_MS
         .saturating_mul(1_u64 << retry.min(5).saturating_sub(1))
         .min(DAG_RETRY_CAP_MS);
@@ -766,7 +766,7 @@ pub async fn add_task_dependency(
                 let seed = Uuid::from_u128(
                     (request.task_id.as_u128()) ^ ((request.blocked_by_task_id.as_u128()) << 1),
                 );
-                tokio::time::sleep(jittered_backoff(seed, retry)).await;
+                tokio::time::sleep(dag_cas_backoff(seed, retry)).await;
             }
             Err(error) => return Err(error),
         }
@@ -916,7 +916,7 @@ pub async fn add_task_dependency_idempotent(
                 let seed = Uuid::from_u128(
                     (request.task_id.as_u128()) ^ ((request.blocked_by_task_id.as_u128()) << 1),
                 );
-                tokio::time::sleep(jittered_backoff(seed, retry)).await;
+                tokio::time::sleep(dag_cas_backoff(seed, retry)).await;
             }
             Err(error) => return Err(error),
         }
@@ -1023,7 +1023,7 @@ pub async fn remove_task_dependency(
                 let seed = Uuid::from_u128(
                     (request.task_id.as_u128()) ^ ((request.blocked_by_task_id.as_u128()) << 1),
                 );
-                tokio::time::sleep(jittered_backoff(seed, retry)).await;
+                tokio::time::sleep(dag_cas_backoff(seed, retry)).await;
             }
             Err(error) => return Err(error),
         }
@@ -1150,7 +1150,7 @@ pub async fn remove_task_dependency_idempotent(
                 let seed = Uuid::from_u128(
                     (request.task_id.as_u128()) ^ ((request.blocked_by_task_id.as_u128()) << 1),
                 );
-                tokio::time::sleep(jittered_backoff(seed, retry)).await;
+                tokio::time::sleep(dag_cas_backoff(seed, retry)).await;
             }
             Err(error) => return Err(error),
         }
@@ -1179,4 +1179,27 @@ pub async fn lookup_idempotency_record(
         row.try_get::<_, i64>("response_status")? as i32,
         first_string(row, "response_body")?,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dag_cas_backoff_stays_within_jittered_exponential_cap() {
+        for retry in 1..=8_u32 {
+            let cap_ms = 25_u64
+                .saturating_mul(1_u64 << retry.min(5).saturating_sub(1))
+                .min(125);
+            let lower = cap_ms as f64 * 0.5 / 1000.0;
+            let upper = cap_ms as f64 / 1000.0;
+            for index in 1..=32_u128 {
+                let delay = dag_cas_backoff(Uuid::from_u128(index), retry).as_secs_f64();
+                assert!(
+                    delay >= lower - 1e-9 && delay <= upper + 1e-9,
+                    "retry {retry} delay {delay}s outside [{lower}s, {upper}s]"
+                );
+            }
+        }
+    }
 }

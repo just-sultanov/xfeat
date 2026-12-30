@@ -14,15 +14,17 @@ use uuid::Uuid;
 use xfeat_core::{AgentRuntimeKind, NodeSelector, TaskStatus};
 use xfeat_xtdb::{
     AuditEventInput, IdempotentTaskDependencyOutcome, IdempotentTaskDependencyRemovalOutcome,
-    TaskDependencyOutcome, TaskDependencyRemovalOutcome, TaskDependencyRemovalRequest,
-    TaskDependencyRequest, add_task_dependency as xtdb_add_task_dependency,
-    add_task_dependency_idempotent, remove_task_dependency as xtdb_remove_task_dependency,
+    MAX_DAG_CAS_ATTEMPTS, TaskDependencyOutcome, TaskDependencyRemovalOutcome,
+    TaskDependencyRemovalRequest, TaskDependencyRequest,
+    add_task_dependency as xtdb_add_task_dependency, add_task_dependency_idempotent,
+    dag_cas_backoff, remove_task_dependency as xtdb_remove_task_dependency,
     remove_task_dependency_idempotent,
 };
 
-use super::projects::{ProjectView, fetch_project};
+use super::projects::{ProjectView, dag_version, fetch_project};
 use super::{
-    audit_ip_hmac, execute_domain_mutation_http, find_record_organization, idempotency_key_header,
+    DomainMutationHttpOutcome, audit_ip_hmac, execute_domain_mutation_http,
+    execute_domain_mutation_http_attempt, find_record_organization, idempotency_key_header,
     idempotency_ttl_chrono, json_response, load_context_snapshot, load_organization_snapshot,
     map_policy_error, map_xtdb_error, optional_uuid_literal, organization_sandbox_policy,
     parse_bool_text, parse_json_body, parse_json_text, parse_optional_uuid_text,
@@ -1339,33 +1341,7 @@ pub(super) async fn delete_task(
         return Err(AuthError::not_found("task not found"));
     };
     require_can_write_project(&ctx, current.project_id)?;
-    let sql = format!(
-        "SELECT CAST(_id AS VARCHAR) AS id FROM task_dependencies \
-         WHERE task_id = {} OR blocked_by_task_id = {}",
-        uuid_literal(task_id),
-        uuid_literal(task_id)
-    );
-    let dep_rows = client.query(&sql, &[]).await.map_err(map_xtdb_error)?;
     let scope_id = format!("project:{}", current.project_id);
-    let mut domain_sql = format!(
-        "ASSERT EXISTS (SELECT 1 FROM tasks WHERE _id = {}), 'task not found'; \
-         DELETE FROM tasks WHERE _id = {};",
-        uuid_literal(task_id),
-        uuid_literal(task_id),
-    );
-    if !dep_rows.is_empty() {
-        for row in &dep_rows {
-            let dependency_id = row_text(row, "id")?;
-            domain_sql.push_str(&format!(
-                " DELETE FROM task_dependencies WHERE _id = {};",
-                sql_literal(&dependency_id)
-            ));
-        }
-        domain_sql.push_str(&format!(
-            " UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
-            sql_literal(&scope_id)
-        ));
-    }
     let events = vec![xfeat_xtdb::DomainEventInput::for_organization_member(
         "task",
         task_id,
@@ -1381,26 +1357,94 @@ pub(super) async fn delete_task(
         audit_ip_hmac(&service, &peer),
         json!({ "project_id": current.project_id }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "DELETE",
-        &format!("/v1/tasks/{task_id}"),
-        &headers,
-        &[],
-        "task",
-        task_id,
-        204,
-        &Value::Null,
-        "TASK_NOT_FOUND",
-        "task not found",
-        domain_sql,
-        events,
-        audits,
-    )
-    .await
+    let path = format!("/v1/tasks/{task_id}");
+    let mut attempts = 0_u32;
+    let mut retries = 0_u32;
+    loop {
+        let sql = format!(
+            "SELECT CAST(_id AS VARCHAR) AS id FROM task_dependencies \
+             WHERE task_id = {} OR blocked_by_task_id = {}",
+            uuid_literal(task_id),
+            uuid_literal(task_id)
+        );
+        let dep_rows = client.query(&sql, &[]).await.map_err(map_xtdb_error)?;
+        let (version, mut domain_sql) = if dep_rows.is_empty() {
+            (
+                None,
+                format!(
+                    "ASSERT EXISTS (SELECT 1 FROM tasks WHERE _id = {}), 'task not found'; \
+                     DELETE FROM tasks WHERE _id = {};",
+                    uuid_literal(task_id),
+                    uuid_literal(task_id),
+                ),
+            )
+        } else {
+            let version = dag_version(&client, &scope_id).await?;
+            (
+                Some(version),
+                format!(
+                    "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}::BIGINT), 'dag version conflict'; \
+                     ASSERT EXISTS (SELECT 1 FROM tasks WHERE _id = {}), 'task not found'; \
+                     DELETE FROM tasks WHERE _id = {};",
+                    sql_literal(&scope_id),
+                    version,
+                    uuid_literal(task_id),
+                    uuid_literal(task_id),
+                ),
+            )
+        };
+        for row in &dep_rows {
+            let dependency_id = row_text(row, "id")?;
+            domain_sql.push_str(&format!(
+                " DELETE FROM task_dependencies WHERE _id = {};",
+                sql_literal(&dependency_id)
+            ));
+        }
+        if version.is_some() {
+            domain_sql.push_str(&format!(
+                " UPDATE dag_versions SET version = version + 1 WHERE _id = {};",
+                sql_literal(&scope_id)
+            ));
+        }
+        attempts = attempts.saturating_add(1);
+        match execute_domain_mutation_http_attempt(
+            &service,
+            &client,
+            organization_id.as_uuid(),
+            ctx.organization_member_id.as_uuid(),
+            "DELETE",
+            &path,
+            &headers,
+            &[],
+            "task",
+            task_id,
+            204,
+            &Value::Null,
+            &domain_sql,
+            &events,
+            &audits,
+        )
+        .await?
+        {
+            DomainMutationHttpOutcome::Response(response) => return Ok(response),
+            DomainMutationHttpOutcome::AssertConflict => {
+                let Some(version) = version else {
+                    return Err(AuthError::conflict("TASK_NOT_FOUND", "task not found"));
+                };
+                if dag_version(&client, &scope_id).await? == version {
+                    return Err(AuthError::conflict("TASK_NOT_FOUND", "task not found"));
+                }
+                if attempts >= MAX_DAG_CAS_ATTEMPTS {
+                    return Err(AuthError::conflict(
+                        "TASK_DAG_CONFLICT",
+                        "task dependencies changed concurrently",
+                    ));
+                }
+                retries = retries.saturating_add(1);
+                tokio::time::sleep(dag_cas_backoff(task_id, retries)).await;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
