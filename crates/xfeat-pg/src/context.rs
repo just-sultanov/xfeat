@@ -1,7 +1,7 @@
 //! Signed transaction-scoped tenant context matching the PostgreSQL verifier
 //! `app.tenant_context_is_valid()`.
 
-use std::fmt;
+use std::fmt::{self, Write};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -20,6 +20,23 @@ pub enum TenantPrincipal {
     Projector,
     GdprProjector,
     OrganizationPurge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TenantGroup {
+    App,
+    Projector,
+    Admin,
+}
+
+impl TenantGroup {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "xfeat_app",
+            Self::Projector => "xfeat_projector",
+            Self::Admin => "xfeat_admin",
+        }
+    }
 }
 
 impl TenantPrincipal {
@@ -45,13 +62,17 @@ impl TenantPrincipal {
         }
     }
 
+    pub(crate) const fn group(self) -> TenantGroup {
+        match self {
+            Self::InteractiveUser(_) | Self::RunWorker | Self::WebhookIngress => TenantGroup::App,
+            Self::Projector | Self::GdprProjector => TenantGroup::Projector,
+            Self::OrganizationPurge => TenantGroup::Admin,
+        }
+    }
+
     /// The PostgreSQL group role required by `app.tenant_context_is_valid()`.
     pub const fn required_group(self) -> &'static str {
-        match self {
-            Self::InteractiveUser(_) | Self::RunWorker | Self::WebhookIngress => "xfeat_app",
-            Self::Projector | Self::GdprProjector => "xfeat_projector",
-            Self::OrganizationPurge => "xfeat_admin",
-        }
+        self.group().as_str()
     }
 }
 
@@ -68,6 +89,25 @@ pub struct TenantEnvelope {
 }
 
 impl TenantEnvelope {
+    pub fn for_principal(
+        organization_id: OrganizationId,
+        principal: TenantPrincipal,
+        key_id: String,
+        backend_pid: i32,
+        txid: String,
+        nonce: String,
+    ) -> Self {
+        Self {
+            organization_id,
+            user_id: principal.user_id(),
+            principal: principal.name().to_string(),
+            key_id,
+            backend_pid,
+            txid,
+            nonce,
+        }
+    }
+
     /// Serializes the exact `jsonb_build_array('v1', organization_id,
     /// user_id, principal, key_id, pg_backend_pid(), txid_current()::text,
     /// nonce)::text` bytes used by PostgreSQL.
@@ -162,7 +202,7 @@ fn push_json_string(output: &mut String, value: &str) {
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
             control if (control as u32) < 0x20 => {
-                output.push_str(&format!("\\u{:04x}", control as u32));
+                let _ = write!(output, "\\u{:04x}", u32::from(control));
             }
             other => output.push(other),
         }
@@ -173,7 +213,6 @@ fn push_json_string(output: &mut String, value: &str) {
 pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        use std::fmt::Write;
         let _ = write!(output, "{byte:02x}");
     }
     output
@@ -261,43 +300,44 @@ mod tests {
     #[test]
     fn principal_allowlist_binds_groups_and_user_ids() {
         let user_id = test_user();
-        assert_eq!(
-            TenantPrincipal::InteractiveUser(user_id).name(),
-            "interactive_user"
-        );
-        assert_eq!(
-            TenantPrincipal::InteractiveUser(user_id).user_id(),
-            Some(user_id)
-        );
-        assert_eq!(
-            TenantPrincipal::InteractiveUser(user_id).required_group(),
-            "xfeat_app"
-        );
-        assert_eq!(TenantPrincipal::RunWorker.required_group(), "xfeat_app");
-        assert_eq!(
-            TenantPrincipal::WebhookIngress.required_group(),
-            "xfeat_app"
-        );
-        assert_eq!(
-            TenantPrincipal::Projector.required_group(),
-            "xfeat_projector"
-        );
-        assert_eq!(
-            TenantPrincipal::GdprProjector.required_group(),
-            "xfeat_projector"
-        );
-        assert_eq!(
-            TenantPrincipal::OrganizationPurge.required_group(),
-            "xfeat_admin"
-        );
-        for principal in [
-            TenantPrincipal::RunWorker,
-            TenantPrincipal::WebhookIngress,
-            TenantPrincipal::Projector,
-            TenantPrincipal::GdprProjector,
-            TenantPrincipal::OrganizationPurge,
-        ] {
-            assert_eq!(principal.user_id(), None);
+        let cases = [
+            (
+                TenantPrincipal::InteractiveUser(user_id),
+                "interactive_user",
+                Some(user_id),
+                "xfeat_app",
+            ),
+            (TenantPrincipal::RunWorker, "run_worker", None, "xfeat_app"),
+            (
+                TenantPrincipal::WebhookIngress,
+                "webhook_ingress",
+                None,
+                "xfeat_app",
+            ),
+            (
+                TenantPrincipal::Projector,
+                "projector",
+                None,
+                "xfeat_projector",
+            ),
+            (
+                TenantPrincipal::GdprProjector,
+                "gdpr_projector",
+                None,
+                "xfeat_projector",
+            ),
+            (
+                TenantPrincipal::OrganizationPurge,
+                "organization_purge",
+                None,
+                "xfeat_admin",
+            ),
+        ];
+        for (principal, name, expected_user, expected_group) in cases {
+            assert_eq!(principal.name(), name);
+            assert_eq!(principal.user_id(), expected_user);
+            assert_eq!(principal.group().as_str(), expected_group);
+            assert_eq!(principal.required_group(), expected_group);
         }
     }
 }
