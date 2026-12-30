@@ -8,8 +8,59 @@ use sha2::{Digest as _, Sha256};
 use tar::{Archive, Builder, EntryType, Header};
 
 const MIB: u64 = 1024 * 1024;
-const WORKSPACE_PREFIX: &str = "workspace";
-const SESSION_PREFIX: &str = "session";
+const TRANSCRIPT_FILENAME: &str = "transcript.jsonl";
+const ACP_STATE_FILENAME: &str = "acp_state.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotBucket {
+    Workspace,
+    Session,
+}
+
+impl SnapshotBucket {
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Session => "session",
+        }
+    }
+
+    fn parse(full_path: &str) -> Option<(Self, String)> {
+        [Self::Workspace, Self::Session]
+            .into_iter()
+            .find_map(|bucket| {
+                full_path
+                    .strip_prefix(bucket.prefix())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .map(|rest| (bucket, rest.to_string()))
+            })
+    }
+
+    fn files(self, snapshot: &SessionSnapshot) -> &BTreeMap<String, Vec<u8>> {
+        match self {
+            Self::Workspace => &snapshot.workspace_files,
+            Self::Session => &snapshot.session_files,
+        }
+    }
+
+    fn files_mut(self, snapshot: &mut SessionSnapshot) -> &mut BTreeMap<String, Vec<u8>> {
+        match self {
+            Self::Workspace => &mut snapshot.workspace_files,
+            Self::Session => &mut snapshot.session_files,
+        }
+    }
+}
+
+fn total_bytes(files: &BTreeMap<String, Vec<u8>>) -> u64 {
+    files.values().map(|bytes| bytes.len() as u64).sum()
+}
+
+fn ensure_within(kind: LimitKind, bytes: u64, limit: u64) -> Result<(), SnapshotError> {
+    if bytes > limit {
+        return Err(SnapshotError::TooLarge { kind, bytes, limit });
+    }
+    Ok(())
+}
 
 /// Declarative sandbox limits relevant to a pause snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,29 +108,25 @@ pub struct SessionSnapshot {
 
 impl SessionSnapshot {
     pub fn workspace_bytes(&self) -> u64 {
-        self.workspace_files
-            .values()
-            .map(|bytes| bytes.len() as u64)
-            .sum()
+        total_bytes(&self.workspace_files)
     }
 
     pub fn session_bytes(&self) -> u64 {
+        total_bytes(&self.session_files)
+    }
+
+    fn session_text(&self, filename: &str) -> Option<&str> {
         self.session_files
-            .values()
-            .map(|bytes| bytes.len() as u64)
-            .sum()
+            .get(filename)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
     }
 
     pub fn transcript_jsonl(&self) -> Option<&str> {
-        self.session_files
-            .get("transcript.jsonl")
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        self.session_text(TRANSCRIPT_FILENAME)
     }
 
     pub fn acp_state_json(&self) -> Option<&str> {
-        self.session_files
-            .get("acp_state.json")
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        self.session_text(ACP_STATE_FILENAME)
     }
 }
 
@@ -194,6 +241,22 @@ fn append_file(
     Ok(())
 }
 
+fn check_workspace_limit(bytes: u64, limits: &SnapshotLimits) -> Result<(), SnapshotError> {
+    ensure_within(LimitKind::WorkspaceDisk, bytes, limits.disk_bytes())
+}
+
+fn append_bucket(
+    builder: &mut Builder<Vec<u8>>,
+    bucket: SnapshotBucket,
+    snapshot: &SessionSnapshot,
+) -> Result<(), SnapshotError> {
+    for (relative, bytes) in bucket.files(snapshot) {
+        validate_relative_path(relative)?;
+        append_file(builder, &format!("{}/{relative}", bucket.prefix()), bytes)?;
+    }
+    Ok(())
+}
+
 /// Packs the workspace and session files into a deterministic tar archive.
 ///
 /// The workspace must fit `disk_mb`; the packed archive must fit
@@ -203,36 +266,18 @@ pub fn pack_snapshot(
     limits: &SnapshotLimits,
 ) -> Result<PackedSnapshot, SnapshotError> {
     let workspace_bytes = snapshot.workspace_bytes();
-    if workspace_bytes > limits.disk_bytes() {
-        return Err(SnapshotError::TooLarge {
-            kind: LimitKind::WorkspaceDisk,
-            bytes: workspace_bytes,
-            limit: limits.disk_bytes(),
-        });
-    }
+    check_workspace_limit(workspace_bytes, limits)?;
     let session_bytes = snapshot.session_bytes();
     let mut builder = Builder::new(Vec::new());
-    for (relative, bytes) in &snapshot.workspace_files {
-        validate_relative_path(relative)?;
-        append_file(
-            &mut builder,
-            &format!("{WORKSPACE_PREFIX}/{relative}"),
-            bytes,
-        )?;
-    }
-    for (relative, bytes) in &snapshot.session_files {
-        validate_relative_path(relative)?;
-        append_file(&mut builder, &format!("{SESSION_PREFIX}/{relative}"), bytes)?;
-    }
+    append_bucket(&mut builder, SnapshotBucket::Workspace, snapshot)?;
+    append_bucket(&mut builder, SnapshotBucket::Session, snapshot)?;
     let bytes = builder.into_inner().map_err(SnapshotError::Io)?;
     let size_bytes = bytes.len() as u64;
-    if size_bytes > limits.max_snapshot_bytes() {
-        return Err(SnapshotError::TooLarge {
-            kind: LimitKind::MaxSnapshot,
-            bytes: size_bytes,
-            limit: limits.max_snapshot_bytes(),
-        });
-    }
+    ensure_within(
+        LimitKind::MaxSnapshot,
+        size_bytes,
+        limits.max_snapshot_bytes(),
+    )?;
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
     let digest = hasher.finalize();
@@ -259,13 +304,11 @@ pub fn unpack_snapshot(
     archive_bytes: &[u8],
     limits: &SnapshotLimits,
 ) -> Result<SessionSnapshot, SnapshotError> {
-    if archive_bytes.len() as u64 > limits.max_snapshot_bytes() {
-        return Err(SnapshotError::TooLarge {
-            kind: LimitKind::MaxSnapshot,
-            bytes: archive_bytes.len() as u64,
-            limit: limits.max_snapshot_bytes(),
-        });
-    }
+    ensure_within(
+        LimitKind::MaxSnapshot,
+        archive_bytes.len() as u64,
+        limits.max_snapshot_bytes(),
+    )?;
     let mut archive = Archive::new(Cursor::new(archive_bytes));
     let mut snapshot = SessionSnapshot::default();
     let mut workspace_total = 0_u64;
@@ -283,22 +326,12 @@ pub fn unpack_snapshot(
             .map_err(SnapshotError::Io)?
             .to_string_lossy()
             .into_owned();
-        let (bucket, relative) = if let Some(rest) = full_path.strip_prefix("workspace/") {
-            ("workspace", rest.to_string())
-        } else if let Some(rest) = full_path.strip_prefix("session/") {
-            ("session", rest.to_string())
-        } else {
+        let Some((bucket, relative)) = SnapshotBucket::parse(&full_path) else {
             return Err(SnapshotError::InvalidPath(full_path));
         };
         validate_relative_path(&relative)?;
         let size = entry.header().size().map_err(SnapshotError::Io)?;
-        if size > limits.max_snapshot_bytes() {
-            return Err(SnapshotError::TooLarge {
-                kind: LimitKind::MaxSnapshot,
-                bytes: size,
-                limit: limits.max_snapshot_bytes(),
-            });
-        }
+        ensure_within(LimitKind::MaxSnapshot, size, limits.max_snapshot_bytes())?;
         let mut bytes = Vec::with_capacity(size as usize);
         entry.read_to_end(&mut bytes).map_err(SnapshotError::Io)?;
         if bytes.len() as u64 != size {
@@ -306,22 +339,15 @@ pub fn unpack_snapshot(
                 "entry {full_path} size mismatch"
             )));
         }
-        let map = if bucket == "workspace" {
+        if bucket == SnapshotBucket::Workspace {
             workspace_total += bytes.len() as u64;
-            if workspace_total > limits.disk_bytes() {
-                return Err(SnapshotError::TooLarge {
-                    kind: LimitKind::WorkspaceDisk,
-                    bytes: workspace_total,
-                    limit: limits.disk_bytes(),
-                });
-            }
-            &mut snapshot.workspace_files
-        } else {
-            &mut snapshot.session_files
-        };
+            check_workspace_limit(workspace_total, limits)?;
+        }
+        let map = bucket.files_mut(&mut snapshot);
         if map.insert(relative.clone(), bytes).is_some() {
             return Err(SnapshotError::DuplicateEntry(format!(
-                "{bucket}/{relative}"
+                "{}/{relative}",
+                bucket.prefix()
             )));
         }
     }
@@ -342,11 +368,11 @@ mod tests {
             .workspace_files
             .insert("repository/data.bin".to_string(), vec![0, 1, 2, 255]);
         snapshot.session_files.insert(
-            "transcript.jsonl".to_string(),
+            TRANSCRIPT_FILENAME.to_string(),
             b"{\"turn\":1,\"node\":\"node-a\"}\n".to_vec(),
         );
         snapshot.session_files.insert(
-            "acp_state.json".to_string(),
+            ACP_STATE_FILENAME.to_string(),
             b"{\"session_id\":\"session-1\",\"node\":\"node-a\",\"last_turn\":1}".to_vec(),
         );
         snapshot
@@ -356,26 +382,21 @@ mod tests {
     fn pack_unpack_roundtrip_is_deterministic() {
         let snapshot = sample_snapshot();
         let limits = SnapshotLimits::default();
-        let first = pack_snapshot(&snapshot, &limits);
-        assert!(first.is_ok());
-        let first = match first {
-            Ok(packed) => packed,
-            Err(error) => panic!("pack failed: {error}"),
+        let Ok(first) = pack_snapshot(&snapshot, &limits) else {
+            panic!("pack failed");
         };
-        let second = pack_snapshot(&snapshot, &limits);
-        assert!(second.is_ok());
-        if let Ok(second) = second {
-            assert_eq!(first.bytes, second.bytes);
-            assert_eq!(first.sha256_hex, second.sha256_hex);
-            assert_eq!(first.size_bytes, second.size_bytes);
-        }
-        let restored = unpack_snapshot(&first.bytes, &limits);
-        assert!(restored.is_ok());
-        if let Ok(restored) = restored {
-            assert_eq!(restored, snapshot);
-            assert_eq!(restored.workspace_bytes(), 13 + 4);
-            assert_eq!(restored.session_bytes(), first.session_bytes);
-        }
+        let Ok(second) = pack_snapshot(&snapshot, &limits) else {
+            panic!("second pack failed");
+        };
+        assert_eq!(first.bytes, second.bytes);
+        assert_eq!(first.sha256_hex, second.sha256_hex);
+        assert_eq!(first.size_bytes, second.size_bytes);
+        let Ok(restored) = unpack_snapshot(&first.bytes, &limits) else {
+            panic!("unpack failed");
+        };
+        assert_eq!(restored, snapshot);
+        assert_eq!(restored.workspace_bytes(), 13 + 4);
+        assert_eq!(restored.session_bytes(), first.session_bytes);
     }
 
     #[test]
@@ -423,10 +444,9 @@ mod tests {
         valid
             .workspace_files
             .insert("ok.txt".to_string(), b"ok".to_vec());
-        let packed = pack_snapshot(&valid, &SnapshotLimits::default());
-        if packed.is_err() {
-            return;
-        }
+        let Ok(_packed) = pack_snapshot(&valid, &SnapshotLimits::default()) else {
+            panic!("packing valid snapshot failed");
+        };
         // Build a valid tar entry whose path escapes the allowed namespace.
         let mut builder = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_gnu();
@@ -442,11 +462,10 @@ mod tests {
             // The tar crate itself may refuse an unsafe path; that also closes the hole.
             return;
         }
-        let archive = builder.into_inner();
-        assert!(archive.is_ok());
-        if let Ok(archive) = archive {
-            let error = unpack_snapshot(&archive, &SnapshotLimits::default());
-            assert!(matches!(error, Err(SnapshotError::InvalidPath(_))));
-        }
+        let Ok(archive) = builder.into_inner() else {
+            panic!("finalizing tar archive failed");
+        };
+        let error = unpack_snapshot(&archive, &SnapshotLimits::default());
+        assert!(matches!(error, Err(SnapshotError::InvalidPath(_))));
     }
 }
