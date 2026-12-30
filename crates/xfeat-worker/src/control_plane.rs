@@ -637,33 +637,16 @@ pub async fn decide_approval_approve(
     );
     let tx_id = commit_xtdb(xtdb, request_id, batch_id, &body).await?;
 
-    let pg_sql = "WITH updated AS (\
-            UPDATE run_queue SET status = 'ready', fencing_token = $2, \
-                queue_version_tx_id = GREATEST(queue_version_tx_id, $3), \
-                resume_count = resume_count + 1, human_wait_expires_at = NULL \
-            WHERE organization_id = $1 AND run_id = $4 AND fencing_token <= $2 \
-            RETURNING run_id\
-        ), removed AS (\
-            DELETE FROM run_leases \
-            WHERE organization_id = $1 AND run_id = $4 AND fencing_token <= $2 \
-            RETURNING run_id\
-        ) \
-        SELECT (SELECT count(*) FROM updated)::BIGINT AS updated_rows, \
-               (SELECT count(*) FROM removed)::BIGINT AS removed_rows";
-    let row = pg
-        .query_one(
-            pg_sql,
-            &[
-                &request.organization_id,
-                &new_token,
-                &tx_id,
-                &request.run_id,
-            ],
-        )
-        .await?;
-    let updated_rows: i64 = row.try_get("updated_rows")?;
-    let _deleted_rows: i64 = row.try_get("removed_rows")?;
-    if updated_rows != 1 {
+    let parameters = release_lease_parameters(
+        request.organization_id,
+        request.run_id,
+        PauseOutcome::QueuedLostWakeup,
+        new_token,
+        Some(tx_id),
+        0.0,
+    )?;
+    let counts = release_queue_and_leases(pg, &parameters).await?;
+    if counts.updated_rows != 1 {
         return Err(ControlPlaneError::InvalidState(
             "run_queue was not ready for resume after approval decision".to_string(),
         ));
@@ -1003,6 +986,88 @@ pub async fn mark_snapshot_pinned(
     Ok(rows)
 }
 
+const RELEASE_QUEUE_AND_LEASES_SQL: &str = "WITH updated AS (\
+            UPDATE run_queue SET status = $1, fencing_token = $2, \
+                queue_version_tx_id = GREATEST(queue_version_tx_id, $3::BIGINT), \
+                resume_count = resume_count + $4, \
+                human_wait_expires_at = CASE WHEN $5::DOUBLE PRECISION IS NULL THEN NULL \
+                    ELSE now() + make_interval(secs => $5::DOUBLE PRECISION) END \
+            WHERE organization_id = $6 AND run_id = $7 AND fencing_token <= $2 \
+            RETURNING run_id\
+        ), removed AS (\
+            DELETE FROM run_leases \
+            WHERE organization_id = $6 AND run_id = $7 AND fencing_token <= $2 \
+            RETURNING run_id\
+        ) \
+        SELECT (SELECT count(*) FROM updated)::BIGINT AS updated_rows, \
+               (SELECT count(*) FROM removed)::BIGINT AS removed_rows";
+
+#[derive(Debug, Clone, PartialEq)]
+struct ReleaseLeaseParameters {
+    organization_id: Uuid,
+    run_id: Uuid,
+    queue_status: &'static str,
+    new_fencing_token: i64,
+    queue_tx_id: Option<i64>,
+    resume_inc: i32,
+    human_wait_timeout_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueueReleaseCounts {
+    updated_rows: i64,
+    removed_rows: i64,
+}
+
+fn release_lease_parameters(
+    organization_id: Uuid,
+    run_id: Uuid,
+    outcome: PauseOutcome,
+    new_fencing_token: i64,
+    queue_tx_id: Option<i64>,
+    human_wait_timeout_sec: f64,
+) -> Result<ReleaseLeaseParameters, ControlPlaneError> {
+    if !human_wait_timeout_sec.is_finite() || human_wait_timeout_sec < 0.0 {
+        return Err(ControlPlaneError::InvalidState(
+            "human_wait_timeout_sec must be finite and non-negative".to_string(),
+        ));
+    }
+    Ok(ReleaseLeaseParameters {
+        organization_id,
+        run_id,
+        queue_status: outcome.queue_status(),
+        new_fencing_token,
+        queue_tx_id,
+        resume_inc: i32::from(matches!(outcome, PauseOutcome::QueuedLostWakeup)),
+        human_wait_timeout_sec: matches!(outcome, PauseOutcome::WaitingHuman)
+            .then_some(human_wait_timeout_sec),
+    })
+}
+
+async fn release_queue_and_leases(
+    pg: &Client,
+    parameters: &ReleaseLeaseParameters,
+) -> Result<QueueReleaseCounts, ControlPlaneError> {
+    let row = pg
+        .query_one(
+            RELEASE_QUEUE_AND_LEASES_SQL,
+            &[
+                &parameters.queue_status,
+                &parameters.new_fencing_token,
+                &parameters.queue_tx_id,
+                &parameters.resume_inc,
+                &parameters.human_wait_timeout_sec,
+                &parameters.organization_id,
+                &parameters.run_id,
+            ],
+        )
+        .await?;
+    Ok(QueueReleaseCounts {
+        updated_rows: row.try_get("updated_rows")?,
+        removed_rows: row.try_get("removed_rows")?,
+    })
+}
+
 pub async fn release_lease_for_pause(
     pg: &Client,
     organization_id: Uuid,
@@ -1012,45 +1077,18 @@ pub async fn release_lease_for_pause(
     queue_tx_id: Option<i64>,
     human_wait_timeout_sec: f64,
 ) -> Result<LeaseReleaseOutcome, ControlPlaneError> {
-    if !human_wait_timeout_sec.is_finite() || human_wait_timeout_sec < 0.0 {
-        return Err(ControlPlaneError::InvalidState(
-            "human_wait_timeout_sec must be finite and non-negative".to_string(),
-        ));
-    }
-    let queue_status = outcome.queue_status();
-    let resume_inc = i32::from(outcome == PauseOutcome::QueuedLostWakeup);
-    let human_wait_expr = if outcome == PauseOutcome::WaitingHuman {
-        format!("now() + make_interval(secs => {human_wait_timeout_sec})")
-    } else {
-        "NULL".to_string()
-    };
-    let queue_version_expr = match queue_tx_id {
-        Some(tx_id) => format!("GREATEST(queue_version_tx_id, {tx_id}::BIGINT)"),
-        None => "queue_version_tx_id".to_string(),
-    };
-    let sql = format!(
-        "WITH updated AS (\
-            UPDATE run_queue SET status = '{queue_status}', fencing_token = {new_fencing_token}::BIGINT, \
-                queue_version_tx_id = {queue_version_expr}, resume_count = resume_count + {resume_inc}, \
-                human_wait_expires_at = {human_wait_expr} \
-            WHERE organization_id = '{organization_id}'::UUID AND run_id = '{run_id}'::UUID \
-              AND fencing_token <= {new_fencing_token}::BIGINT \
-            RETURNING run_id\
-        ), removed AS (\
-            DELETE FROM run_leases \
-            WHERE organization_id = '{organization_id}'::UUID AND run_id = '{run_id}'::UUID \
-              AND fencing_token <= {new_fencing_token}::BIGINT \
-            RETURNING run_id\
-        ) \
-        SELECT (SELECT count(*) FROM updated)::BIGINT AS updated_rows, \
-               (SELECT count(*) FROM removed)::BIGINT AS removed_rows"
-    );
-    let row = pg.query_one(&sql, &[]).await?;
-    let updated_rows: i64 = row.try_get("updated_rows")?;
-    let deleted_rows: i64 = row.try_get("removed_rows")?;
+    let parameters = release_lease_parameters(
+        organization_id,
+        run_id,
+        outcome,
+        new_fencing_token,
+        queue_tx_id,
+        human_wait_timeout_sec,
+    )?;
+    let counts = release_queue_and_leases(pg, &parameters).await?;
     Ok(LeaseReleaseOutcome {
-        updated_queue_rows: count_to_u64(updated_rows, "updated_rows")?,
-        deleted_lease_rows: count_to_u64(deleted_rows, "removed_rows")?,
+        updated_queue_rows: count_to_u64(counts.updated_rows, "updated_rows")?,
+        deleted_lease_rows: count_to_u64(counts.removed_rows, "removed_rows")?,
     })
 }
 
@@ -1226,5 +1264,171 @@ mod tests {
             "control-plane SQL must pass validation"
         );
         Ok(())
+    }
+
+    #[test]
+    fn release_lease_parameters_rejects_nan_timeout() {
+        let result = release_lease_parameters(
+            Uuid::nil(),
+            Uuid::nil(),
+            PauseOutcome::WaitingHuman,
+            1,
+            None,
+            f64::NAN,
+        );
+        let Err(ControlPlaneError::InvalidState(message)) = result else {
+            panic!("expected NaN timeout to be rejected");
+        };
+        assert_eq!(
+            message,
+            "human_wait_timeout_sec must be finite and non-negative"
+        );
+    }
+
+    #[test]
+    fn release_lease_parameters_rejects_positive_infinity_timeout() {
+        let result = release_lease_parameters(
+            Uuid::nil(),
+            Uuid::nil(),
+            PauseOutcome::WaitingHuman,
+            1,
+            None,
+            f64::INFINITY,
+        );
+        let Err(ControlPlaneError::InvalidState(message)) = result else {
+            panic!("expected positive infinity timeout to be rejected");
+        };
+        assert_eq!(
+            message,
+            "human_wait_timeout_sec must be finite and non-negative"
+        );
+    }
+
+    #[test]
+    fn release_lease_parameters_rejects_negative_infinity_timeout() {
+        let result = release_lease_parameters(
+            Uuid::nil(),
+            Uuid::nil(),
+            PauseOutcome::WaitingHuman,
+            1,
+            None,
+            f64::NEG_INFINITY,
+        );
+        let Err(ControlPlaneError::InvalidState(message)) = result else {
+            panic!("expected negative infinity timeout to be rejected");
+        };
+        assert_eq!(
+            message,
+            "human_wait_timeout_sec must be finite and non-negative"
+        );
+    }
+
+    #[test]
+    fn release_lease_parameters_rejects_negative_timeout() {
+        let result = release_lease_parameters(
+            Uuid::nil(),
+            Uuid::nil(),
+            PauseOutcome::WaitingHuman,
+            1,
+            None,
+            -1.0,
+        );
+        let Err(ControlPlaneError::InvalidState(message)) = result else {
+            panic!("expected negative timeout to be rejected");
+        };
+        assert_eq!(
+            message,
+            "human_wait_timeout_sec must be finite and non-negative"
+        );
+    }
+
+    #[test]
+    fn release_lease_parameters_accepts_zero_timeout_for_waiting_human() {
+        let result = release_lease_parameters(
+            Uuid::nil(),
+            Uuid::nil(),
+            PauseOutcome::WaitingHuman,
+            2,
+            None,
+            0.0,
+        );
+        let Ok(parameters) = result else {
+            panic!("expected zero timeout to be accepted for WaitingHuman");
+        };
+        assert_eq!(parameters.human_wait_timeout_sec, Some(0.0));
+        assert_eq!(parameters.queue_status, "paused_waiting_human");
+        assert_eq!(parameters.resume_inc, 0);
+    }
+
+    #[test]
+    fn release_lease_parameters_sets_lost_wakeup_resume_increment_and_clears_timeout() {
+        let result = release_lease_parameters(
+            Uuid::nil(),
+            Uuid::nil(),
+            PauseOutcome::QueuedLostWakeup,
+            3,
+            None,
+            42.0,
+        );
+        let Ok(parameters) = result else {
+            panic!("expected lost-wakeup parameters to be accepted");
+        };
+        assert_eq!(parameters.resume_inc, 1);
+        assert_eq!(parameters.human_wait_timeout_sec, None);
+        assert_eq!(parameters.queue_status, "ready");
+    }
+
+    #[test]
+    fn release_lease_parameters_clears_resume_increment_and_timeout_for_failed() {
+        let result = release_lease_parameters(
+            Uuid::nil(),
+            Uuid::nil(),
+            PauseOutcome::Failed,
+            4,
+            None,
+            42.0,
+        );
+        let Ok(parameters) = result else {
+            panic!("expected failed parameters to be accepted");
+        };
+        assert_eq!(parameters.resume_inc, 0);
+        assert_eq!(parameters.human_wait_timeout_sec, None);
+        assert_eq!(parameters.queue_status, "completed");
+    }
+
+    #[test]
+    fn release_lease_parameters_passes_through_some_queue_tx_id() {
+        let organization_id = Uuid::now_v7();
+        let run_id = Uuid::now_v7();
+        let result = release_lease_parameters(
+            organization_id,
+            run_id,
+            PauseOutcome::WaitingHuman,
+            5,
+            Some(42),
+            30.0,
+        );
+        let Ok(parameters) = result else {
+            panic!("expected queue tx id parameters to be accepted");
+        };
+        assert_eq!(parameters.queue_tx_id, Some(42));
+        assert_eq!(parameters.organization_id, organization_id);
+        assert_eq!(parameters.run_id, run_id);
+    }
+
+    #[test]
+    fn release_lease_parameters_passes_through_none_queue_tx_id() {
+        let result = release_lease_parameters(
+            Uuid::nil(),
+            Uuid::nil(),
+            PauseOutcome::WaitingHuman,
+            5,
+            None,
+            30.0,
+        );
+        let Ok(parameters) = result else {
+            panic!("expected absent queue tx id parameters to be accepted");
+        };
+        assert_eq!(parameters.queue_tx_id, None);
     }
 }
