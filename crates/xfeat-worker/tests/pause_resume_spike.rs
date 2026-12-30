@@ -752,6 +752,13 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .await?
         .keys;
     assert_eq!(keys, vec![pause.s3_key.clone()]);
+    assert_eq!(
+        pause.s3_key,
+        format!(
+            "organizations/{}/runs/{}/workspace-snapshots/{}-{}.tar.enc",
+            context.organization_id, request.run_id, request.fencing_token, transition_id
+        )
+    );
     println!(
         "xf8: snapshot_encrypted=true plaintext_absent=true object_count={} references={references:?}",
         keys.len()
@@ -994,6 +1001,13 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
         .await?
         .keys;
     assert_eq!(keys, vec![pause.s3_key.clone()]);
+    assert_eq!(
+        pause.s3_key,
+        format!(
+            "organizations/{}/runs/{}/workspace-snapshots/{}-{}.tar.enc",
+            context.organization_id, request.run_id, request.fencing_token, transition_id
+        )
+    );
     println!(
         "xf8: no_orphaned_snapshots=true pinned_references=1 objects=1 old_sandbox_stopped=true"
     );

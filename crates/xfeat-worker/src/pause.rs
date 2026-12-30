@@ -10,7 +10,9 @@ use uuid::Uuid;
 use xfeat_runtime::{
     SessionSnapshot, SnapshotError, SnapshotLimits, pack_snapshot, unpack_snapshot,
 };
-use xfeat_store::{S3Client, S3Error, decrypt_blob, encrypt_blob, unwrap_subject_dek};
+use xfeat_store::{
+    S3Client, S3Error, decrypt_blob, encrypt_blob, organization_blob_key, unwrap_subject_dek,
+};
 use xfeat_xtdb::XtdbClient;
 
 use crate::control_plane::{
@@ -389,10 +391,14 @@ impl<'a> PauseCoordinator<'a> {
 
         let packed = pack_snapshot(&snapshot, &request.limits)
             .map_err(|error| PauseError::before_commit(format!("snapshot rejected: {error}")))?;
-        let s3_key = format!(
-            "organizations/{}/runs/{}/workspace-snapshots/{}-{}.tar.enc",
-            request.organization_id, request.run_id, request.fencing_token, request.transition_id
+        let snapshot_suffix = format!(
+            "runs/{}/workspace-snapshots/{}-{}.tar.enc",
+            request.run_id, request.fencing_token, request.transition_id
         );
+        let s3_key =
+            organization_blob_key(request.organization_id, &snapshot_suffix).map_err(|error| {
+                PauseError::before_commit(format!("invalid workspace snapshot key: {error}"))
+            })?;
         let (dek, key_version) = self
             .load_subject_dek(request.organization_id, request.organization_member_id)
             .await?;

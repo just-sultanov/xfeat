@@ -1893,10 +1893,9 @@ async fn approvals_pause_reaper_cancel_and_artifact_upload() -> TestResult {
         .map_err(|status| test_error(format!("GetArtifactUploadUrl failed: {status}")))?
         .into_inner();
     assert_eq!(issued.upload_id, upload_id);
-    assert!(
-        issued
-            .s3_key
-            .contains(&format!("staging/{upload_run}/{upload_id}"))
+    assert_eq!(
+        issued.s3_key,
+        format!("organizations/{organization_id}/staging/{upload_run}/{upload_id}")
     );
     let content_length_text = body.len().to_string();
     assert_eq!(

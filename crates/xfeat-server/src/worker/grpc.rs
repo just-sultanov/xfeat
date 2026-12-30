@@ -42,7 +42,7 @@ use xfeat_proto::worker_v1::{
     StreamRunIoResponse,
     worker_service_server::{WorkerService, WorkerServiceServer},
 };
-use xfeat_store::{BlobStoreContext, S3BlobStore};
+use xfeat_store::{BlobStoreContext, S3BlobStore, organization_blob_key};
 use xfeat_xtdb::{
     AuditEventInput, DomainEventInput, RunTransitionRequest, XtdbClient, XtdbError,
     XtdbTenantRouter, execute_domain_operation, format_xtdb_timestamp, record_run_transition,
@@ -3625,10 +3625,9 @@ impl WorkerGrpcService {
             .blob_store
             .as_ref()
             .ok_or_else(|| Status::unavailable("blob store is not configured"))?;
-        let staging_object_key = format!(
-            "organizations/{}/staging/{run_id}/{upload_id}",
-            node.organization_id
-        );
+        let staging_suffix = format!("staging/{run_id}/{upload_id}");
+        let staging_object_key = organization_blob_key(node.organization_id, &staging_suffix)
+            .map_err(|error| Status::internal(format!("invalid staging object key: {error}")))?;
         {
             let uploads = self
                 .artifact_uploads
