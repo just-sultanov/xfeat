@@ -7,14 +7,20 @@
 //! Provisioning builds the secondary database configuration from the
 //! `xtdb_clusters.log_backend` setting (`!Kafka` + S3 or `!Local` with per-organization
 //! paths containing the full UUID), treats `xtdb/db-exists` as an idempotent
-//! success, and compensates with `DETACH DATABASE` when initialization fails.
+//! success, retries transient `xtdb/db-being-detached` with a bounded deadline,
+//! confirms asynchronous `DETACH` teardown with the non-destructive
+//! `partitions: 2` probe, and compensates with `DETACH DATABASE` only when
+//! initialization fails after a fresh attach.
 //!
 //! NOTE: `ATTACH` itself must not target unreachable storage/log backends:
-//! on XTDB 2.2.1 a failed open poisons the primary source log (XF-2 finding).
-//! Callers must preflight the backend before invoking provisioning.
+//! on XTDB 2.2.1 a failed open poisons the primary source log (XF-2 finding)
+//! with `xtdb.error/unknown` and is a fatal source-log incident, never a
+//! candidate for compensating `DETACH` or in-place retry. Callers must
+//! preflight the backend before invoking provisioning.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
 use tokio_postgres::NoTls;
 use uuid::Uuid;
@@ -28,6 +34,17 @@ use crate::client::{XtdbClient, XtdbError, xtdb_error_code};
 
 const DEFAULT_APPLICATION_NAME: &str = "xfeat-server";
 const CLIENT_POOL_SIZE: usize = 16;
+const ATTACH_RETRY_DEADLINE: Duration = Duration::from_secs(30);
+const ATTACH_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const TEARDOWN_PROBE_DEADLINE: Duration = Duration::from_secs(30);
+const TEARDOWN_PROBE_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TeardownProbeCode {
+    Pending,
+    Complete,
+    Unexpected,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IsolationMode {
@@ -497,10 +514,13 @@ impl XtdbTenantRouter {
     /// Attaches the organization database idempotently and runs the supplied
     /// initialization statements on first attach.
     ///
-    /// Repeating an already attached database (`xtdb/db-exists`) is treated
-    /// as success without re-running initialization. If initialization fails
-    /// after a fresh attach, the partial creation is compensated with
-    /// `DETACH DATABASE` before the error is returned.
+    /// Transient `xtdb/db-being-detached` errors are retried with a bounded
+    /// deadline. Repeating an already attached database (`xtdb/db-exists`) is
+    /// treated as success without re-running initialization. A failed attach
+    /// open (`Failed to open database`) is a fatal primary source-log
+    /// incident, and failed `ATTACH` calls are never compensated with `DETACH`.
+    /// Only initialization failures after a fresh attach are compensated with
+    /// `DETACH DATABASE` and confirmed teardown before the error is returned.
     pub async fn provision_organization_database(
         &self,
         organization_id: Uuid,
@@ -516,15 +536,22 @@ impl XtdbTenantRouter {
             .pg_config(&cluster.connection.primary_database);
         let admin = connect_raw(&admin_config).await?;
 
-        let attach = match admin.batch_execute(&attach_sql).await {
+        let attach = match attach_database_with_retry(&admin, &attach_sql).await {
             Ok(()) => AttachOutcome::Attached,
             Err(error) if xtdb_error_code(&error).as_deref() == Some("xtdb/db-exists") => {
                 AttachOutcome::AlreadyAttached
             }
-            Err(error) => {
-                let rollback = rollback_detach(&admin, &database_name).await;
+            Err(error) if is_failed_attach_open(&error) => {
                 return Err(XtdbError::Provisioning(format!(
-                    "ATTACH DATABASE {database_name} failed: {error}; {rollback}"
+                    "ATTACH DATABASE {database_name} failed to open the database: {error}; \
+                     this is a fatal primary source-log incident: the failed attach is recorded \
+                     in the primary source log and primary writes fail with Ingestion stopped; \
+                     do not retry in place or issue a compensating DETACH; manual recovery is required"
+                )));
+            }
+            Err(error) => {
+                return Err(XtdbError::Provisioning(format!(
+                    "ATTACH DATABASE {database_name} failed without a compensating DETACH: {error}"
                 )));
             }
         };
@@ -572,45 +599,126 @@ impl XtdbTenantRouter {
         })
     }
 
-    /// Removes the organization placement and issues `DETACH DATABASE`.
+    /// Issues `DETACH DATABASE`, waits for confirmed asynchronous teardown, and
+    /// only then removes the organization placement and cached client.
     pub async fn detach_organization_database(
         &self,
         organization_id: Uuid,
     ) -> Result<(), XtdbError> {
-        let placement = {
-            self.placements
-                .write()
-                .map_err(|_| XtdbError::Config("xtdb placement lock poisoned".to_string()))?
-                .remove(&organization_id)
-        };
-        let placement = placement.ok_or_else(|| {
-            XtdbError::Config(format!(
-                "organization {organization_id} has no xtdb placement"
-            ))
-        })?;
-        self.clients
-            .write()
-            .map_err(|_| XtdbError::Config("xtdb client cache lock poisoned".to_string()))?
-            .remove(&organization_id);
+        let placement = self.placement(organization_id)?;
         let cluster = self.cluster(&placement.cluster_id)?;
         let admin_config = cluster
             .connection
             .pg_config(&cluster.connection.primary_database);
         let admin = connect_raw(&admin_config).await?;
-        admin
-            .batch_execute(&format!("DETACH DATABASE {};", placement.database_name))
-            .await?;
+        detach_and_confirm(&admin, &placement.database_name).await?;
+        self.placements
+            .write()
+            .map_err(|_| XtdbError::Config("xtdb placement lock poisoned".to_string()))?
+            .remove(&organization_id);
+        self.clients
+            .write()
+            .map_err(|_| XtdbError::Config("xtdb client cache lock poisoned".to_string()))?
+            .remove(&organization_id);
         Ok(())
     }
 }
 
+async fn attach_database_with_retry(
+    admin: &tokio_postgres::Client,
+    attach_sql: &str,
+) -> Result<(), tokio_postgres::Error> {
+    let deadline = Instant::now() + ATTACH_RETRY_DEADLINE;
+    loop {
+        match admin.batch_execute(attach_sql).await {
+            Ok(()) => return Ok(()),
+            Err(error) if xtdb_error_code(&error).as_deref() == Some("xtdb/db-being-detached") => {
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        tokio::time::sleep(ATTACH_RETRY_INTERVAL).await;
+    }
+}
+
+fn is_failed_attach_open(error: &tokio_postgres::Error) -> bool {
+    let message = error
+        .as_db_error()
+        .map(|db_error| db_error.message().to_string())
+        .unwrap_or_else(|| error.to_string());
+    is_fatal_failed_open_code(xtdb_error_code(error).as_deref(), &message)
+}
+
+fn is_fatal_failed_open_code(code: Option<&str>, message: &str) -> bool {
+    code == Some("xtdb.error/unknown") && message.contains("Failed to open database")
+}
+
+fn classify_teardown_probe_code(code: Option<&str>) -> TeardownProbeCode {
+    match code {
+        Some("xtdb/db-being-detached") => TeardownProbeCode::Pending,
+        Some("xtdb/multi-partition-not-yet-enabled") => TeardownProbeCode::Complete,
+        _ => TeardownProbeCode::Unexpected,
+    }
+}
+
+async fn detach_and_confirm(
+    admin: &tokio_postgres::Client,
+    database_name: &str,
+) -> Result<(), XtdbError> {
+    let detach_sql = format!("DETACH DATABASE {database_name};");
+    match admin.batch_execute(&detach_sql).await {
+        Ok(()) => {}
+        Err(error) if xtdb_error_code(&error).as_deref() == Some("xtdb/db-being-detached") => {}
+        Err(error) => {
+            return Err(XtdbError::Provisioning(format!(
+                "DETACH DATABASE {database_name} failed: {error}"
+            )));
+        }
+    }
+    confirm_teardown(admin, database_name).await
+}
+
+async fn confirm_teardown(
+    admin: &tokio_postgres::Client,
+    database_name: &str,
+) -> Result<(), XtdbError> {
+    // 2.2.1 has no teardown-complete API; the `partitions: 2` ATTACH probe is
+    // non-destructive and only reports `xtdb/multi-partition-not-yet-enabled`
+    // after teardown completes (XF-2/XF-9; re-verify on XTDB upgrades).
+    let probe_sql = format!("ATTACH DATABASE {database_name} WITH $$ partitions: 2 $$;");
+    let deadline = Instant::now() + TEARDOWN_PROBE_DEADLINE;
+    loop {
+        match admin.batch_execute(&probe_sql).await {
+            Ok(()) => {
+                return Err(XtdbError::Provisioning(format!(
+                    "teardown probe for {database_name} unexpectedly attached the database"
+                )));
+            }
+            Err(error) => match classify_teardown_probe_code(xtdb_error_code(&error).as_deref()) {
+                TeardownProbeCode::Complete => return Ok(()),
+                TeardownProbeCode::Pending => {}
+                TeardownProbeCode::Unexpected => {
+                    return Err(XtdbError::Provisioning(format!(
+                        "teardown probe for {database_name} failed: {error}"
+                    )));
+                }
+            },
+        }
+        if Instant::now() >= deadline {
+            return Err(XtdbError::Provisioning(format!(
+                "timed out waiting for {database_name} teardown confirmation"
+            )));
+        }
+        tokio::time::sleep(TEARDOWN_PROBE_INTERVAL).await;
+    }
+}
+
 async fn rollback_detach(admin: &tokio_postgres::Client, database_name: &str) -> RollbackOutcome {
-    match admin
-        .batch_execute(&format!("DETACH DATABASE {database_name};"))
-        .await
-    {
+    match detach_and_confirm(admin, database_name).await {
         Ok(()) => RollbackOutcome::Detached,
-        Err(detach_error) => RollbackOutcome::Failed(detach_error.to_string()),
+        Err(error) => RollbackOutcome::Failed(error.to_string()),
     }
 }
 
@@ -620,4 +728,49 @@ async fn connect_raw(config: &tokio_postgres::Config) -> Result<tokio_postgres::
         let _ = connection.await;
     });
     Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_attach_open_is_a_fatal_source_log_incident() {
+        assert!(is_fatal_failed_open_code(
+            Some("xtdb.error/unknown"),
+            "Failed to open database organization_x"
+        ));
+        assert!(!is_fatal_failed_open_code(
+            Some("xtdb/db-exists"),
+            "Failed to open database organization_x"
+        ));
+        assert!(!is_fatal_failed_open_code(
+            Some("xtdb.error/unknown"),
+            "some other unknown error"
+        ));
+        assert!(!is_fatal_failed_open_code(
+            None,
+            "Failed to open database organization_x"
+        ));
+    }
+
+    #[test]
+    fn teardown_probe_classifies_async_detach_states() {
+        assert_eq!(
+            classify_teardown_probe_code(Some("xtdb/db-being-detached")),
+            TeardownProbeCode::Pending
+        );
+        assert_eq!(
+            classify_teardown_probe_code(Some("xtdb/multi-partition-not-yet-enabled")),
+            TeardownProbeCode::Complete
+        );
+        assert_eq!(
+            classify_teardown_probe_code(Some("xtdb/db-exists")),
+            TeardownProbeCode::Unexpected
+        );
+        assert_eq!(
+            classify_teardown_probe_code(None),
+            TeardownProbeCode::Unexpected
+        );
+    }
 }
