@@ -15,6 +15,7 @@ sha2.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-postgres.workspace = true
 uuid = { workspace = true, features = ["serde"] }
+xfeat-core.workspace = true
 xfeat-runtime.workspace = true
 xfeat-store.workspace = true
 xfeat-xtdb.workspace = true
