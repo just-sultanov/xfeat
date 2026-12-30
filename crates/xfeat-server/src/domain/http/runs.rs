@@ -22,8 +22,8 @@ use super::{
     load_context_snapshot, load_organization_snapshot, map_policy_error, map_xtdb_error,
     optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
     parse_json_or_null, parse_json_text, parse_optional_i64_text, parse_optional_uuid_text,
-    parse_sandbox_policy, parse_uuid_text, policy_floor, row_i64, row_opt_text, row_text,
-    sql_literal, uuid_literal, xtdb_client_for,
+    parse_sandbox_policy, parse_uuid_text, policy_floor, row_i64, row_opt_string_array,
+    row_opt_text, row_text, sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::list_user_organizations;
@@ -848,7 +848,7 @@ pub(super) struct ContextManifestView {
     sandbox_image_digest: Option<String>,
     memory_references: Value,
     secret_ids_bound: Value,
-    secret_names_bound: Value,
+    secret_names_bound: Option<Vec<String>>,
     prompt_bundle_s3_key: Option<String>,
     prompt_bundle_sha256: Option<String>,
     prompt_bundle_size_bytes: Option<i64>,
@@ -875,7 +875,7 @@ const MANIFEST_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
     CAST(sandbox_image_digest AS VARCHAR) AS sandbox_image_digest, \
     CAST(memory_references AS VARCHAR) AS memory_references, \
     CAST(secret_ids_bound AS VARCHAR) AS secret_ids_bound, \
-    CAST(secret_names_bound AS VARCHAR) AS secret_names_bound, \
+    secret_names_bound, \
     CAST(prompt_bundle_s3_key AS VARCHAR) AS prompt_bundle_s3_key, \
     CAST(prompt_bundle_sha256 AS VARCHAR) AS prompt_bundle_sha256, \
     CAST(prompt_bundle_size_bytes AS VARCHAR) AS prompt_bundle_size_bytes";
@@ -959,10 +959,7 @@ pub(super) async fn get_run_manifest(
             row_opt_text(row, "secret_ids_bound")?,
             "secret_ids_bound",
         )?,
-        secret_names_bound: parse_json_or_null(
-            row_opt_text(row, "secret_names_bound")?,
-            "secret_names_bound",
-        )?,
+        secret_names_bound: row_opt_string_array(row, "secret_names_bound")?,
         prompt_bundle_s3_key: row_opt_text(row, "prompt_bundle_s3_key")?,
         prompt_bundle_sha256: row_opt_text(row, "prompt_bundle_sha256")?,
         prompt_bundle_size_bytes,

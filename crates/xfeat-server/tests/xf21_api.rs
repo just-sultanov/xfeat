@@ -1603,7 +1603,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
          effective_sandbox_policy_s3_key: 'organizations/{head_organization}/manifests/{run_id}/policy.yaml', \
          sandbox_policy_sha256: 'sha', workspace_repositories: '[]', \
          sandbox_image_digest: 'sha256:00', memory_references: '[]', \
-         secret_ids_bound: '[]', secret_names_bound: [], \
+         secret_ids_bound: '[]', secret_names_bound: ['GIT_PAT', 'LLM_API_KEY'], \
          prompt_bundle_s3_key: 'organizations/{head_organization}/manifests/{run_id}/prompt.json', \
          prompt_bundle_sha256: 'sha', prompt_bundle_size_bytes: 10::BIGINT }};"
     );
@@ -1621,7 +1621,10 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     assert_eq!(manifest.body["run_id"], json!(run_id));
     assert_eq!(manifest.body["required_isolation_tier"], json!("microvm"));
     assert_eq!(manifest.body["prompt_bundle_size_bytes"], json!(10));
-    assert_eq!(manifest.body["secret_names_bound"], json!([]));
+    assert_eq!(
+        manifest.body["secret_names_bound"],
+        json!(["GIT_PAT", "LLM_API_KEY"])
+    );
 
     let cancelled = send_post_json(
         &client,

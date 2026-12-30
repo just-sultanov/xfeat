@@ -430,6 +430,14 @@ pub(super) fn row_opt_text(
         .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))
 }
 
+pub(super) fn row_opt_string_array(
+    row: &tokio_postgres::Row,
+    column: &str,
+) -> Result<Option<Vec<String>>, AuthError> {
+    row.try_get::<_, Option<Vec<String>>>(column)
+        .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))
+}
+
 pub(super) fn row_i64(row: &tokio_postgres::Row, column: &str) -> Result<i64, AuthError> {
     row.try_get::<_, i64>(column)
         .map_err(|error| AuthError::internal(format!("reading XTDB column {column}: {error}")))

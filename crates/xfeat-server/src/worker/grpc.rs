@@ -1925,7 +1925,7 @@ struct ManifestRecord {
     sandbox_image_digest: String,
     memory_references: Value,
     secret_ids_bound: Value,
-    secret_names_bound: Value,
+    secret_names_bound: Vec<String>,
     prompt_bundle_s3_key: String,
     prompt_bundle_sha256: String,
     prompt_bundle_size_bytes: i64,
@@ -1941,6 +1941,15 @@ fn manifest_optional_column(
     column: &str,
 ) -> Result<Option<String>, Status> {
     row.try_get::<_, Option<String>>(column)
+        .map_err(|error| Status::internal(format!("reading manifest column {column}: {error}")))
+}
+
+fn manifest_optional_string_array(
+    row: &tokio_postgres::Row,
+    column: &str,
+) -> Result<Vec<String>, Status> {
+    row.try_get::<_, Option<Vec<String>>>(column)
+        .map(Option::unwrap_or_default)
         .map_err(|error| Status::internal(format!("reading manifest column {column}: {error}")))
 }
 
@@ -1980,7 +1989,7 @@ async fn read_manifest(
              CAST(sandbox_image_digest AS VARCHAR) AS sandbox_image_digest, \
              CAST(memory_references AS VARCHAR) AS memory_references, \
              CAST(secret_ids_bound AS VARCHAR) AS secret_ids_bound, \
-             CAST(secret_names_bound AS VARCHAR) AS secret_names_bound, \
+             secret_names_bound, \
              CAST(prompt_bundle_s3_key AS VARCHAR) AS prompt_bundle_s3_key, \
              CAST(prompt_bundle_sha256 AS VARCHAR) AS prompt_bundle_sha256, \
              CAST(prompt_bundle_size_bytes AS BIGINT) AS prompt_bundle_size_bytes \
@@ -2039,10 +2048,7 @@ async fn read_manifest(
             manifest_optional_column(row, "secret_ids_bound")?,
             json!([]),
         ),
-        secret_names_bound: parse_json_value(
-            manifest_optional_column(row, "secret_names_bound")?,
-            json!([]),
-        ),
+        secret_names_bound: manifest_optional_string_array(row, "secret_names_bound")?,
         prompt_bundle_s3_key: manifest_column(row, "prompt_bundle_s3_key")?,
         prompt_bundle_sha256: manifest_column(row, "prompt_bundle_sha256")?,
         prompt_bundle_size_bytes: row
@@ -2225,7 +2231,7 @@ fn manifest_to_proto(
         memory_references: serde_json::to_string(&manifest.memory_references)
             .map_err(|error| Status::internal(error.to_string()))?,
         secret_ids_bound: manifest_strings(&manifest.secret_ids_bound),
-        secret_names_bound: manifest_strings(&manifest.secret_names_bound),
+        secret_names_bound: manifest.secret_names_bound.clone(),
         prompt_bundle_s3_key: manifest.prompt_bundle_s3_key.clone(),
         prompt_bundle_sha256: manifest.prompt_bundle_sha256.clone(),
         prompt_bundle_size_bytes: u64::try_from(manifest.prompt_bundle_size_bytes)
@@ -2581,6 +2587,8 @@ impl WorkerGrpcService {
         let required_tier = required_isolation_tier.as_str();
         let snapshot_system_text = format_xtdb_timestamp(snapshot_now);
         let snapshot_valid_text = format_xtdb_timestamp(snapshot_now);
+        // XTDB reports an untyped empty list `[]` over pgwire as JSON; use a typed
+        // empty VARCHAR array so empty manifests stay native `_text[]`.
         let domain_sql = format!(
             "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'leased' AND fencing_token = {}::BIGINT AND context_manifest_id IS NULL), 'prepare_run_context fencing mismatch'; \
              ASSERT NOT EXISTS (SELECT 1 FROM context_manifests WHERE _id = {}), 'context_manifest already exists'; \
@@ -2594,7 +2602,7 @@ impl WorkerGrpcService {
                selected_sandbox_runtime: {}, sandbox_attestation_status: {}, \
                effective_sandbox_policy_s3_key: {}, sandbox_policy_sha256: {}, \
                workspace_repositories: {}, sandbox_image_digest: {}, \
-               memory_references: '[]', secret_ids_bound: '[]', secret_names_bound: [], \
+               memory_references: '[]', secret_ids_bound: '[]', secret_names_bound: CAST('{{}}' AS VARCHAR ARRAY), \
                prompt_bundle_s3_key: {}, prompt_bundle_sha256: {}, \
                prompt_bundle_size_bytes: {}::BIGINT }}; \
              UPDATE runs SET context_manifest_id = {}, snapshot_system_time = TIMESTAMP {}, \
@@ -2736,7 +2744,7 @@ impl WorkerGrpcService {
             sandbox_image_digest,
             memory_references: json!([]),
             secret_ids_bound: json!([]),
-            secret_names_bound: json!([]),
+            secret_names_bound: Vec::new(),
             prompt_bundle_s3_key: prompt_blob.s3_key,
             prompt_bundle_sha256: prompt_blob.sha256_hex,
             prompt_bundle_size_bytes: prompt_blob.size_bytes,

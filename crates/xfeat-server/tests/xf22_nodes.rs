@@ -1160,6 +1160,7 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
         worker_v1::SandboxRuntime::Kata as i32
     );
     assert!(manifest.prompt_bundle_size_bytes > 0);
+    assert!(manifest.secret_names_bound.is_empty());
     assert!(manifest.snapshot_valid_time.is_some());
     assert!(manifest.snapshot_tx_id >= 0);
     let first_valid = manifest.snapshot_valid_time;
