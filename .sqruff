@@ -1,0 +1,8 @@
+[sqruff]
+dialect = postgres
+rules = core
+# Formatting style is owned by dprint; sqruff focuses on lint rules that do
+# not conflict with the formatter or the existing PostgreSQL conventions.
+exclude_rules = CP02,CP04,CP05,LT02,LT05
+large_file_skip_byte_limit = 0
+max_line_length = 120

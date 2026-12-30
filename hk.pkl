@@ -1,9 +1,9 @@
 /// Git hooks for this repository. Install them with `mise run hk:install`.
 ///
-/// `pre-commit` checks only staged files, autoformats Markdown/JSON, Rust and
-/// `mise.toml`, applies available safe fixes from the other builtins, restages
-/// them, and is fast enough to run on every commit. `typos` also enforces the
-/// canonical domain names from `_typos.toml`.
+/// `pre-commit` checks only staged files, autoformats Markdown/JSON, SQL, Rust
+/// and `mise.toml`, applies available safe fixes from the other builtins,
+/// restages them, and is fast enough to run on every commit. `typos` also
+/// enforces the canonical domain names from `_typos.toml`.
 /// `check` runs the fast `typos` check for editor/LSP diagnostics and manual
 /// immediate feedback (`mise run hk:check` or `hk check --unstaged`).
 /// `pre-push` runs the full `mise run lint`, including a scan of the history,
@@ -38,6 +38,15 @@ local staged = new Mapping<String, Step> {
     glob = List("mise.toml")
     check = "mise fmt --check"
     fix = "mise fmt"
+  }
+  ["sql-format"] {
+    glob = List("**/*.sql")
+    check = "dprint check {{files}}"
+    fix = "dprint fmt {{files}}"
+  }
+  ["sqruff"] {
+    glob = List("**/*.sql")
+    check = "sqruff lint {{files}}"
   }
   ["prettier"] = (Builtins.prettier) {
     // Markdown and JSON only: YAML/TOML are checked by their own linters.

@@ -1,0 +1,3 @@
+# XTDB 2.2.1 reference SQL uses ATTACH ... WITH $$...$$ and INSERT ... RECORDS
+# syntax that sqruff's PostgreSQL parser cannot parse.
+docs/reference/database/xtdb-schema.sql

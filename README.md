@@ -33,7 +33,7 @@ Discover project tasks with `mise tasks --no-global`. Common tasks:
 | ---------------------------------------------------------------- | ------------------------------------------------------------------ |
 | `mise run setup`                                                 | Install pinned tools, git hooks and locked APM skills              |
 | `mise run check`                                                 | Validate toolchain pin, Cargo workspace, Rust, fnox, Compose, lint |
-| `mise run fmt`                                                   | Format Markdown, JSON, Rust and mise configuration                 |
+| `mise run fmt`                                                   | Format Markdown, JSON, SQL, Rust and mise configuration            |
 | `mise run rust:fmt` / `rust:clippy` / `rust:test` / `rust:build` | Individual Rust format, lint, test and build workflows             |
 | `mise run rust:check`                                            | Rust formatting check, Clippy and library unit tests               |
 | `mise run lint`                                                  | Run every lint, secret scan and APM audit                          |

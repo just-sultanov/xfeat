@@ -13,4 +13,6 @@ wasm-opt --version
 sqlx --version
 cargo deny --version
 fnox --version
+dprint --version
+sqruff --version
 echo "ci:platform-check: ok"
