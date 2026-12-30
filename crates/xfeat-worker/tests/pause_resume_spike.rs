@@ -1076,6 +1076,64 @@ async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot()
 
 #[tokio::test]
 #[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
+async fn observer_failures_before_xtdb_commit_compensate_snapshot_and_keep_lease() -> TestResult {
+    let context = setup_context("pending").await?;
+    let s3 = data_s3()?;
+    let coordinator = PauseCoordinator::new(&s3, &context.pg, &context.xtdb, &KEK);
+    let snapshot = synthetic_snapshot("session-observer-fail", "node-a", 2);
+
+    for fail_step in [
+        PauseStep::SnapshotUploaded,
+        PauseStep::ReferenceRegisteredPending,
+    ] {
+        let mut sandbox = StaticSandbox::new(snapshot.clone());
+        let request = pause_request(&context, context.node_a, 1);
+        let observer = FailAtStep { fail_step };
+        let error = coordinator
+            .pause_run(&mut sandbox, &request, &observer)
+            .await
+            .err()
+            .ok_or_else(|| {
+                test_error(format!(
+                    "injected {fail_step:?} observer failure unexpectedly succeeded"
+                ))
+            })?;
+        assert!(!error.xtdb_committed);
+        assert!(
+            !sandbox.stopped,
+            "sandbox must not stop on pre-commit failure"
+        );
+        assert_eq!(pg_lease_count(&context.pg, context.run_id).await?, 1);
+        let queue = pg_queue_state(&context.pg, context.run_id).await?;
+        assert_eq!(queue.status, "leased");
+        assert_eq!(queue.fencing_token, 1);
+        let (run_status, run_token) = xtdb_run_state(&context.xtdb, context.run_id).await?;
+        assert_eq!((run_status.as_str(), run_token), ("running", 1));
+        assert!(
+            pg_snapshot_references(&context.pg, context.organization_id)
+                .await?
+                .is_empty()
+        );
+        let keys = s3
+            .list_objects(&format!(
+                "organizations/{}/runs/{}/workspace-snapshots/",
+                context.organization_id, context.run_id
+            ))
+            .await?
+            .keys;
+        assert!(
+            keys.is_empty(),
+            "failed pause at {fail_step:?} left orphaned objects: {keys:?}"
+        );
+        println!(
+            "xf8: observer_pre_commit_failure step={fail_step:?} xtdb_committed=false compensated_references=0 objects=0 lease_present=true run_status={run_status} token={run_token}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failure() -> TestResult {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;

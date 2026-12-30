@@ -227,6 +227,14 @@ pub struct PauseCoordinator<'a> {
     pub kek: &'a [u8; 32],
 }
 
+struct UploadedSnapshot {
+    s3_key: String,
+    sha256_hex: String,
+    size_bytes: i64,
+    workspace_bytes: u64,
+    session_bytes: u64,
+}
+
 impl<'a> PauseCoordinator<'a> {
     pub fn new(s3: &'a S3Client, pg: &'a Client, xtdb: &'a XtdbClient, kek: &'a [u8; 32]) -> Self {
         Self { s3, pg, xtdb, kek }
@@ -260,13 +268,11 @@ impl<'a> PauseCoordinator<'a> {
         let row = self
             .pg
             .query_opt(sql, &[&organization_id, &organization_member_id])
-            .await
-            .map_err(PauseError::from)?
+            .await?
             .ok_or_else(|| PauseError::before_commit("subject_s3_keys row is missing"))?;
-        let is_destroyed: bool = row.try_get("is_destroyed").map_err(PauseError::from)?;
-        let dek_encrypted: Option<Vec<u8>> =
-            row.try_get("dek_encrypted").map_err(PauseError::from)?;
-        let key_version: i32 = row.try_get("key_version").map_err(PauseError::from)?;
+        let is_destroyed: bool = row.try_get("is_destroyed")?;
+        let dek_encrypted: Option<Vec<u8>> = row.try_get("dek_encrypted")?;
+        let key_version: i32 = row.try_get("key_version")?;
         if is_destroyed {
             return Err(PauseError::before_commit(
                 "subject key is destroyed; snapshot cannot be encrypted/decrypted",
@@ -307,8 +313,7 @@ impl<'a> PauseCoordinator<'a> {
                     &run_id,
                 ],
             )
-            .await
-            .map_err(PauseError::from)?;
+            .await?;
         Ok(rows)
     }
 
@@ -331,13 +336,12 @@ impl<'a> PauseCoordinator<'a> {
                     &run_id,
                 ],
             )
-            .await
-            .map_err(PauseError::from)?;
-        let response = self
-            .s3
-            .delete_object(s3_key)
-            .await
-            .map_err(PauseError::from)?;
+            .await?;
+        self.delete_compensated_object(s3_key).await
+    }
+
+    async fn delete_compensated_object(&self, s3_key: &str) -> Result<(), PauseError> {
+        let response = self.s3.delete_object(s3_key).await?;
         if !(200..300).contains(&response.status) && response.status != 404 {
             return Err(PauseError::before_commit(format!(
                 "compensation S3 delete returned HTTP {}",
@@ -347,16 +351,29 @@ impl<'a> PauseCoordinator<'a> {
         Ok(())
     }
 
-    /// Executes the strict pause sequence. Failures before the XTDB commit
-    /// compensate the uploaded object and pending reference while leaving the
-    /// old lease active; failures after the XTDB commit keep the snapshot for
-    /// the Projector fallback and do not delete the authoritative state.
-    pub async fn pause_run<S, O>(
+    /// Best-effort cleanup of the uploaded object before a pending reference
+    /// exists. The compensation error is intentionally discarded: the caller
+    /// returns the original pre-commit failure while the old lease stays
+    /// active, so cleanup trouble must not mask the root cause.
+    async fn rollback_uploaded_object(&self, s3_key: &str) {
+        let _ = self.delete_compensated_object(s3_key).await;
+    }
+
+    /// Best-effort cleanup of the pending reference and uploaded object after
+    /// the reference is registered. The compensation error is intentionally
+    /// discarded: the caller returns the original pre-commit failure while
+    /// the old lease stays active, so cleanup trouble must not mask the root
+    /// cause.
+    async fn rollback_pending_reference(&self, organization_id: Uuid, run_id: Uuid, s3_key: &str) {
+        let _ = self.compensate(organization_id, run_id, s3_key).await;
+    }
+
+    async fn quiesce_and_upload_snapshot<S, O>(
         &self,
         sandbox: &mut S,
         request: &PauseRequest,
         observer: &O,
-    ) -> Result<PauseResult, PauseError>
+    ) -> Result<UploadedSnapshot, PauseError>
     where
         S: SandboxSession,
         O: PauseObserver,
@@ -403,31 +420,56 @@ impl<'a> PauseCoordinator<'a> {
             .observe(PauseStep::SnapshotUploaded, &details)
             .await
         {
-            let _ = self.compensate_upload_only(&s3_key).await;
+            self.rollback_uploaded_object(&s3_key).await;
             return Err(PauseError::before_commit(format!("observer: {error}")));
         }
 
+        Ok(UploadedSnapshot {
+            s3_key,
+            sha256_hex: encrypted_sha256,
+            size_bytes: encrypted_size,
+            workspace_bytes: packed.workspace_bytes,
+            session_bytes: packed.session_bytes,
+        })
+    }
+
+    async fn register_pending_reference<O>(
+        &self,
+        request: &PauseRequest,
+        s3_key: &str,
+        observer: &O,
+    ) -> Result<(), PauseError>
+    where
+        O: PauseObserver,
+    {
         if let Err(error) = self
-            .register_pending(request.organization_id, request.run_id, &s3_key)
+            .register_pending(request.organization_id, request.run_id, s3_key)
             .await
         {
-            let _ = self.compensate_upload_only(&s3_key).await;
+            self.rollback_uploaded_object(s3_key).await;
             return Err(error);
         }
+        let details = self.details(request, s3_key, None, None);
         if let Err(error) = observer
             .observe(PauseStep::ReferenceRegisteredPending, &details)
             .await
         {
-            let _ = self
-                .compensate(request.organization_id, request.run_id, &s3_key)
+            self.rollback_pending_reference(request.organization_id, request.run_id, s3_key)
                 .await;
             return Err(PauseError::before_commit(format!("observer: {error}")));
         }
+        Ok(())
+    }
 
+    async fn commit_pause_run(
+        &self,
+        request: &PauseRequest,
+        uploaded_snapshot: &UploadedSnapshot,
+    ) -> Result<PauseCommitted, PauseError> {
         let pointer = SnapshotPointer {
-            s3_key: s3_key.clone(),
-            sha256_hex: encrypted_sha256.clone(),
-            size_bytes: encrypted_size,
+            s3_key: uploaded_snapshot.s3_key.clone(),
+            sha256_hex: uploaded_snapshot.sha256_hex.clone(),
+            size_bytes: uploaded_snapshot.size_bytes,
         };
         let pause_request = PauseXtDbRequest {
             organization_id: request.organization_id,
@@ -438,25 +480,40 @@ impl<'a> PauseCoordinator<'a> {
             snapshot: pointer,
             actor_organization_member_id: request.organization_member_id,
         };
-        let committed =
-            match control_plane::pause_run_for_human_xtdb(self.xtdb, &pause_request).await {
-                Ok(committed) => committed,
-                Err(error) => {
-                    if error.xtdb_committed() {
-                        return Err(PauseError::from(error));
-                    }
-                    let _ = self
-                        .compensate(request.organization_id, request.run_id, &s3_key)
-                        .await;
-                    return Err(PauseError::before_commit(format!(
-                        "PauseRunForHuman rejected before XTDB commit: {error}"
-                    )));
+        match control_plane::pause_run_for_human_xtdb(self.xtdb, &pause_request).await {
+            Ok(committed) => Ok(committed),
+            Err(error) => {
+                if error.xtdb_committed() {
+                    return Err(PauseError::from(error));
                 }
-            };
+                self.rollback_pending_reference(
+                    request.organization_id,
+                    request.run_id,
+                    &uploaded_snapshot.s3_key,
+                )
+                .await;
+                Err(PauseError::before_commit(format!(
+                    "PauseRunForHuman rejected before XTDB commit: {error}"
+                )))
+            }
+        }
+    }
 
+    async fn finalize_pause_run<S, O>(
+        &self,
+        sandbox: &mut S,
+        request: &PauseRequest,
+        observer: &O,
+        uploaded_snapshot: UploadedSnapshot,
+        committed: &PauseCommitted,
+    ) -> Result<PauseResult, PauseError>
+    where
+        S: SandboxSession,
+        O: PauseObserver,
+    {
         let details = self.details(
             request,
-            &s3_key,
+            &uploaded_snapshot.s3_key,
             Some(committed.outcome),
             Some(committed.new_fencing_token),
         );
@@ -465,7 +522,7 @@ impl<'a> PauseCoordinator<'a> {
             .await
         {
             return Err(PauseError::after_commit(
-                &committed,
+                committed,
                 format!("observer failed after XTDB commit: {error}"),
             ));
         }
@@ -473,7 +530,7 @@ impl<'a> PauseCoordinator<'a> {
         match control_plane::mark_snapshot_pinned(
             self.pg,
             request.organization_id,
-            &s3_key,
+            &uploaded_snapshot.s3_key,
             WORKSPACE_SNAPSHOT_ENTITY_TYPE,
             request.run_id,
             request.retention_days,
@@ -483,20 +540,20 @@ impl<'a> PauseCoordinator<'a> {
             Ok(1) => {}
             Ok(rows) => {
                 return Err(PauseError::after_commit(
-                    &committed,
+                    committed,
                     format!("fast-path snapshot pin updated {rows} rows, expected 1"),
                 ));
             }
             Err(error) => {
                 return Err(PauseError::after_commit(
-                    &committed,
+                    committed,
                     format!("fast-path snapshot pin failed: {error}"),
                 ));
             }
         }
         if let Err(error) = observer.observe(PauseStep::SnapshotPinned, &details).await {
             return Err(PauseError::after_commit(
-                &committed,
+                committed,
                 format!("observer: {error}"),
             ));
         }
@@ -513,20 +570,20 @@ impl<'a> PauseCoordinator<'a> {
         .await
         {
             return Err(PauseError::after_commit(
-                &committed,
+                committed,
                 format!("PG lease release failed: {error}"),
             ));
         }
         if let Err(error) = observer.observe(PauseStep::LeaseReleased, &details).await {
             return Err(PauseError::after_commit(
-                &committed,
+                committed,
                 format!("observer: {error}"),
             ));
         }
 
         if let Err(error) = sandbox.stop().await {
             return Err(PauseError::after_commit(
-                &committed,
+                committed,
                 format!("stopping the paused sandbox failed: {error}"),
             ));
         }
@@ -536,27 +593,36 @@ impl<'a> PauseCoordinator<'a> {
             new_fencing_token: committed.new_fencing_token,
             xtdb_tx_id: committed.tx_id,
             transition_id: committed.transition_id,
-            s3_key,
-            sha256_hex: encrypted_sha256,
-            size_bytes: encrypted_size,
-            workspace_bytes: packed.workspace_bytes,
-            session_bytes: packed.session_bytes,
+            s3_key: uploaded_snapshot.s3_key,
+            sha256_hex: uploaded_snapshot.sha256_hex,
+            size_bytes: uploaded_snapshot.size_bytes,
+            workspace_bytes: uploaded_snapshot.workspace_bytes,
+            session_bytes: uploaded_snapshot.session_bytes,
         })
     }
 
-    async fn compensate_upload_only(&self, s3_key: &str) -> Result<(), PauseError> {
-        let response = self
-            .s3
-            .delete_object(s3_key)
+    /// Executes the strict pause sequence. Failures before the XTDB commit
+    /// compensate the uploaded object and pending reference while leaving the
+    /// old lease active; failures after the XTDB commit keep the snapshot for
+    /// the Projector fallback and do not delete the authoritative state.
+    pub async fn pause_run<S, O>(
+        &self,
+        sandbox: &mut S,
+        request: &PauseRequest,
+        observer: &O,
+    ) -> Result<PauseResult, PauseError>
+    where
+        S: SandboxSession,
+        O: PauseObserver,
+    {
+        let uploaded_snapshot = self
+            .quiesce_and_upload_snapshot(sandbox, request, observer)
+            .await?;
+        self.register_pending_reference(request, &uploaded_snapshot.s3_key, observer)
+            .await?;
+        let committed = self.commit_pause_run(request, &uploaded_snapshot).await?;
+        self.finalize_pause_run(sandbox, request, observer, uploaded_snapshot, &committed)
             .await
-            .map_err(PauseError::from)?;
-        if !(200..300).contains(&response.status) && response.status != 404 {
-            return Err(PauseError::before_commit(format!(
-                "compensation S3 delete returned HTTP {}",
-                response.status
-            )));
-        }
-        Ok(())
     }
 
     async fn download_pause_snapshot(
@@ -570,7 +636,9 @@ impl<'a> PauseCoordinator<'a> {
         let response = self.s3.get_object(&pointer.s3_key).await.map_err(|error| {
             PauseError::before_commit(format!("snapshot download failed: {error}"))
         })?;
-        if response.body.len() as i64 != pointer.size_bytes {
+        let downloaded_size_matches =
+            i64::try_from(response.body.len()).is_ok_and(|size| size == pointer.size_bytes);
+        if !downloaded_size_matches {
             return Err(PauseError::before_commit(format!(
                 "snapshot size mismatch: downloaded {} bytes, expected {}",
                 response.body.len(),
@@ -594,26 +662,7 @@ impl<'a> PauseCoordinator<'a> {
         })?;
         unpack_snapshot(&plaintext, limits).map_err(PauseError::from)
     }
-}
 
-#[derive(Debug, Clone)]
-pub struct RestoreRequest {
-    pub organization_id: Uuid,
-    pub organization_member_id: Uuid,
-    pub run_id: Uuid,
-    pub pointer: SnapshotPointer,
-    pub limits: SnapshotLimits,
-    pub target_node_label: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResumeResult {
-    pub session: ResumeReport,
-    pub restored_snapshot: SessionSnapshot,
-    pub final_snapshot: SessionSnapshot,
-}
-
-impl<'a> PauseCoordinator<'a> {
     pub async fn resume_run<S>(
         &self,
         sandbox: &mut S,
@@ -649,6 +698,23 @@ impl<'a> PauseCoordinator<'a> {
             final_snapshot,
         })
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct RestoreRequest {
+    pub organization_id: Uuid,
+    pub organization_member_id: Uuid,
+    pub run_id: Uuid,
+    pub pointer: SnapshotPointer,
+    pub limits: SnapshotLimits,
+    pub target_node_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeResult {
+    pub session: ResumeReport,
+    pub restored_snapshot: SessionSnapshot,
+    pub final_snapshot: SessionSnapshot,
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
