@@ -1509,7 +1509,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
             "organization B Kafka log topic was affected by purge",
         ));
     }
-    let xtdb_container = env_or("XFEAT_STORE_SPIKE_XTDB_CONTAINER", "xfeat-xf9-xtdb");
+    let xtdb_container = xtdb_container_name();
     let cache_before = docker(&[
         "exec",
         &xtdb_container,
@@ -1521,13 +1521,43 @@ async fn organization_purge_and_async_detach() -> TestResult {
         ),
     ])?;
     let cache_had_marker = !cache_before.trim().is_empty();
+    // The node-level diskCache is shared across databases. Never delete its
+    // files under a running XTDB node: a live wipe breaks neighboring reads
+    // with missing cached Arrow files. The safe purge sequence is stop the
+    // node, wipe the shared cache through the node's /var/lib/xtdb volume,
+    // then start the node again; the neighboring tenant then rehydrates from
+    // its own Kafka/S3 state.
+    docker(&["stop", &xtdb_container])?;
+    let running = docker(&["inspect", "--format", "{{.State.Running}}", &xtdb_container])?;
+    if running.trim() != "false" {
+        return Err(test_error(
+            "XTDB node is still running; refusing to wipe the shared disk cache",
+        ));
+    }
     docker(&[
-        "exec",
+        "run",
+        "--rm",
+        "--volumes-from",
         &xtdb_container,
+        "--entrypoint",
         "sh",
+        &xtdb_image(),
         "-c",
         "rm -rf /var/lib/xtdb/buffers/* 2>/dev/null || true",
     ])?;
+    docker(&["start", &xtdb_container])?;
+    let ready_deadline = Instant::now() + StdDuration::from_secs(60);
+    loop {
+        if let Ok((200, _)) = http_get_path(&xtdb_health_url(), "/healthz/ready").await {
+            break;
+        }
+        if Instant::now() > ready_deadline {
+            return Err(test_error(
+                "XTDB did not become ready after cache-purge restart",
+            ));
+        }
+        tokio::time::sleep(StdDuration::from_millis(250)).await;
+    }
     let cache_after = docker(&[
         "exec",
         &xtdb_container,
@@ -1542,23 +1572,6 @@ async fn organization_purge_and_async_detach() -> TestResult {
         return Err(test_error(
             "erased organization marker still present in shared XTDB disk cache",
         ));
-    }
-    // The node-level diskCache is shared across databases and deleting its
-    // files under a running node makes subsequent reads fail. The safe purge
-    // sequence is wipe + node restart/reload; the neighboring tenant then
-    // rehydrates from its own Kafka/S3 state.
-    docker(&["restart", &xtdb_container])?;
-    let ready_deadline = Instant::now() + StdDuration::from_secs(60);
-    loop {
-        if let Ok((200, _)) = http_get_path(&xtdb_health_url(), "/healthz/ready").await {
-            break;
-        }
-        if Instant::now() > ready_deadline {
-            return Err(test_error(
-                "XTDB did not become ready after cache-purge restart",
-            ));
-        }
-        tokio::time::sleep(StdDuration::from_millis(250)).await;
     }
     advance_erasure(
         &mut pg,
