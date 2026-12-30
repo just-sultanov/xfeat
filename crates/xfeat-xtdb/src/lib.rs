@@ -5,6 +5,7 @@ pub mod client;
 pub mod pgwire_router;
 pub mod repository;
 pub mod router;
+pub mod schema;
 
 pub use attach::{
     KafkaS3Config, LocalConfig, SecondaryDatabaseConfig, organization_database_name,
@@ -30,3 +31,4 @@ pub use router::{
     OrganizationPlacement, ProvisionOutcome, RollbackOutcome, XtdbClusterConfig,
     XtdbClusterConnection, XtdbClusterRow, XtdbTenantRouter,
 };
+pub use schema::organization_database_initialization_sql;
