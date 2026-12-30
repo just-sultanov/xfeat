@@ -175,6 +175,7 @@ docker run -d --name "$kafka_container" --network "$network" --network-alias kaf
   -e KAFKA_LOG_DIRS=/var/lib/kafka/data \
   "$kafka_image" >/dev/null
 wait_kafka
+kafka_port="$(published_port "$kafka_container" 9092)"
 
 docker run -d --name "$pg_container" --network "$network" --network-alias postgres \
   -p 127.0.0.1::5432 \
@@ -224,6 +225,7 @@ export XFEAT_XF17_PROJECTOR_URL="postgres://xfeat_projector_login:${projector_pa
 export XFEAT_XF17_ADMIN_URL="postgres://xfeat_admin_login:${admin_password}@127.0.0.1:${pg_port}/xfeat?sslmode=disable"
 export XFEAT_XF17_XTDB_KAFKA_PORT="$xtdb_kafka_port"
 export XFEAT_XF17_XTDB_LOCAL_PORT="$xtdb_local_port"
+export XFEAT_XF17_KAFKA_BOOTSTRAP_SERVERS="127.0.0.1:${kafka_port}"
 export XFEAT_XF17_S3_DATA_URL="http://127.0.0.1:${s3_data_port}"
 export XFEAT_XF17_S3_WORM_URL="http://127.0.0.1:${s3_worm_port}"
 export XFEAT_XF17_S3_ACCESS_KEY="$XFEAT_DEV_S3_ACCESS_KEY"

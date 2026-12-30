@@ -34,6 +34,10 @@ fn required_env(name: &str) -> TestResult<String> {
     std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
 }
 
+fn env_or(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
 fn env_u16(name: &str, default: u16) -> u16 {
     std::env::var(name)
         .ok()
@@ -176,6 +180,11 @@ fn router_from_rows(
         region: "us-east-1".to_string(),
         path_style_access_enabled: true,
         auto_create_topic: true,
+        preflight_s3_endpoint: Some(env_or("XFEAT_XF17_S3_DATA_URL", "http://127.0.0.1:38333")),
+        preflight_kafka_bootstrap_servers: Some(env_or(
+            "XFEAT_XF17_KAFKA_BOOTSTRAP_SERVERS",
+            "127.0.0.1:39092",
+        )),
     };
     let local_settings = LocalClusterSettings {
         root_path: "/var/lib/xtdb".to_string(),

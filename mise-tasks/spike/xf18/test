@@ -194,6 +194,7 @@ export XFEAT_XF18_APP_URL="postgres://xfeat_app_login:${app_password}@127.0.0.1:
 export XFEAT_XF18_PROJECTOR_URL="postgres://xfeat_projector_login:${projector_password}@127.0.0.1:36432/xfeat?sslmode=disable"
 export XFEAT_XF18_ADMIN_URL="postgres://xfeat_admin_login:${admin_password}@127.0.0.1:36432/xfeat?sslmode=disable"
 export XFEAT_XF18_XTDB_KAFKA_PORT='36436'
+export XFEAT_XF18_KAFKA_BOOTSTRAP_SERVERS='127.0.0.1:39492'
 export XFEAT_XF18_S3_DATA_URL='http://127.0.0.1:38433'
 export XFEAT_XF18_S3_WORM_URL='http://127.0.0.1:38434'
 export XFEAT_XF18_S3_ACCESS_KEY="$XFEAT_DEV_S3_ACCESS_KEY"

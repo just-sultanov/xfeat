@@ -122,6 +122,11 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
             region: "us-east-1".to_string(),
             path_style_access_enabled: true,
             auto_create_topic: true,
+            preflight_s3_endpoint: Some(env_or("XFEAT_XF17_S3_DATA_URL", "http://127.0.0.1:38333")),
+            preflight_kafka_bootstrap_servers: Some(env_or(
+                "XFEAT_XF17_KAFKA_BOOTSTRAP_SERVERS",
+                "127.0.0.1:39092",
+            )),
         },
         100,
     )])?;
