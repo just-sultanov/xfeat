@@ -15,7 +15,7 @@ use xfeat_pg::{TenantPrincipal, TenantTx};
 use xfeat_proto::{
     X_ALLOW_STALE_READ_HEADER, X_MIN_TX_ID_HEADER, X_STALE_READ_HEADER, X_WATERMARK_TX_ID_HEADER,
 };
-use xfeat_xtdb::{XtdbClient, XtdbError, XtdbTenantRouter};
+use xfeat_xtdb::{XtdbClient, XtdbError};
 
 use crate::auth::AuthError;
 use crate::auth_context::{
@@ -24,6 +24,7 @@ use crate::auth_context::{
 };
 use crate::iam::IamService;
 use crate::stale_read::{STALE_READ_TIMEOUT_HTTP_STATUS, StaleReadOutcome};
+use crate::xtdb_placement::XtdbPlacementError;
 
 pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
     serde_json::from_slice(bytes.as_ref())
@@ -76,36 +77,30 @@ pub(crate) fn map_xtdb_error(error: XtdbError) -> AuthError {
     }
 }
 
+fn map_xtdb_placement_error(error: XtdbPlacementError) -> AuthError {
+    match error {
+        XtdbPlacementError::RouterNotConfigured => {
+            AuthError::unavailable("XTDB tenant router is not configured on this server")
+        }
+        XtdbPlacementError::OrganizationNotFound => AuthError::not_found("organization not found"),
+        XtdbPlacementError::Lookup(error) => map_db_error(error),
+        XtdbPlacementError::Register(error)
+        | XtdbPlacementError::Retry(error)
+        | XtdbPlacementError::Client(error) => map_xtdb_error(error),
+    }
+}
+
 pub(crate) async fn xtdb_client_for(
     service: &IamService,
     organization_id: Uuid,
 ) -> Result<XtdbClient, AuthError> {
-    let router: &XtdbTenantRouter = service.xtdb.as_ref().ok_or_else(|| {
-        AuthError::unavailable("XTDB tenant router is not configured on this server")
-    })?;
-    match router.client_for(organization_id).await {
-        Ok(client) => Ok(client),
-        Err(XtdbError::Config(_)) => {
-            let row: Option<(String, String)> = sqlx::query_as(
-                "SELECT xtdb_cluster_id, xtdb_database_name FROM organizations WHERE id = $1::UUID",
-            )
-            .bind(organization_id)
-            .fetch_optional(service.pools.admin())
-            .await
-            .map_err(map_db_error)?;
-            let Some((cluster_id, database_name)) = row else {
-                return Err(AuthError::not_found("organization not found"));
-            };
-            router
-                .register_organization(organization_id, &cluster_id, &database_name)
-                .map_err(map_xtdb_error)?;
-            router
-                .client_for(organization_id)
-                .await
-                .map_err(map_xtdb_error)
-        }
-        Err(error) => Err(map_xtdb_error(error)),
-    }
+    crate::xtdb_placement::xtdb_client_for(
+        service.xtdb.as_deref(),
+        service.pools.admin(),
+        organization_id,
+    )
+    .await
+    .map_err(map_xtdb_placement_error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -383,6 +378,57 @@ mod tests {
             }
             Ok(_) => panic!("non-integer header should be rejected"),
         }
+    }
+
+    #[test]
+    fn xtdb_placement_error_mapping_preserves_http_envelopes() {
+        let not_configured = map_xtdb_placement_error(XtdbPlacementError::RouterNotConfigured);
+        assert_eq!(not_configured.status(), 503);
+        assert_eq!(not_configured.code(), "UNAVAILABLE");
+        assert_eq!(
+            not_configured.message(),
+            "authentication service unavailable"
+        );
+        assert_eq!(
+            not_configured.reason(),
+            Some("XTDB tenant router is not configured on this server")
+        );
+
+        let not_found = map_xtdb_placement_error(XtdbPlacementError::OrganizationNotFound);
+        assert_eq!(not_found.status(), 404);
+        assert_eq!(not_found.code(), "NOT_FOUND");
+        assert_eq!(not_found.message(), "organization not found");
+
+        assert_eq!(
+            map_xtdb_placement_error(XtdbPlacementError::Lookup(sqlx::Error::RowNotFound)),
+            map_db_error(sqlx::Error::RowNotFound)
+        );
+
+        let register = map_xtdb_placement_error(XtdbPlacementError::Register(
+            XtdbError::Validation("bad placement".to_string()),
+        ));
+        assert_eq!(register.status(), 422);
+        assert_eq!(register.code(), "VALIDATION_FAILED");
+        assert_eq!(register.message(), "bad placement");
+
+        let retry = map_xtdb_placement_error(XtdbPlacementError::Retry(XtdbError::Config(
+            "retry failed".to_string(),
+        )));
+        assert_eq!(retry.status(), 503);
+        assert_eq!(retry.code(), "UNAVAILABLE");
+        assert_eq!(
+            retry.reason(),
+            Some("XTDB configuration error: retry failed")
+        );
+
+        let client = map_xtdb_placement_error(XtdbPlacementError::Client(XtdbError::Config(
+            "client failed".to_string(),
+        )));
+        assert_eq!(client.status(), 503);
+        assert_eq!(
+            client.reason(),
+            Some("XTDB configuration error: client failed")
+        );
     }
 
     #[test]

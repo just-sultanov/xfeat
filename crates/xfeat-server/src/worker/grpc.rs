@@ -46,8 +46,8 @@ use xfeat_proto::worker_v1::{
 use xfeat_store::{BlobStoreContext, S3BlobStore, organization_blob_key};
 use xfeat_xtdb::{
     AuditEventInput, DomainEventInput, RunTransitionRequest, XtdbClient, XtdbError,
-    XtdbTenantRouter, execute_domain_operation, format_xtdb_timestamp, record_run_transition,
-    sql_literal, uuid_literal as uuid_sql_literal,
+    execute_domain_operation, format_xtdb_timestamp, record_run_transition, sql_literal,
+    uuid_literal as uuid_sql_literal,
 };
 
 use super::ca::{
@@ -55,6 +55,7 @@ use super::ca::{
 };
 use crate::iam::IamService;
 use crate::run_jwt::{RunScopedJwtClaims, RunScopedJwtKeyRing, intersect_permissions};
+use crate::xtdb_placement::XtdbPlacementError;
 
 const DEFAULT_RUN_TIMEOUT_SECONDS: u64 = 1800;
 const DEFAULT_ENROLL_LIMIT: usize = 10;
@@ -678,38 +679,30 @@ fn run_status_to_proto(value: &str) -> Result<worker_v1::RunStatus, Status> {
     }
 }
 
+fn map_xtdb_placement_error(error: XtdbPlacementError) -> Status {
+    match error {
+        XtdbPlacementError::RouterNotConfigured => {
+            Status::unavailable("XTDB tenant router is not configured")
+        }
+        XtdbPlacementError::OrganizationNotFound => Status::not_found("organization not found"),
+        XtdbPlacementError::Lookup(error) => Status::unavailable(error.to_string()),
+        XtdbPlacementError::Register(error)
+        | XtdbPlacementError::Retry(error)
+        | XtdbPlacementError::Client(error) => grpc_error_from_xtdb(error),
+    }
+}
+
 async fn xtdb_client_for(
     service: &WorkerGrpcService,
     organization_id: Uuid,
 ) -> Result<XtdbClient, Status> {
-    let router: &XtdbTenantRouter = service
-        .iam
-        .xtdb
-        .as_ref()
-        .ok_or_else(|| Status::unavailable("XTDB tenant router is not configured"))?;
-    match router.client_for(organization_id).await {
-        Ok(client) => Ok(client),
-        Err(XtdbError::Config(_)) => {
-            let row: Option<(String, String)> = sqlx::query_as(
-                "SELECT xtdb_cluster_id, xtdb_database_name FROM organizations WHERE id = $1::UUID",
-            )
-            .bind(organization_id)
-            .fetch_optional(service.iam.pools.admin())
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
-            let Some((cluster_id, database_name)) = row else {
-                return Err(Status::not_found("organization not found"));
-            };
-            router
-                .register_organization(organization_id, &cluster_id, &database_name)
-                .map_err(grpc_error_from_xtdb)?;
-            router
-                .client_for(organization_id)
-                .await
-                .map_err(grpc_error_from_xtdb)
-        }
-        Err(error) => Err(grpc_error_from_xtdb(error)),
-    }
+    crate::xtdb_placement::xtdb_client_for(
+        service.iam.xtdb.as_deref(),
+        service.iam.pools.admin(),
+        organization_id,
+    )
+    .await
+    .map_err(map_xtdb_placement_error)
 }
 
 #[derive(Clone, Debug)]
@@ -4218,6 +4211,45 @@ mod tests {
         assert_eq!(transition_queue_status("failed", false), "completed");
         assert_eq!(transition_queue_status("cancelled", false), "completed");
         assert_eq!(transition_queue_status("unknown", false), "completed");
+    }
+
+    #[test]
+    fn xtdb_placement_error_mapping_preserves_grpc_statuses() {
+        let not_configured = map_xtdb_placement_error(XtdbPlacementError::RouterNotConfigured);
+        assert_eq!(not_configured.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            not_configured.message(),
+            "XTDB tenant router is not configured"
+        );
+
+        let not_found = map_xtdb_placement_error(XtdbPlacementError::OrganizationNotFound);
+        assert_eq!(not_found.code(), tonic::Code::NotFound);
+        assert_eq!(not_found.message(), "organization not found");
+
+        let lookup = map_xtdb_placement_error(XtdbPlacementError::Lookup(sqlx::Error::RowNotFound));
+        assert_eq!(lookup.code(), tonic::Code::Unavailable);
+        assert_eq!(lookup.message(), sqlx::Error::RowNotFound.to_string());
+
+        let register = map_xtdb_placement_error(XtdbPlacementError::Register(
+            XtdbError::Validation("bad placement".to_string()),
+        ));
+        assert_eq!(register.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            register.message(),
+            "XTDB mutation validation error: bad placement"
+        );
+
+        let retry = map_xtdb_placement_error(XtdbPlacementError::Retry(XtdbError::AssertConflict(
+            "conflict".to_string(),
+        )));
+        assert_eq!(retry.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(retry.message(), "XTDB assertion conflict: conflict");
+
+        let client = map_xtdb_placement_error(XtdbPlacementError::Client(XtdbError::Config(
+            "client failed".to_string(),
+        )));
+        assert_eq!(client.code(), tonic::Code::Unavailable);
+        assert_eq!(client.message(), "XTDB configuration error: client failed");
     }
 
     #[test]

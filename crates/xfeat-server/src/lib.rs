@@ -27,6 +27,7 @@ pub mod stale_read;
 pub(crate) mod tenant_mutation;
 pub mod worker;
 pub mod worm_audit;
+pub(crate) mod xtdb_placement;
 
 pub use auth::{
     AuthError, AuthFuture, AuthMethod, AuthMode, AuthProvider, AuthRateLimiter, AuthServerHandle,
