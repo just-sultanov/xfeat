@@ -271,6 +271,13 @@ async fn owner_count(owner: &PgPool, sql: &'static str) -> TestResult<i64> {
     Ok(value)
 }
 
+fn dummy_verifications(service: &AuthService) -> TestResult<usize> {
+    let statistics = service
+        .password_statistics()
+        .ok_or_else(|| test_error("missing local statistics"))?;
+    Ok(statistics.dummy_verifications)
+}
+
 async fn local_login(
     client: &reqwest::Client,
     base: &str,
@@ -460,8 +467,11 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     assert!(!init_again.status.success());
 
     // 4. Local login, enumeration protection and full refresh rotation.
+    let dummy_before_valid_login = dummy_verifications(&service_handle)?;
     let login_reply = local_login(&client, &base, "owner@example.com", &owner_password).await?;
     assert_eq!(login_reply.status, StatusCode::OK);
+    let dummy_after_valid_login = dummy_verifications(&service_handle)?;
+    assert_eq!(dummy_after_valid_login - dummy_before_valid_login, 0);
     let login_session = session_from_reply(&login_reply)?;
     assert_eq!(
         owner_count(&owner, "SELECT count(*) FROM bff_sessions").await?,
@@ -486,25 +496,32 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
     .await?;
     assert_eq!(refresh_token_encrypted_empty, 1);
 
-    let dummy_before = service_handle
-        .password_statistics()
-        .ok_or_else(|| test_error("missing local statistics"))?
-        .dummy_verifications;
+    let dummy_before_wrong_password = dummy_verifications(&service_handle)?;
     let wrong_password = local_login(&client, &base, "owner@example.com", "wrong-password").await?;
+    let dummy_after_wrong_password = dummy_verifications(&service_handle)?;
+    assert_eq!(dummy_after_wrong_password - dummy_before_wrong_password, 0);
+    let dummy_before_unknown_login = dummy_verifications(&service_handle)?;
     let unknown_login =
         local_login(&client, &base, "unknown-user@example.com", "wrong-password").await?;
+    let dummy_after_unknown_login = dummy_verifications(&service_handle)?;
+    assert_eq!(dummy_after_unknown_login - dummy_before_unknown_login, 1);
+    let dummy_before_empty_login = dummy_verifications(&service_handle)?;
+    let empty_login = local_login(&client, &base, "   ", "wrong-password").await?;
+    let dummy_after_empty_login = dummy_verifications(&service_handle)?;
+    assert_eq!(dummy_after_empty_login - dummy_before_empty_login, 1);
     assert_eq!(wrong_password.status, StatusCode::UNAUTHORIZED);
     assert_eq!(unknown_login.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(empty_login.status, StatusCode::UNAUTHORIZED);
     assert_eq!(wrong_password.body, unknown_login.body);
+    assert_eq!(wrong_password.body, empty_login.body);
     assert_eq!(
         wrong_password.text_field(&["error", "code"]).as_deref(),
         Some("INVALID_CREDENTIALS")
     );
-    let dummy_after = service_handle
-        .password_statistics()
-        .ok_or_else(|| test_error("missing local statistics"))?
-        .dummy_verifications;
-    assert!(dummy_after > dummy_before);
+    assert_eq!(
+        empty_login.text_field(&["error", "code"]).as_deref(),
+        Some("INVALID_CREDENTIALS")
+    );
 
     // Shorten expiry through the owner connection, then refresh -> new id + later expiry.
     sqlx::query(
