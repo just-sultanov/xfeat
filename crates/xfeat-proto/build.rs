@@ -22,6 +22,9 @@ fn protoc_include_dir() -> Option<PathBuf> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    println!("cargo::rerun-if-env-changed=PROTOC");
+    println!("cargo::rerun-if-env-changed=PATH");
+    println!("cargo::rerun-if-changed=../../proto");
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let mut includes = vec!["../../proto".to_string()];
     if let Some(include) = protoc_include_dir() {

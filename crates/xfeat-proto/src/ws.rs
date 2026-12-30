@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use xfeat_core::{A2uiTrustLevel, AgentRuntimeKind, ApprovalId, ProjectId, RunId};
+use xfeat_core::{A2uiTrustLevel, AgentRuntimeKind, AppError, ApprovalId, ProjectId, RunId};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -91,47 +91,44 @@ pub struct RunEventMetadata {
     pub event_batch_id: String,
 }
 
-fn cbor_encode<T: Serialize>(message: &T) -> Result<Vec<u8>, xfeat_core::AppError> {
+fn cbor_encode<T: Serialize>(message: &T) -> Result<Vec<u8>, AppError> {
     let mut bytes = Vec::new();
-    ciborium::into_writer(message, &mut bytes).map_err(|error| {
-        xfeat_core::AppError::internal(format!("CBOR encoding failed: {error}"))
-    })?;
+    ciborium::into_writer(message, &mut bytes)
+        .map_err(|error| AppError::internal(format!("CBOR encoding failed: {error}")))?;
     Ok(bytes)
 }
 
-fn cbor_decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, xfeat_core::AppError> {
-    ciborium::from_reader(bytes)
-        .map_err(|_| xfeat_core::AppError::validation("invalid CBOR contract message"))
+fn cbor_decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, AppError> {
+    ciborium::from_reader(bytes).map_err(|_| AppError::validation("invalid CBOR contract message"))
 }
 
-pub fn encode_client_message(message: &ClientMessage) -> Result<Vec<u8>, xfeat_core::AppError> {
+pub fn encode_client_message(message: &ClientMessage) -> Result<Vec<u8>, AppError> {
     cbor_encode(message)
 }
 
-pub fn decode_client_message(bytes: &[u8]) -> Result<ClientMessage, xfeat_core::AppError> {
+pub fn decode_client_message(bytes: &[u8]) -> Result<ClientMessage, AppError> {
     cbor_decode(bytes)
 }
 
-pub fn encode_server_message(message: &ServerMessage) -> Result<Vec<u8>, xfeat_core::AppError> {
+pub fn encode_server_message(message: &ServerMessage) -> Result<Vec<u8>, AppError> {
     cbor_encode(message)
 }
 
-pub fn decode_server_message(bytes: &[u8]) -> Result<ServerMessage, xfeat_core::AppError> {
+pub fn decode_server_message(bytes: &[u8]) -> Result<ServerMessage, AppError> {
     cbor_decode(bytes)
 }
 
-pub fn client_message_schema() -> Result<Value, xfeat_core::AppError> {
+pub fn client_message_schema() -> Result<Value, AppError> {
     schema_to_value(schemars::schema_for!(ClientMessage))
 }
 
-pub fn server_message_schema() -> Result<Value, xfeat_core::AppError> {
+pub fn server_message_schema() -> Result<Value, AppError> {
     schema_to_value(schemars::schema_for!(ServerMessage))
 }
 
-fn schema_to_value<T: Serialize>(schema: T) -> Result<Value, xfeat_core::AppError> {
-    serde_json::to_value(schema).map_err(|error| {
-        xfeat_core::AppError::internal(format!("schema generation failed: {error}"))
-    })
+fn schema_to_value<T: Serialize>(schema: T) -> Result<Value, AppError> {
+    serde_json::to_value(schema)
+        .map_err(|error| AppError::internal(format!("schema generation failed: {error}")))
 }
 
 #[cfg(test)]
@@ -140,6 +137,24 @@ mod tests {
 
     const CLIENT_SCHEMA: &str = include_str!("../../../schemas/websocket/client.json");
     const SERVER_SCHEMA: &str = include_str!("../../../schemas/websocket/server.json");
+
+    fn assert_cbor_roundtrip<T: PartialEq + std::fmt::Debug>(
+        messages: impl IntoIterator<Item = T>,
+        encode: fn(&T) -> Result<Vec<u8>, AppError>,
+        decode: fn(&[u8]) -> Result<T, AppError>,
+    ) {
+        for message in messages {
+            let encoded = encode(&message);
+            assert!(encoded.is_ok());
+            if let Ok(encoded) = encoded {
+                let decoded = decode(&encoded);
+                assert!(decoded.is_ok());
+                if let Ok(decoded) = decoded {
+                    assert_eq!(decoded, message);
+                }
+            }
+        }
+    }
 
     #[test]
     fn client_messages_roundtrip_as_cbor() {
@@ -164,17 +179,7 @@ mod tests {
                 payload: serde_json::json!({"decision": "approve"}),
             },
         ];
-        for message in messages {
-            let encoded = encode_client_message(&message);
-            assert!(encoded.is_ok());
-            if let Ok(encoded) = encoded {
-                let decoded = decode_client_message(&encoded);
-                assert!(decoded.is_ok());
-                if let Ok(decoded) = decoded {
-                    assert_eq!(decoded, message);
-                }
-            }
-        }
+        assert_cbor_roundtrip(messages, encode_client_message, decode_client_message);
     }
 
     #[test]
@@ -203,17 +208,7 @@ mod tests {
                 jsonl: "{\"op\":\"create\"}\n".to_string(),
             },
         ];
-        for message in messages {
-            let encoded = encode_server_message(&message);
-            assert!(encoded.is_ok());
-            if let Ok(encoded) = encoded {
-                let decoded = decode_server_message(&encoded);
-                assert!(decoded.is_ok());
-                if let Ok(decoded) = decoded {
-                    assert_eq!(decoded, message);
-                }
-            }
-        }
+        assert_cbor_roundtrip(messages, encode_server_message, decode_server_message);
     }
 
     #[test]
