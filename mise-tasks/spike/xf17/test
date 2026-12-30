@@ -97,10 +97,11 @@ wait_pg() {
   local attempt=0
   while [ "$attempt" -lt 60 ]; do
     attempt=$((attempt + 1))
-    # `pg_isready` can succeed against the temporary server started by the
-    # image entrypoint before POSTGRES_DB is created on the final server.
-    # Wait for an actual query against the `xfeat` database instead.
-    if docker exec "$pg_container" psql -U xfeat -d xfeat -tAc 'SELECT 1' >/dev/null 2>&1; then
+    # The image entrypoint's temporary server listens on the Unix socket only,
+    # so `pg_isready -h 127.0.0.1` (TCP) ensures the later query runs against
+    # the final server.
+    if docker exec "$pg_container" pg_isready -h 127.0.0.1 -U xfeat -d xfeat >/dev/null 2>&1 \
+      && docker exec "$pg_container" psql -U xfeat -d xfeat -tAc 'SELECT 1' >/dev/null 2>&1; then
       return 0
     fi
     sleep 1

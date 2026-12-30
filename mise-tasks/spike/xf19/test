@@ -32,12 +32,16 @@ wait_pg() {
   local attempt=0
   while [ "$attempt" -lt 60 ]; do
     attempt=$((attempt + 1))
-    if docker exec "$container" pg_isready -U xfeat -d xfeat >/dev/null 2>&1; then
+    # The image entrypoint's temporary server listens on the Unix socket only,
+    # so `pg_isready -h 127.0.0.1` (TCP) ensures the later query runs against
+    # the final server.
+    if docker exec "$container" pg_isready -h 127.0.0.1 -U xfeat -d xfeat >/dev/null 2>&1 \
+      && docker exec "$container" psql -U xfeat -d xfeat -tAc 'SELECT 1' >/dev/null 2>&1; then
       return 0
     fi
     sleep 1
   done
-  echo "spike:xf19:test: PostgreSQL did not become ready" >&2
+  echo "spike:xf19:test: PostgreSQL did not accept SELECT 1 on database 'xfeat' within 60s" >&2
   docker logs "$container" >&2 || true
   return 1
 }
