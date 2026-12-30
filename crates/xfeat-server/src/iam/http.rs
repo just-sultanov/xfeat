@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -21,6 +21,11 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::{TenantPrincipal, TenantTx};
+use xfeat_proto::{
+    IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER, MAX_REQUEST_BODY_BYTES,
+    X_ALLOW_STALE_READ_HEADER, X_MIN_TX_ID_HEADER, X_STALE_READ_HEADER, X_TX_ID_HEADER,
+    X_WATERMARK_TX_ID_HEADER,
+};
 
 use super::IamService;
 use crate::auth::crypto::{random_bytes, random_hex_token, sha256_hex};
@@ -34,12 +39,6 @@ use crate::idempotency::{
     begin_tenant_pg_idempotency, finish_tenant_pg_idempotency,
 };
 use crate::stale_read::{STALE_READ_TIMEOUT_HTTP_STATUS, StaleReadOutcome};
-
-const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
-const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
-const X_TX_ID_HEADER: &str = "X-Tx-Id";
-const X_MIN_TX_ID_HEADER: &str = "X-Min-Tx-Id";
-const X_ALLOW_STALE_READ_HEADER: &str = "X-Allow-Stale-Read";
 
 pub fn iam_router(service: IamService) -> Router {
     Router::new()
@@ -143,7 +142,7 @@ pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
     };
     if replayed {
         response.headers_mut().insert(
-            HeaderName::from_static("idempotency-replayed"),
+            IDEMPOTENCY_REPLAYED_HEADER,
             HeaderValue::from_static("true"),
         );
     }
@@ -1850,7 +1849,7 @@ async fn resolve_middleware_organization(
 
 fn insert_watermark_tx_id_header(response: &mut Response, watermark_tx_id: i64) {
     response.headers_mut().insert(
-        HeaderName::from_static("x-watermark-tx-id"),
+        X_WATERMARK_TX_ID_HEADER,
         HeaderValue::from_str(&watermark_tx_id.to_string())
             .unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
@@ -1910,10 +1909,9 @@ pub(crate) async fn min_tx_id_middleware(
         }
         StaleReadOutcome::StaleAllowed { watermark_tx_id } => {
             let mut response = next.run(request).await;
-            response.headers_mut().insert(
-                HeaderName::from_static("x-stale-read"),
-                HeaderValue::from_static("true"),
-            );
+            response
+                .headers_mut()
+                .insert(X_STALE_READ_HEADER, HeaderValue::from_static("true"));
             insert_watermark_tx_id_header(&mut response, watermark_tx_id);
             response
         }
@@ -1947,6 +1945,7 @@ pub const fn header_names() -> [&'static str; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderName;
 
     fn assert_auth_error<T>(result: Result<T, AuthError>, status: u16, code: &str, message: &str) {
         match result {
@@ -2255,6 +2254,19 @@ mod tests {
             }
             Ok(_) => panic!("non-integer header should be rejected"),
         }
+    }
+
+    #[test]
+    fn header_names_exposes_contract_names_in_order() {
+        assert_eq!(
+            header_names(),
+            [
+                "Idempotency-Key",
+                "X-Tx-Id",
+                "X-Min-Tx-Id",
+                "X-Allow-Stale-Read",
+            ]
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use xfeat_core::OrganizationId;
 use xfeat_pg::{TenantPrincipal, TenantSigner, TenantTx};
+use xfeat_proto::{X_STALE_READ_HEADER, X_WATERMARK_TX_ID_HEADER};
 
 use crate::projector::ProjectorError;
 
@@ -20,8 +21,6 @@ pub const MAX_STALE_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STALE_READ_TIMEOUT_HTTP_STATUS: u16 = 504;
 pub const STALE_READ_RETRY_AFTER_SECONDS: &str = "1";
 
-const WATERMARK_TX_ID_HEADER: &str = "X-Watermark-Tx-Id";
-const STALE_READ_HEADER: &str = "X-Stale-Read";
 const RETRY_AFTER_HEADER: &str = "Retry-After";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,14 +58,14 @@ impl StaleReadOutcome {
         match self {
             Self::Fresh { .. } => {
                 let mut headers = Vec::with_capacity(1);
-                headers.extend([(WATERMARK_TX_ID_HEADER.to_string(), watermark)]);
+                headers.extend([(X_WATERMARK_TX_ID_HEADER.to_string(), watermark)]);
                 headers
             }
             Self::StaleAllowed { .. } => {
                 let mut headers = Vec::with_capacity(2);
                 headers.extend([
-                    (STALE_READ_HEADER.to_string(), "true".to_string()),
-                    (WATERMARK_TX_ID_HEADER.to_string(), watermark),
+                    (X_STALE_READ_HEADER.to_string(), "true".to_string()),
+                    (X_WATERMARK_TX_ID_HEADER.to_string(), watermark),
                 ]);
                 headers
             }
@@ -77,7 +76,7 @@ impl StaleReadOutcome {
                         RETRY_AFTER_HEADER.to_string(),
                         STALE_READ_RETRY_AFTER_SECONDS.to_string(),
                     ),
-                    (WATERMARK_TX_ID_HEADER.to_string(), watermark),
+                    (X_WATERMARK_TX_ID_HEADER.to_string(), watermark),
                 ]);
                 headers
             }

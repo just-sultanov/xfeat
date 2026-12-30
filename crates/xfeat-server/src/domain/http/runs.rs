@@ -14,6 +14,7 @@ use xfeat_core::{
     NodeSelector, OrganizationId, RunStatus, SandboxPolicy, merge_effective_node_selector,
 };
 use xfeat_pg::TenantPrincipal;
+use xfeat_proto::X_TX_ID_HEADER;
 
 use super::agents_tasks::{fetch_agent, fetch_task, require_can_write_project};
 use super::projects::fetch_project;
@@ -645,7 +646,7 @@ pub(super) async fn cancel_run(
     .await?;
     if let Some(tx_id) = response
         .headers()
-        .get("x-tx-id")
+        .get(X_TX_ID_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<i64>().ok())
         && let Ok(mut tx) = service

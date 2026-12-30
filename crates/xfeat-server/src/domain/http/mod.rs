@@ -10,7 +10,7 @@ pub mod runs;
 use std::net::SocketAddr;
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -23,6 +23,7 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::{TenantPrincipal, TenantTx};
+use xfeat_proto::{IDEMPOTENCY_REPLAYED_HEADER, MAX_REQUEST_BODY_BYTES, X_TX_ID_HEADER};
 use xfeat_xtdb::{AuditEventInput, DomainEventInput, XtdbClient, XtdbError, XtdbTenantRouter};
 
 use crate::auth::AuthError;
@@ -43,8 +44,6 @@ pub(super) use crate::iam::http::{
     parse_organization_id as parse_organization_uuid,
 };
 pub(super) use crate::idempotency::finish_tenant_pg_idempotency as finish_tenant_pg_mutation;
-
-const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 
 pub fn domain_router(service: IamService) -> Router {
     Router::new()
@@ -419,7 +418,7 @@ pub(super) async fn find_record_organization_in_table(
 
 fn mark_idempotency_replayed(response: &mut Response) {
     response.headers_mut().insert(
-        HeaderName::from_static("idempotency-replayed"),
+        IDEMPOTENCY_REPLAYED_HEADER,
         HeaderValue::from_static("true"),
     );
 }
@@ -446,9 +445,7 @@ pub(super) fn json_response(
     if let Some(tx_id) = tx_id
         && let Ok(value) = HeaderValue::from_str(&tx_id.to_string())
     {
-        response
-            .headers_mut()
-            .insert(HeaderName::from_static("x-tx-id"), value);
+        response.headers_mut().insert(X_TX_ID_HEADER, value);
     }
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
