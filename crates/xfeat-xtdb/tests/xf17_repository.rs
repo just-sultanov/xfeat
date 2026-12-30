@@ -16,11 +16,14 @@ use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 use xfeat_xtdb::{
     AuditEventInput, DomainEventInput, DomainMutationOutcome, DomainMutationRequest,
-    IdempotencyRequest, KafkaClusterSettings, LocalClusterSettings, RunTransitionRequest,
-    TaskDependencyOutcome, TaskDependencyRequest, XtdbClusterConfig, XtdbClusterConnection,
-    XtdbClusterRow, XtdbError, XtdbTenantRouter, add_task_dependency, execute_domain_mutation,
+    IdempotencyRequest, IdempotentTaskDependencyOutcome, IdempotentTaskDependencyRemovalOutcome,
+    KafkaClusterSettings, LocalClusterSettings, RunTransitionRequest, TaskDependencyOutcome,
+    TaskDependencyRemovalOutcome, TaskDependencyRemovalRequest, TaskDependencyRequest,
+    XtdbClusterConfig, XtdbClusterConnection, XtdbClusterRow, XtdbError, XtdbTenantRouter,
+    add_task_dependency, add_task_dependency_idempotent, execute_domain_mutation,
     idempotency_record_id, organization_database_name, organization_storage_prefix,
-    record_run_transition, xtdb_error_code,
+    record_run_transition, remove_task_dependency, remove_task_dependency_idempotent,
+    xtdb_error_code,
 };
 
 type TestError = Box<dyn Error + Send + Sync>;
@@ -114,6 +117,48 @@ async fn count_rows_xtdb(client: &xfeat_xtdb::XtdbClient, table: &str) -> TestRe
     let sql = format!("SELECT count(*)::BIGINT AS count FROM {table}");
     let row = query_one_xtdb(client, &sql).await?;
     Ok(row.try_get::<_, i64>("count")?)
+}
+
+async fn insert_dag_version(
+    client: &xfeat_xtdb::XtdbClient,
+    organization_id: Uuid,
+    scope_id: &str,
+) -> TestResult {
+    client
+        .batch_execute(&format!(
+            "INSERT INTO dag_versions RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', version: 0::BIGINT }};",
+            sql_literal(scope_id),
+        ))
+        .await?;
+    Ok(())
+}
+
+async fn dag_version_xtdb(client: &xfeat_xtdb::XtdbClient, scope_id: &str) -> TestResult<i64> {
+    let row = query_one_xtdb(
+        client,
+        &format!(
+            "SELECT CAST(version AS VARCHAR) AS version FROM dag_versions WHERE _id = {}",
+            sql_literal(scope_id)
+        ),
+    )
+    .await?;
+    Ok(row.try_get::<_, String>("version")?.parse::<i64>()?)
+}
+
+async fn project_dependency_count(
+    client: &xfeat_xtdb::XtdbClient,
+    project_id: Uuid,
+) -> TestResult<usize> {
+    let rows = client
+        .query(
+            &format!(
+                "SELECT CAST(task_id AS VARCHAR) AS task_id \
+                 FROM task_dependencies WHERE project_id = UUID '{project_id}'"
+            ),
+            &[],
+        )
+        .await?;
+    Ok(rows.len())
 }
 
 async fn read_cluster_rows(owner: &PgPool) -> TestResult<(XtdbClusterRow, XtdbClusterRow)> {
@@ -315,7 +360,10 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
          CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
            event_type, actor_type, actor_id, payload, event_batch_id); \
          CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
-           resource_type, resource_id, decision, client_ip_hmac, metadata);"
+           resource_type, resource_id, decision, client_ip_hmac, metadata); \
+         CREATE TABLE idempotency_records (_id, organization_id, principal_id, method, path, \
+           request_hash, result_entity_type, result_entity_id, response_status, \
+           response_body, expires_at);"
             .to_string(),
     ];
     let provisioned_c = router
@@ -656,6 +704,57 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
     assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 4);
     assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 4);
 
+    // A mismatched corrupt idempotency row classifies as 409 before response
+    // fields are decoded.
+    let corrupt_key = "key-corrupt-mismatch";
+    let corrupt_record_id =
+        idempotency_record_id(organization_a, &principal, "POST", "/v1/tasks", corrupt_key);
+    let corrupt_task = Uuid::now_v7();
+    client_a
+        .batch_execute(&format!(
+            "INSERT INTO idempotency_records RECORDS {{ \
+             _id: {}, organization_id: UUID '{organization_a}', principal_id: {}, method: 'POST', \
+             path: '/v1/tasks', request_hash: 'sha256:hash-stored-mismatch', \
+             result_entity_type: 'task', result_entity_id: UUID '{}', \
+             expires_at: TIMESTAMP '2999-01-01T00:00:00Z' }};",
+            sql_literal(&corrupt_record_id),
+            sql_literal(&principal),
+            Uuid::now_v7(),
+        ))
+        .await?;
+    let corrupt_request = DomainMutationRequest {
+        organization_id: organization_a,
+        domain_sql: format!(
+            "INSERT INTO tasks RECORDS {{ _id: UUID '{corrupt_task}', organization_id: UUID '{organization_a}', status: 'ready' }};"
+        ),
+        domain_events: vec![DomainEventInput::for_organization_member(
+            "task",
+            corrupt_task,
+            "task.created",
+            actor_a,
+            "{}",
+        )],
+        audit_events: vec![AuditEventInput::allow(
+            actor_a,
+            "task.create",
+            "task",
+            corrupt_task,
+            "hmac-sha256:xf17-test",
+            "{}",
+        )],
+        idempotency: idempotency_request(
+            corrupt_key,
+            "sha256:hash-expected",
+            "{\"expected\":true}",
+            201,
+        ),
+    };
+    let corrupt_outcome = execute_domain_mutation(&client_a, &corrupt_request).await?;
+    assert_eq!(corrupt_outcome, DomainMutationOutcome::Conflict409);
+    assert_eq!(count_rows_xtdb(&client_a, "tasks").await?, 2);
+    assert_eq!(count_rows_xtdb(&client_a, "domain_events").await?, 4);
+    assert_eq!(count_rows_xtdb(&client_a, "audit_events").await?, 4);
+
     // ---------------------------------------------------------------------
     // Concurrent dag_versions CAS on the dedicated !Local cluster.
     // ---------------------------------------------------------------------
@@ -803,6 +902,404 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
             .parse::<i64>()?,
         final_version + 1
     );
+
+    // ---------------------------------------------------------------------
+    // DAG idempotent add, removal and replay behavior.
+    // ---------------------------------------------------------------------
+    let idempotent_add_project = Uuid::now_v7();
+    let idempotent_add_scope = format!("project:{idempotent_add_project}");
+    insert_dag_version(&client_c, organization_c, &idempotent_add_scope).await?;
+    let idempotent_add_actor = Uuid::now_v7();
+    let idempotent_add_task = Uuid::now_v7();
+    let idempotent_add_blocked_by = Uuid::now_v7();
+    let idempotent_add_request = task_dependency_request(
+        organization_c,
+        idempotent_add_project,
+        idempotent_add_actor,
+        idempotent_add_task,
+        idempotent_add_blocked_by,
+    );
+    let add_response_body = "{\"dependency\":\"added\"}".to_string();
+    let add_idempotency =
+        idempotency_request("key-dag-add", "sha256:dag-add", &add_response_body, 201);
+    let events_before_add = count_rows_xtdb(&client_c, "domain_events").await?;
+    let audits_before_add = count_rows_xtdb(&client_c, "audit_events").await?;
+    match add_task_dependency_idempotent(&client_c, &idempotent_add_request, &add_idempotency)
+        .await?
+    {
+        IdempotentTaskDependencyOutcome::Committed {
+            tx_id,
+            resulting_version,
+            attempts,
+            conflicts,
+        } => {
+            assert!(tx_id >= 0);
+            assert_eq!(resulting_version, 1);
+            assert_eq!(attempts, 1);
+            assert_eq!(conflicts, 0);
+        }
+        other => {
+            return Err(test_error(format!(
+                "expected idempotent DAG add commit, got {other:?}"
+            )));
+        }
+    }
+    let events_after_add_commit = count_rows_xtdb(&client_c, "domain_events").await?;
+    let audits_after_add_commit = count_rows_xtdb(&client_c, "audit_events").await?;
+    assert_eq!(events_after_add_commit, events_before_add + 1);
+    assert_eq!(audits_after_add_commit, audits_before_add + 1);
+    assert_eq!(dag_version_xtdb(&client_c, &idempotent_add_scope).await?, 1);
+    assert_eq!(
+        project_dependency_count(&client_c, idempotent_add_project).await?,
+        1
+    );
+
+    match add_task_dependency_idempotent(&client_c, &idempotent_add_request, &add_idempotency)
+        .await?
+    {
+        IdempotentTaskDependencyOutcome::Replayed {
+            status,
+            response_body,
+        } => {
+            assert_eq!(status, 201);
+            assert_eq!(response_body, add_response_body);
+        }
+        other => {
+            return Err(test_error(format!(
+                "expected idempotent DAG add replay, got {other:?}"
+            )));
+        }
+    }
+    assert_eq!(dag_version_xtdb(&client_c, &idempotent_add_scope).await?, 1);
+    assert_eq!(
+        project_dependency_count(&client_c, idempotent_add_project).await?,
+        1
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "domain_events").await?,
+        events_after_add_commit
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "audit_events").await?,
+        audits_after_add_commit
+    );
+
+    let add_conflict_idempotency = idempotency_request(
+        "key-dag-add",
+        "sha256:dag-add-conflict",
+        &add_response_body,
+        201,
+    );
+    assert!(matches!(
+        add_task_dependency_idempotent(
+            &client_c,
+            &idempotent_add_request,
+            &add_conflict_idempotency,
+        )
+        .await,
+        Ok(IdempotentTaskDependencyOutcome::Conflict409)
+    ));
+    assert_eq!(dag_version_xtdb(&client_c, &idempotent_add_scope).await?, 1);
+    assert_eq!(
+        project_dependency_count(&client_c, idempotent_add_project).await?,
+        1
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "domain_events").await?,
+        events_after_add_commit
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "audit_events").await?,
+        audits_after_add_commit
+    );
+
+    let add_existing_idempotency = idempotency_request(
+        "key-dag-add-existing",
+        "sha256:dag-add-existing",
+        &add_response_body,
+        201,
+    );
+    let idempotency_rows_before_add_existing =
+        count_rows_xtdb(&client_c, "idempotency_records").await?;
+    assert!(matches!(
+        add_task_dependency_idempotent(
+            &client_c,
+            &idempotent_add_request,
+            &add_existing_idempotency,
+        )
+        .await?,
+        IdempotentTaskDependencyOutcome::AlreadyExists { version: 1 }
+    ));
+    assert_eq!(dag_version_xtdb(&client_c, &idempotent_add_scope).await?, 1);
+    assert_eq!(
+        project_dependency_count(&client_c, idempotent_add_project).await?,
+        1
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "domain_events").await?,
+        events_after_add_commit
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "audit_events").await?,
+        audits_after_add_commit
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "idempotency_records").await?,
+        idempotency_rows_before_add_existing
+    );
+
+    let removal_project = Uuid::now_v7();
+    let removal_scope = format!("project:{removal_project}");
+    insert_dag_version(&client_c, organization_c, &removal_scope).await?;
+    let removal_actor = Uuid::now_v7();
+    let removal_task = Uuid::now_v7();
+    let removal_blocked_by = Uuid::now_v7();
+    let removal_seed_request = task_dependency_request(
+        organization_c,
+        removal_project,
+        removal_actor,
+        removal_task,
+        removal_blocked_by,
+    );
+    assert!(matches!(
+        add_task_dependency(&client_c, &removal_seed_request).await?,
+        TaskDependencyOutcome::Committed {
+            resulting_version: 1,
+            ..
+        }
+    ));
+    let removal_request = task_dependency_removal_request(
+        organization_c,
+        removal_project,
+        removal_actor,
+        removal_task,
+        removal_blocked_by,
+    );
+    let events_before_remove = count_rows_xtdb(&client_c, "domain_events").await?;
+    let audits_before_remove = count_rows_xtdb(&client_c, "audit_events").await?;
+    match remove_task_dependency(&client_c, &removal_request).await? {
+        TaskDependencyRemovalOutcome::Removed {
+            tx_id,
+            resulting_version,
+        } => {
+            assert!(tx_id >= 0);
+            assert_eq!(resulting_version, 2);
+        }
+        other => {
+            return Err(test_error(format!(
+                "expected DAG removal success, got {other:?}"
+            )));
+        }
+    }
+    let events_after_remove = count_rows_xtdb(&client_c, "domain_events").await?;
+    let audits_after_remove = count_rows_xtdb(&client_c, "audit_events").await?;
+    assert_eq!(events_after_remove, events_before_remove + 1);
+    assert_eq!(audits_after_remove, audits_before_remove + 1);
+    assert_eq!(dag_version_xtdb(&client_c, &removal_scope).await?, 2);
+    assert_eq!(
+        project_dependency_count(&client_c, removal_project).await?,
+        0
+    );
+
+    assert!(matches!(
+        remove_task_dependency(&client_c, &removal_request).await?,
+        TaskDependencyRemovalOutcome::NotFound
+    ));
+    assert_eq!(dag_version_xtdb(&client_c, &removal_scope).await?, 2);
+    assert_eq!(
+        project_dependency_count(&client_c, removal_project).await?,
+        0
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "domain_events").await?,
+        events_after_remove
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "audit_events").await?,
+        audits_after_remove
+    );
+
+    let idempotent_removal_project = Uuid::now_v7();
+    let idempotent_removal_scope = format!("project:{idempotent_removal_project}");
+    insert_dag_version(&client_c, organization_c, &idempotent_removal_scope).await?;
+    let idempotent_removal_actor = Uuid::now_v7();
+    let idempotent_removal_task = Uuid::now_v7();
+    let idempotent_removal_blocked_by = Uuid::now_v7();
+    let idempotent_removal_seed_request = task_dependency_request(
+        organization_c,
+        idempotent_removal_project,
+        idempotent_removal_actor,
+        idempotent_removal_task,
+        idempotent_removal_blocked_by,
+    );
+    assert!(matches!(
+        add_task_dependency(&client_c, &idempotent_removal_seed_request).await?,
+        TaskDependencyOutcome::Committed {
+            resulting_version: 1,
+            ..
+        }
+    ));
+    let idempotent_removal_request = task_dependency_removal_request(
+        organization_c,
+        idempotent_removal_project,
+        idempotent_removal_actor,
+        idempotent_removal_task,
+        idempotent_removal_blocked_by,
+    );
+    let removal_response_body = "{\"dependency\":\"removed\"}".to_string();
+    let removal_idempotency = idempotency_request(
+        "key-dag-remove",
+        "sha256:dag-remove",
+        &removal_response_body,
+        200,
+    );
+    let events_before_idempotent_remove = count_rows_xtdb(&client_c, "domain_events").await?;
+    let audits_before_idempotent_remove = count_rows_xtdb(&client_c, "audit_events").await?;
+    match remove_task_dependency_idempotent(
+        &client_c,
+        &idempotent_removal_request,
+        &removal_idempotency,
+    )
+    .await?
+    {
+        IdempotentTaskDependencyRemovalOutcome::Removed {
+            tx_id,
+            resulting_version,
+        } => {
+            assert!(tx_id >= 0);
+            assert_eq!(resulting_version, 2);
+        }
+        other => {
+            return Err(test_error(format!(
+                "expected idempotent DAG removal commit, got {other:?}"
+            )));
+        }
+    }
+    let events_after_idempotent_remove = count_rows_xtdb(&client_c, "domain_events").await?;
+    let audits_after_idempotent_remove = count_rows_xtdb(&client_c, "audit_events").await?;
+    assert_eq!(
+        events_after_idempotent_remove,
+        events_before_idempotent_remove + 1
+    );
+    assert_eq!(
+        audits_after_idempotent_remove,
+        audits_before_idempotent_remove + 1
+    );
+    assert_eq!(
+        dag_version_xtdb(&client_c, &idempotent_removal_scope).await?,
+        2
+    );
+    assert_eq!(
+        project_dependency_count(&client_c, idempotent_removal_project).await?,
+        0
+    );
+
+    match remove_task_dependency_idempotent(
+        &client_c,
+        &idempotent_removal_request,
+        &removal_idempotency,
+    )
+    .await?
+    {
+        IdempotentTaskDependencyRemovalOutcome::Replayed {
+            status,
+            response_body,
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(response_body, removal_response_body);
+        }
+        other => {
+            return Err(test_error(format!(
+                "expected idempotent DAG removal replay, got {other:?}"
+            )));
+        }
+    }
+    assert_eq!(
+        dag_version_xtdb(&client_c, &idempotent_removal_scope).await?,
+        2
+    );
+    assert_eq!(
+        project_dependency_count(&client_c, idempotent_removal_project).await?,
+        0
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "domain_events").await?,
+        events_after_idempotent_remove
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "audit_events").await?,
+        audits_after_idempotent_remove
+    );
+
+    let removal_conflict_idempotency = idempotency_request(
+        "key-dag-remove",
+        "sha256:dag-remove-conflict",
+        &removal_response_body,
+        200,
+    );
+    assert!(matches!(
+        remove_task_dependency_idempotent(
+            &client_c,
+            &idempotent_removal_request,
+            &removal_conflict_idempotency,
+        )
+        .await,
+        Ok(IdempotentTaskDependencyRemovalOutcome::Conflict409)
+    ));
+    assert_eq!(
+        dag_version_xtdb(&client_c, &idempotent_removal_scope).await?,
+        2
+    );
+    assert_eq!(
+        project_dependency_count(&client_c, idempotent_removal_project).await?,
+        0
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "domain_events").await?,
+        events_after_idempotent_remove
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "audit_events").await?,
+        audits_after_idempotent_remove
+    );
+
+    let removal_missing_idempotency = idempotency_request(
+        "key-dag-remove-missing",
+        "sha256:dag-remove-missing",
+        &removal_response_body,
+        200,
+    );
+    let idempotency_rows_before_remove_missing =
+        count_rows_xtdb(&client_c, "idempotency_records").await?;
+    assert!(matches!(
+        remove_task_dependency_idempotent(
+            &client_c,
+            &idempotent_removal_request,
+            &removal_missing_idempotency,
+        )
+        .await?,
+        IdempotentTaskDependencyRemovalOutcome::NotFound
+    ));
+    assert_eq!(
+        dag_version_xtdb(&client_c, &idempotent_removal_scope).await?,
+        2
+    );
+    assert_eq!(
+        project_dependency_count(&client_c, idempotent_removal_project).await?,
+        0
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "domain_events").await?,
+        events_after_idempotent_remove
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "audit_events").await?,
+        audits_after_idempotent_remove
+    );
+    assert_eq!(
+        count_rows_xtdb(&client_c, "idempotency_records").await?,
+        idempotency_rows_before_remove_missing
+    );
     eprintln!(
         "xf17 xtdb repository: shared_prefix={} dedicated_local_path=organizations/{organization_c}/log \
          idempotency409=true expired_overwrite=true replay_t1_after_t2=true \
@@ -813,6 +1310,40 @@ async fn router_provisioning_and_atomic_domain_operations() -> TestResult {
         total_conflicts
     );
     Ok(())
+}
+
+fn task_dependency_request(
+    organization_id: Uuid,
+    project_id: Uuid,
+    actor_organization_member_id: Uuid,
+    task_id: Uuid,
+    blocked_by_task_id: Uuid,
+) -> TaskDependencyRequest {
+    TaskDependencyRequest {
+        organization_id,
+        actor_organization_member_id,
+        client_ip_hmac: "hmac-sha256:xf17-dag-idempotent".to_string(),
+        project_id,
+        task_id,
+        blocked_by_task_id,
+    }
+}
+
+fn task_dependency_removal_request(
+    organization_id: Uuid,
+    project_id: Uuid,
+    actor_organization_member_id: Uuid,
+    task_id: Uuid,
+    blocked_by_task_id: Uuid,
+) -> TaskDependencyRemovalRequest {
+    TaskDependencyRemovalRequest {
+        organization_id,
+        actor_organization_member_id,
+        client_ip_hmac: "hmac-sha256:xf17-dag-idempotent".to_string(),
+        project_id,
+        task_id,
+        blocked_by_task_id,
+    }
 }
 
 fn idempotency_request(
