@@ -23,10 +23,10 @@ use crate::auth::AuthError;
 use crate::auth::crypto::{random_bytes, sha256_hex};
 use crate::auth_context::list_user_organizations;
 use crate::domain::xtdb_schema::organization_database_initialization_sql;
+use crate::http_support::load_context;
 use crate::iam::IamService;
 use crate::iam::http::{
     MutationStart, OrganizationView, begin_tenant_mutation, fetch_organization_summary,
-    load_context,
 };
 use crate::idempotency::{
     BootstrapIdempotencyStart, HttpReply, finish_bootstrap_pg_idempotency,

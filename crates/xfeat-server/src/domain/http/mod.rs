@@ -24,25 +24,26 @@ use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::{TenantPrincipal, TenantTx};
 use xfeat_proto::{IDEMPOTENCY_REPLAYED_HEADER, MAX_REQUEST_BODY_BYTES, X_TX_ID_HEADER};
-use xfeat_xtdb::{AuditEventInput, DomainEventInput, XtdbClient, XtdbError, XtdbTenantRouter};
+use xfeat_xtdb::{AuditEventInput, DomainEventInput, XtdbClient, XtdbError};
 
 use crate::auth::AuthError;
 use crate::auth::crypto::hex_lower;
-use crate::auth_context::{AuthContext, list_user_organizations};
+use crate::auth_context::AuthContext;
+use crate::http_support::load_context;
 use crate::iam::IamService;
-use crate::iam::http::{
-    OrganizationView, fetch_organization_summary, load_context, reply_response,
-};
+use crate::iam::http::{OrganizationView, fetch_organization_summary, reply_response};
 use crate::idempotency::{
     DEFAULT_IDEMPOTENCY_TTL, HttpReply, IdempotentDomainOutcome, IdempotentOutcome,
     begin_bootstrap_pg_idempotency, build_domain_idempotency_request, execute_domain_idempotent,
     validate_idempotency_key,
 };
 
-pub(super) use crate::iam::http::{
-    begin_tenant_mutation as begin_tenant_pg_mutation, map_db_error as map_sql_error,
-    parse_json as parse_json_body, parse_organization_id as parse_organization_uuid,
+pub(super) use crate::auth_context::parse_organization_id as parse_organization_uuid;
+pub(super) use crate::http_support::{
+    RecordTable, find_record_organization_in_table, map_db_error as map_sql_error, map_xtdb_error,
+    parse_json as parse_json_body, xtdb_client_for,
 };
+pub(super) use crate::iam::http::begin_tenant_mutation as begin_tenant_pg_mutation;
 pub(super) use crate::idempotency::{
     finish_tenant_pg_idempotency as finish_tenant_pg_mutation,
     idempotency_key as idempotency_key_header,
@@ -167,7 +168,7 @@ async fn domain_min_tx_id_middleware(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    crate::iam::http::min_tx_id_middleware(State(service), request, next).await
+    crate::http_support::min_tx_id_middleware(State(service), request, next).await
 }
 
 pub(super) fn validate_slug(value: &str) -> Result<String, AuthError> {
@@ -205,58 +206,6 @@ pub(super) fn audit_ip_hmac(service: &IamService, peer: &SocketAddr) -> String {
     };
     mac.update(ip.as_bytes());
     format!("hmac-sha256:{}", hex_lower(&mac.finalize().into_bytes()))
-}
-
-pub(super) fn map_xtdb_error(error: XtdbError) -> AuthError {
-    match error {
-        XtdbError::DagCycle => AuthError::new(
-            422,
-            "DAG_CYCLE",
-            "the task dependency would create a DAG cycle",
-        ),
-        XtdbError::NotFound(reason) => AuthError::new(404, "NOT_FOUND", reason),
-        XtdbError::Validation(reason) => AuthError::validation(reason),
-        XtdbError::AssertConflict(_) => AuthError::conflict(
-            "RESOURCE_CONFLICT",
-            "the XTDB mutation conflicted with concurrent state",
-        ),
-        XtdbError::SqlValidation { reason, .. } => {
-            AuthError::internal(format!("XTDB SQL validation failed: {reason}"))
-        }
-        other => AuthError::unavailable(other.to_string()),
-    }
-}
-
-pub(super) async fn xtdb_client_for(
-    service: &IamService,
-    organization_id: Uuid,
-) -> Result<XtdbClient, AuthError> {
-    let router: &XtdbTenantRouter = service.xtdb.as_ref().ok_or_else(|| {
-        AuthError::unavailable("XTDB tenant router is not configured on this server")
-    })?;
-    match router.client_for(organization_id).await {
-        Ok(client) => Ok(client),
-        Err(XtdbError::Config(_)) => {
-            let row: Option<(String, String)> = sqlx::query_as(
-                "SELECT xtdb_cluster_id, xtdb_database_name FROM organizations WHERE id = $1::UUID",
-            )
-            .bind(organization_id)
-            .fetch_optional(service.pools.admin())
-            .await
-            .map_err(map_sql_error)?;
-            let Some((cluster_id, database_name)) = row else {
-                return Err(AuthError::not_found("organization not found"));
-            };
-            router
-                .register_organization(organization_id, &cluster_id, &database_name)
-                .map_err(map_xtdb_error)?;
-            router
-                .client_for(organization_id)
-                .await
-                .map_err(map_xtdb_error)
-        }
-        Err(error) => Err(map_xtdb_error(error)),
-    }
 }
 
 async fn begin_context_snapshot_tx(
@@ -309,85 +258,6 @@ pub(super) async fn resolve_single_organization(
         requested,
     )
     .await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RecordTable {
-    Agents,
-    Approvals,
-    Projects,
-    Runs,
-    Tasks,
-    Teams,
-}
-
-impl RecordTable {
-    fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "agents" => Some(Self::Agents),
-            "approvals" => Some(Self::Approvals),
-            "projects" => Some(Self::Projects),
-            "runs" => Some(Self::Runs),
-            "tasks" => Some(Self::Tasks),
-            "teams" => Some(Self::Teams),
-            _ => None,
-        }
-    }
-
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Agents => "agents",
-            Self::Approvals => "approvals",
-            Self::Projects => "projects",
-            Self::Runs => "runs",
-            Self::Tasks => "tasks",
-            Self::Teams => "teams",
-        }
-    }
-
-    fn lookup_by_id_sql(self) -> String {
-        format!(
-            "SELECT CAST(_id AS VARCHAR) AS id FROM {} WHERE _id = $1::UUID",
-            self.as_str()
-        )
-    }
-}
-
-pub(crate) async fn find_record_organization(
-    service: &IamService,
-    user_id: UserId,
-    table: &str,
-    record_id: Uuid,
-) -> Result<Option<(OrganizationId, XtdbClient)>, AuthError> {
-    let Some(table) = RecordTable::from_name(table) else {
-        return Err(AuthError::internal(format!(
-            "unknown record table '{table}'"
-        )));
-    };
-    find_record_organization_in_table(service, user_id, table, record_id).await
-}
-
-pub(super) async fn find_record_organization_in_table(
-    service: &IamService,
-    user_id: UserId,
-    table: RecordTable,
-    record_id: Uuid,
-) -> Result<Option<(OrganizationId, XtdbClient)>, AuthError> {
-    let sql = table.lookup_by_id_sql();
-    for entry in list_user_organizations(&service.pools, &service.signer, user_id).await? {
-        let Ok(client) = xtdb_client_for(service, entry.organization_id.as_uuid()).await else {
-            continue;
-        };
-        let rows = match client.query(&sql, &[&record_id.to_string()]).await {
-            Ok(rows) => rows,
-            Err(XtdbError::Postgres(_)) => continue,
-            Err(error) => return Err(map_xtdb_error(error)),
-        };
-        if !rows.is_empty() {
-            return Ok(Some((entry.organization_id, client)));
-        }
-    }
-    Ok(None)
 }
 
 fn mark_idempotency_replayed(response: &mut Response) {

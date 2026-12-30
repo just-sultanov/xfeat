@@ -1,17 +1,18 @@
-//! Axum router and handlers for the XF-20 IAM surface, plus the
-//! `X-Min-Tx-Id` / `X-Allow-Stale-Read` middleware.
+//! Axum router and handlers for the XF-20 IAM surface.
+//!
+//! The shared `X-Min-Tx-Id` / `X-Allow-Stale-Read` middleware is applied from
+//! the neutral `crate::http_support` plumbing module.
 
 use std::net::SocketAddr;
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -23,23 +24,21 @@ use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::{TenantPrincipal, TenantTx};
 use xfeat_proto::{
     IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER, MAX_REQUEST_BODY_BYTES,
-    X_ALLOW_STALE_READ_HEADER, X_MIN_TX_ID_HEADER, X_STALE_READ_HEADER, X_TX_ID_HEADER,
-    X_WATERMARK_TX_ID_HEADER,
+    X_ALLOW_STALE_READ_HEADER, X_MIN_TX_ID_HEADER, X_TX_ID_HEADER,
 };
 
 use super::IamService;
 use crate::auth::crypto::{random_bytes, random_hex_token, sha256_hex};
 use crate::auth::{AuthError, AuthService, auth_router};
-pub(crate) use crate::auth_context::parse_organization_id;
 use crate::auth_context::{
-    AuthContext, OrganizationRole, ProjectRole, list_user_organizations,
-    resolve_project_organization, resolve_run_organization,
+    AuthContext, OrganizationRole, ProjectRole, list_user_organizations, parse_organization_id,
+    resolve_project_organization,
 };
+use crate::http_support::{load_context, map_db_error, min_tx_id_middleware, parse_json};
 use crate::idempotency::{
     HttpReply, IdempotentOutcome, PendingTenantIdempotency, TenantIdempotencyStart,
     begin_tenant_pg_idempotency, finish_tenant_pg_idempotency, idempotency_key,
 };
-use crate::stale_read::{STALE_READ_TIMEOUT_HTTP_STATUS, StaleReadOutcome};
 
 pub fn iam_router(service: IamService) -> Router {
     Router::new()
@@ -150,29 +149,6 @@ pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
     response
 }
 
-pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
-    serde_json::from_slice(bytes.as_ref())
-        .map_err(|error| AuthError::validation(format!("invalid JSON request body: {error}")))
-}
-
-pub(crate) fn map_db_error(error: sqlx::Error) -> AuthError {
-    if let Some(code) = error
-        .as_database_error()
-        .and_then(|database_error| database_error.code())
-    {
-        if code == "23505" {
-            return AuthError::conflict("RESOURCE_ALREADY_EXISTS", "resource already exists");
-        }
-        if code == "23503" {
-            return AuthError::validation("referenced entity does not exist");
-        }
-        if code == "23514" {
-            return AuthError::validation("request violates a database constraint");
-        }
-    }
-    AuthError::from(error)
-}
-
 pub(crate) enum MutationStart {
     Execute {
         tx: TenantTx,
@@ -255,14 +231,6 @@ fn validate_email_address(email: &str, field: &str) -> Result<(), AuthError> {
         )));
     }
     Ok(())
-}
-
-pub(crate) async fn load_context(
-    tx: &mut TenantTx,
-    user_id: UserId,
-    organization_id: OrganizationId,
-) -> Result<AuthContext, AuthError> {
-    AuthContext::load(tx.connection(), user_id, organization_id).await
 }
 
 fn require_membership_reader(ctx: &AuthContext) -> Result<(), AuthError> {
@@ -1729,177 +1697,6 @@ pub(crate) async fn create_invitation(
     mutation.finish(reply).await
 }
 
-fn header_i64(headers: &HeaderMap, name: &str) -> Result<Option<i64>, AuthError> {
-    let Some(value) = headers.get(name) else {
-        return Ok(None);
-    };
-    let value = value
-        .to_str()
-        .map_err(|_| AuthError::validation(format!("{name} must be valid ASCII")))?;
-    let parsed = value
-        .trim()
-        .parse::<i64>()
-        .map_err(|_| AuthError::validation(format!("{name} must be an integer")))?;
-    Ok(Some(parsed))
-}
-
-fn allow_stale_read(headers: &HeaderMap) -> bool {
-    headers
-        .get(X_ALLOW_STALE_READ_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1")
-}
-
-fn parse_path_uuid(path: &str, prefix: &str) -> Option<Uuid> {
-    let remainder = path.strip_prefix(prefix)?;
-    let segment = remainder.split('/').next()?;
-    Uuid::parse_str(segment).ok()
-}
-
-async fn resolve_middleware_organization(
-    service: &IamService,
-    user_id: UserId,
-    path: &str,
-    query: Option<&str>,
-) -> Result<Option<OrganizationId>, AuthError> {
-    if let Some(uuid) = parse_path_uuid(path, "/v1/organizations/") {
-        return Ok(Some(parse_organization_id(uuid)?));
-    }
-    if let Some(uuid) = parse_path_uuid(path, "/v1/projects/") {
-        if let Some((organization_id, _)) =
-            resolve_project_organization(&service.pools, &service.signer, user_id, uuid).await?
-        {
-            return Ok(Some(organization_id));
-        }
-        return Ok(crate::domain::http::find_record_organization(
-            service, user_id, "projects", uuid,
-        )
-        .await?
-        .map(|(organization_id, _)| organization_id));
-    }
-    if let Some(uuid) = parse_path_uuid(path, "/v1/runs/") {
-        if let Some((organization_id, _)) =
-            resolve_run_organization(&service.pools, &service.signer, user_id, uuid).await?
-        {
-            return Ok(Some(organization_id));
-        }
-        return Ok(
-            crate::domain::http::find_record_organization(service, user_id, "runs", uuid)
-                .await?
-                .map(|(organization_id, _)| organization_id),
-        );
-    }
-    for (prefix, table) in [
-        ("/v1/tasks/", "tasks"),
-        ("/v1/teams/", "teams"),
-        ("/v1/agents/", "agents"),
-    ] {
-        if let Some(uuid) = parse_path_uuid(path, prefix) {
-            return Ok(crate::domain::http::find_record_organization(
-                service, user_id, table, uuid,
-            )
-            .await?
-            .map(|(organization_id, _)| organization_id));
-        }
-    }
-    if let Some(query) = query {
-        for pair in query.split('&') {
-            if let Some(value) = pair.strip_prefix("organization_id=")
-                && let Ok(uuid) = Uuid::parse_str(value)
-            {
-                return Ok(Some(parse_organization_id(uuid)?));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn insert_watermark_tx_id_header(response: &mut Response, watermark_tx_id: i64) {
-    response.headers_mut().insert(
-        X_WATERMARK_TX_ID_HEADER,
-        HeaderValue::from_str(&watermark_tx_id.to_string())
-            .unwrap_or_else(|_| HeaderValue::from_static("0")),
-    );
-}
-
-pub(crate) async fn min_tx_id_middleware(
-    State(service): State<IamService>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let headers = request.headers().clone();
-    let path = request.uri().path().to_string();
-    let query = request.uri().query().map(str::to_string);
-    let Some(min_tx_id) = (match header_i64(&headers, X_MIN_TX_ID_HEADER) {
-        Ok(value) => value,
-        Err(error) => return error.into_response(),
-    }) else {
-        return next.run(request).await;
-    };
-    if min_tx_id < 0 {
-        return AuthError::validation("X-Min-Tx-Id must be non-negative").into_response();
-    }
-    let identity = match service.auth.authenticate_any(&headers).await {
-        Ok(identity) => identity,
-        Err(error) => return error.into_response(),
-    };
-    let organization_id =
-        match resolve_middleware_organization(&service, identity.user_id, &path, query.as_deref())
-            .await
-        {
-            Ok(Some(organization_id)) => organization_id,
-            Ok(None) => return next.run(request).await,
-            Err(error) => return error.into_response(),
-        };
-    let allow_stale = allow_stale_read(&headers);
-    let outcome = match service
-        .watermark_gate
-        .check_read(
-            organization_id,
-            TenantPrincipal::InteractiveUser(identity.user_id),
-            min_tx_id,
-            allow_stale,
-            service.stale_read_timeout,
-        )
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            return AuthError::unavailable(error.to_string()).into_response();
-        }
-    };
-    match outcome {
-        StaleReadOutcome::Fresh { watermark_tx_id } => {
-            let mut response = next.run(request).await;
-            insert_watermark_tx_id_header(&mut response, watermark_tx_id);
-            response
-        }
-        StaleReadOutcome::StaleAllowed { watermark_tx_id } => {
-            let mut response = next.run(request).await;
-            response
-                .headers_mut()
-                .insert(X_STALE_READ_HEADER, HeaderValue::from_static("true"));
-            insert_watermark_tx_id_header(&mut response, watermark_tx_id);
-            response
-        }
-        StaleReadOutcome::StaleTimeout { watermark_tx_id } => {
-            let error = AuthError::new(
-                STALE_READ_TIMEOUT_HTTP_STATUS,
-                "STALE_READ_TIMEOUT",
-                "projection watermark did not reach X-Min-Tx-Id within the configured timeout",
-            );
-            let mut response = error.into_response();
-            response.headers_mut().insert(
-                header::RETRY_AFTER,
-                HeaderValue::from_static(crate::stale_read::STALE_READ_RETRY_AFTER_SECONDS),
-            );
-            insert_watermark_tx_id_header(&mut response, watermark_tx_id);
-            response
-        }
-    }
-}
-
 // Keep the header constants exported for contract tests.
 pub const fn header_names() -> [&'static str; 4] {
     [
@@ -1913,7 +1710,6 @@ pub const fn header_names() -> [&'static str; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderName;
 
     fn assert_auth_error<T>(result: Result<T, AuthError>, status: u16, code: &str, message: &str) {
         match result {
@@ -2197,34 +1993,6 @@ mod tests {
     }
 
     #[test]
-    fn header_i64_trims_and_validates_integer_header() {
-        let mut headers = HeaderMap::new();
-        assert!(match header_i64(&headers, X_MIN_TX_ID_HEADER) {
-            Ok(value) => value.is_none(),
-            Err(_) => false,
-        });
-        headers.insert(
-            HeaderName::from_static("x-min-tx-id"),
-            HeaderValue::from_static(" 42 "),
-        );
-        match header_i64(&headers, X_MIN_TX_ID_HEADER) {
-            Ok(Some(parsed)) => assert_eq!(parsed, 42),
-            Ok(None) => panic!("header should be present"),
-            Err(_) => panic!("header should parse"),
-        }
-        headers.insert(
-            HeaderName::from_static("x-min-tx-id"),
-            HeaderValue::from_static("not-a-number"),
-        );
-        match header_i64(&headers, X_MIN_TX_ID_HEADER) {
-            Err(error) => {
-                assert_eq!(error.message(), "X-Min-Tx-Id must be an integer");
-            }
-            Ok(_) => panic!("non-integer header should be rejected"),
-        }
-    }
-
-    #[test]
     fn header_names_exposes_contract_names_in_order() {
         assert_eq!(
             header_names(),
@@ -2235,18 +2003,5 @@ mod tests {
                 "X-Allow-Stale-Read",
             ]
         );
-    }
-
-    #[test]
-    fn watermark_header_inserts_decimal_value() {
-        let mut response = StatusCode::OK.into_response();
-        insert_watermark_tx_id_header(&mut response, 123);
-        let Some(value) = response.headers().get("x-watermark-tx-id") else {
-            panic!("watermark header should be inserted");
-        };
-        match value.to_str() {
-            Ok(rendered) => assert_eq!(rendered, "123"),
-            Err(_) => panic!("watermark header should be valid ASCII"),
-        }
     }
 }
