@@ -399,9 +399,11 @@ async fn run_idempotent_request(
     request: &IdempotencyRequest,
 ) -> Result<IdempotencyOutcome, TestError> {
     let entity_id = Uuid::now_v7();
+    let request_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
     let sql = format!(
         concat!(
-            "BEGIN READ WRITE; ",
+            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); ",
             "ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; ",
             "INSERT INTO idempotency_records RECORDS {{ ",
             "_id: {}, organization_id: UUID '{}', principal_id: {}, method: 'POST', path: '/v1/tasks', ",
@@ -409,6 +411,8 @@ async fn run_idempotent_request(
             "response_status: 201::BIGINT, response_body: {}, expires_at: TIMESTAMP '{}' ",
             "}}; COMMIT;"
         ),
+        request_id,
+        batch_id,
         sql_literal(&request.key),
         sql_literal(&request.key),
         request.organization_id,
@@ -837,9 +841,11 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
     );
 
     let new_body = format!("{{\"reused\":true,\"id\":\"{organization_id}\"}}");
+    let request_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
     client
         .batch_execute(&format!(
-            "BEGIN READ WRITE; ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-new', result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
+            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{request_id}', event_batch_id: '{batch_id}' }}); ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: 'sha256:erase-new', result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
             sql_literal(&erased_key),
             sql_literal(&erased_key),
             Uuid::now_v7(),
@@ -1024,14 +1030,18 @@ async fn commit_edge_with_cas(
     edge: Edge,
     expected_version: i64,
 ) -> Result<(), EdgeError> {
+    let request_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
     let sql = format!(
         concat!(
-            "BEGIN READ WRITE; ",
+            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); ",
             "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}), 'dag version conflict'; ",
             "INSERT INTO task_dependencies RECORDS {{ _id: {}, organization_id: UUID '{}', project_id: UUID '{}', task_id: UUID '{}', blocked_by_task_id: UUID '{}' }}; ",
             "UPDATE dag_versions SET version = version + 1 WHERE _id = {}; ",
             "COMMIT;"
         ),
+        request_id,
+        batch_id,
         sql_literal(scope_id),
         expected_version,
         sql_literal(&edge.id()),
@@ -1680,9 +1690,11 @@ async fn erase_compaction_confirmation_and_idempotency_reuse() -> TestResult {
     // Reuse the erased idempotency key after ERASE.
     let new_hash = "sha256:erase-reused";
     let new_body = "{\"reused\":true}";
+    let request_id = Uuid::now_v7();
+    let batch_id = Uuid::now_v7();
     client
         .batch_execute(&format!(
-            "BEGIN READ WRITE; ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: {}, result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
+            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{request_id}', event_batch_id: '{batch_id}' }}); ASSERT NOT EXISTS (SELECT 1 FROM idempotency_records WHERE _id = {} AND expires_at > CURRENT_TIMESTAMP), 'idempotency conflict'; INSERT INTO idempotency_records RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', principal_id: 'member:erase', method: 'POST', path: '/v1/tasks', request_hash: {}, result_entity_type: 'task', result_entity_id: UUID '{}', response_status: 200::BIGINT, response_body: {}, expires_at: TIMESTAMP '2035-01-01T00:00:00Z' }}; COMMIT;",
             sql_literal(&idem_key),
             sql_literal(&idem_key),
             sql_literal(new_hash),

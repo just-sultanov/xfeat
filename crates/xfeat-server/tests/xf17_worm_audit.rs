@@ -154,8 +154,10 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
 
     // Two events in one transaction, inserted in reverse `_id` order: the
     // exporter must order by `(tx_id, _id)`.
+    let first_request_id = Uuid::now_v7();
+    let first_batch_id = Uuid::now_v7();
     xtdb.batch_execute(&format!(
-        "BEGIN READ WRITE; \
+        "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{first_request_id}', event_batch_id: '{first_batch_id}' }}); \
          INSERT INTO audit_events RECORDS {{ \
            _id: UUID '{event_two}', organization_id: UUID '{organization_id}', \
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
@@ -172,8 +174,10 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
          COMMIT;"
     ))
     .await?;
+    let second_request_id = Uuid::now_v7();
+    let second_batch_id = Uuid::now_v7();
     xtdb.batch_execute(&format!(
-        "BEGIN READ WRITE; \
+        "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{second_request_id}', event_batch_id: '{second_batch_id}' }}); \
          INSERT INTO audit_events RECORDS {{ \
            _id: UUID '{event_three}', organization_id: UUID '{organization_id}', \
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
@@ -290,8 +294,10 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
 
     // New event after key rotation: next segment is signed by the new active
     // key while the old key remains accepted for verification.
+    let third_request_id = Uuid::now_v7();
+    let third_batch_id = Uuid::now_v7();
     xtdb.batch_execute(&format!(
-        "BEGIN READ WRITE; \
+        "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{third_request_id}', event_batch_id: '{third_batch_id}' }}); \
          INSERT INTO audit_events RECORDS {{ \
            _id: UUID '{event_four}', organization_id: UUID '{organization_id}', \
            actor_type: 'organization_member', actor_id: UUID '{member_id}', \
