@@ -112,6 +112,10 @@ async fn handle_connection(
     Ok(())
 }
 
+fn is_encryption_request(code: u32) -> bool {
+    code == SSL_REQUEST_CODE || code == GSSENC_REQUEST_CODE
+}
+
 async fn read_startup(stream: &mut TcpStream) -> io::Result<StartupPacket> {
     loop {
         let mut length_bytes = [0_u8; 4];
@@ -128,38 +132,45 @@ async fn read_startup(stream: &mut TcpStream) -> io::Result<StartupPacket> {
         stream.read_exact(&mut body).await?;
         let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
 
-        if code == SSL_REQUEST_CODE || code == GSSENC_REQUEST_CODE {
+        if is_encryption_request(code) {
             stream.write_all(b"N").await?;
             stream.flush().await?;
             continue;
         }
 
-        if code != PROTOCOL_VERSION_3 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported pgwire startup protocol version",
-            ));
-        }
-
-        let parameters = parse_startup_parameters(&body[4..])?;
-        let user = parameters.get("user").cloned().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "startup packet has no user")
-        })?;
-        let database = parameters
-            .get("database")
-            .cloned()
-            .unwrap_or_else(|| user.clone());
-
-        let mut raw = Vec::with_capacity(length);
-        raw.extend_from_slice(&length_bytes);
-        raw.extend_from_slice(&body);
-
-        return Ok(StartupPacket {
-            raw,
-            user,
-            database,
-        });
+        return parse_startup_packet(length_bytes, body);
     }
+}
+
+fn parse_startup_packet(length_bytes: [u8; 4], body: Vec<u8>) -> io::Result<StartupPacket> {
+    let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+
+    if code != PROTOCOL_VERSION_3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported pgwire startup protocol version",
+        ));
+    }
+
+    let parameters = parse_startup_parameters(&body[4..])?;
+    let user = parameters
+        .get("user")
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "startup packet has no user"))?;
+    let database = parameters
+        .get("database")
+        .cloned()
+        .unwrap_or_else(|| user.clone());
+
+    let mut raw = Vec::with_capacity(body.len() + length_bytes.len());
+    raw.extend_from_slice(&length_bytes);
+    raw.extend_from_slice(&body);
+
+    Ok(StartupPacket {
+        raw,
+        user,
+        database,
+    })
 }
 
 fn parse_startup_parameters(body: &[u8]) -> io::Result<BTreeMap<String, String>> {
@@ -253,5 +264,65 @@ mod tests {
     #[test]
     fn rejects_unterminated_startup_parameters() {
         assert!(parse_startup_parameters(b"user\0alice").is_err());
+    }
+
+    fn startup_body(code: u32, parameters: &[(&str, &str)]) -> Vec<u8> {
+        let mut body = code.to_be_bytes().to_vec();
+        for (key, value) in parameters {
+            body.extend_from_slice(key.as_bytes());
+            body.push(0);
+            body.extend_from_slice(value.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        body
+    }
+
+    #[test]
+    fn identifies_encryption_requests() {
+        assert!(is_encryption_request(SSL_REQUEST_CODE));
+        assert!(is_encryption_request(GSSENC_REQUEST_CODE));
+        assert!(!is_encryption_request(PROTOCOL_VERSION_3));
+    }
+
+    #[test]
+    fn parses_startup_packet_and_keeps_raw_bytes() {
+        let body = startup_body(
+            PROTOCOL_VERSION_3,
+            &[("user", "alice"), ("database", "organization_a")],
+        );
+        let length = (body.len() + 4) as u32;
+        let startup = parse_startup_packet(length.to_be_bytes(), body.clone());
+        assert!(startup.is_ok());
+        if let Ok(startup) = startup {
+            assert_eq!(startup.user, "alice");
+            assert_eq!(startup.database, "organization_a");
+            let mut expected = length.to_be_bytes().to_vec();
+            expected.extend_from_slice(&body);
+            assert_eq!(startup.raw, expected);
+        }
+    }
+
+    #[test]
+    fn startup_packet_defaults_database_to_user() {
+        let body = startup_body(PROTOCOL_VERSION_3, &[("user", "alice")]);
+        let length = (body.len() + 4) as u32;
+        let startup = parse_startup_packet(length.to_be_bytes(), body);
+        assert!(startup.is_ok());
+        if let Ok(startup) = startup {
+            assert_eq!(startup.user, "alice");
+            assert_eq!(startup.database, "alice");
+        }
+    }
+
+    #[test]
+    fn rejects_startup_packet_without_user_or_supported_version() {
+        let body = startup_body(PROTOCOL_VERSION_3, &[("database", "organization_a")]);
+        let length = (body.len() + 4) as u32;
+        assert!(parse_startup_packet(length.to_be_bytes(), body).is_err());
+
+        let body = startup_body(0, &[("user", "alice")]);
+        let length = (body.len() + 4) as u32;
+        assert!(parse_startup_packet(length.to_be_bytes(), body).is_err());
     }
 }

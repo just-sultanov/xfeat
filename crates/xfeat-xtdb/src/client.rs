@@ -110,10 +110,7 @@ impl SqlValidator {
     /// This is an application-level guard for `shared_cluster`, not a substitute
     /// for the database allowlist router or `dedicated_cluster` isolation.
     pub fn validate(&self, sql: &str) -> Result<(), XtdbError> {
-        let tokens = tokenize(sql).map_err(|reason| XtdbError::SqlValidation {
-            database: self.database.clone(),
-            reason,
-        })?;
+        let tokens = tokenize(sql).map_err(|reason| self.validation_error(reason))?;
 
         let mut at_statement_start = true;
         let mut index = 0;
@@ -133,12 +130,9 @@ impl SqlValidator {
                 Token::Word(word) => {
                     if at_statement_start {
                         if is_database_lifecycle_statement(&tokens, index, word) {
-                            return Err(XtdbError::SqlValidation {
-                                database: self.database.clone(),
-                                reason: format!(
-                                    "database lifecycle statement '{word} database' is not allowed"
-                                ),
-                            });
+                            return Err(self.validation_error(format!(
+                                "database lifecycle statement '{word} database' is not allowed"
+                            )));
                         }
                         at_statement_start = false;
                     }
@@ -147,13 +141,10 @@ impl SqlValidator {
                         && word != &self.database
                         && is_database_name(word)
                     {
-                        return Err(XtdbError::SqlValidation {
-                            database: self.database.clone(),
-                            reason: format!(
-                                "cross-database reference '{word}.*' is not allowed from '{}'",
-                                self.database
-                            ),
-                        });
+                        return Err(self.validation_error(format!(
+                            "cross-database reference '{word}.*' is not allowed from '{}'",
+                            self.database
+                        )));
                     }
                     index += 1;
                 }
@@ -161,6 +152,13 @@ impl SqlValidator {
         }
 
         Ok(())
+    }
+
+    fn validation_error(&self, reason: impl Into<String>) -> XtdbError {
+        XtdbError::SqlValidation {
+            database: self.database.clone(),
+            reason: reason.into(),
+        }
     }
 }
 
@@ -382,7 +380,7 @@ impl XtdbClient {
             .max_size(max_size)
             .runtime(Runtime::Tokio1)
             .build()
-            .map_err(|error| XtdbError::Pool(error.to_string()))?;
+            .map_err(pool_error)?;
         Ok(Self {
             pool,
             validator: SqlValidator::new(database),
@@ -397,17 +395,17 @@ impl XtdbClient {
         &self.validator
     }
 
+    async fn checked_client(&self, sql: &str) -> Result<deadpool_postgres::Client, XtdbError> {
+        self.validator.validate(sql)?;
+        self.pool.get().await.map_err(pool_error)
+    }
+
     pub async fn query(
         &self,
         sql: &str,
         parameters: &[&(dyn ToSql + Sync)],
     ) -> Result<Vec<Row>, XtdbError> {
-        self.validator.validate(sql)?;
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| XtdbError::Pool(error.to_string()))?;
+        let client = self.checked_client(sql).await?;
         client.query(sql, parameters).await.map_err(Into::into)
     }
 
@@ -416,24 +414,18 @@ impl XtdbClient {
         sql: &str,
         parameters: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, XtdbError> {
-        self.validator.validate(sql)?;
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| XtdbError::Pool(error.to_string()))?;
+        let client = self.checked_client(sql).await?;
         client.execute(sql, parameters).await.map_err(Into::into)
     }
 
     pub async fn batch_execute(&self, sql: &str) -> Result<(), XtdbError> {
-        self.validator.validate(sql)?;
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|error| XtdbError::Pool(error.to_string()))?;
+        let client = self.checked_client(sql).await?;
         client.batch_execute(sql).await.map_err(Into::into)
     }
+}
+
+fn pool_error(error: impl fmt::Display) -> XtdbError {
+    XtdbError::Pool(error.to_string())
 }
 
 #[cfg(test)]

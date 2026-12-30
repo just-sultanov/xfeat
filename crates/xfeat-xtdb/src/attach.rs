@@ -26,48 +26,71 @@ pub fn organization_kafka_topic(organization_id: Uuid) -> String {
 
 /// Returns the Kafka replica topic for an organization database.
 pub fn organization_kafka_replica_topic(organization_id: Uuid) -> String {
-    format!("xtdb-organization-{organization_id}-replica")
+    format!("{}-replica", organization_kafka_topic(organization_id))
 }
 
 /// Returns the per-organization `!Local` log path below the configured root.
 pub fn organization_local_log_path(root: &str, organization_id: Uuid) -> String {
-    format!(
-        "{}/organizations/{organization_id}/log",
-        root.trim_end_matches('/')
-    )
+    organization_local_path(root, organization_id, "log")
 }
 
 /// Returns the per-organization `!Local` storage path below the configured root.
 pub fn organization_local_storage_path(root: &str, organization_id: Uuid) -> String {
+    organization_local_path(root, organization_id, "storage")
+}
+
+fn organization_local_path(root: &str, organization_id: Uuid, leaf: &str) -> String {
     format!(
-        "{}/organizations/{organization_id}/storage",
-        root.trim_end_matches('/')
+        "{}/{}/{}",
+        root.trim_end_matches('/'),
+        organization_storage_prefix(organization_id),
+        leaf
     )
 }
 
+/// Configuration for a per-organization XTDB database backed by Kafka log and
+/// S3-compatible object storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KafkaS3Config {
+    /// Kafka cluster alias referenced by the XTDB log configuration.
     pub cluster_alias: String,
+    /// Kafka log topic for the organization database.
     pub topic: String,
+    /// Kafka replica topic for the organization database.
     pub replica_topic: String,
+    /// Whether XTDB may create the Kafka topics automatically.
     pub auto_create_topic: bool,
+    /// S3-compatible bucket holding database storage.
     pub bucket: String,
+    /// Object-store prefix below the bucket for this organization.
     pub prefix: String,
+    /// Remote storage alias referenced by the XTDB storage configuration.
     pub remote_alias: String,
+    /// S3-compatible endpoint URL.
     pub endpoint: String,
+    /// S3 region name.
     pub region: String,
+    /// Whether to use path-style S3 bucket addressing.
     pub path_style_access_enabled: bool,
 }
 
+/// Configuration for a per-organization XTDB database using local `!Local`
+/// log and storage paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalConfig {
+    /// Local `!Local` log path.
     pub log_path: String,
+    /// Local `!Local` storage path.
     pub storage_path: String,
 }
 
+/// Storage and log configuration for a per-organization secondary XTDB
+/// database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecondaryDatabaseConfig {
+    /// Kafka log with S3-compatible object storage.
     KafkaS3(KafkaS3Config),
+    /// Local filesystem log and storage.
     Local(LocalConfig),
 }
 
@@ -121,6 +144,12 @@ impl SecondaryDatabaseConfig {
     /// The YAML body must not contain the `$$` dollar-quote delimiter; callers
     /// supply controlled paths, topics and prefixes, and this assertion guards
     /// against accidental delimiter injection in tests and callers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the serialized YAML contains the `$$` dollar-quote delimiter,
+    /// since that would terminate the `ATTACH DATABASE ... WITH $$ ... $$`
+    /// body early and allow delimiter injection.
     pub fn attach_database_sql(&self, database_name: &str) -> String {
         let yaml = self.to_yaml();
         assert!(
