@@ -13,6 +13,8 @@ pub mod auth_context;
 pub mod background;
 pub mod domain;
 pub mod http;
+pub(crate) mod http_response;
+pub(crate) mod http_support;
 pub mod iam;
 pub mod idempotency;
 pub mod leader;
@@ -22,8 +24,10 @@ pub mod reaper;
 pub mod reconciler;
 pub mod run_jwt;
 pub mod stale_read;
+pub(crate) mod tenant_mutation;
 pub mod worker;
 pub mod worm_audit;
+pub(crate) mod xtdb_placement;
 
 pub use auth::{
     AuthError, AuthFuture, AuthMethod, AuthMode, AuthProvider, AuthRateLimiter, AuthServerHandle,

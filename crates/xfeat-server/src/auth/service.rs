@@ -17,6 +17,10 @@ use super::crypto::{
     REFRESH_TOKEN_KEY_VERSION, RefreshTokenCipher, random_bytes, random_token, sha256_hex,
 };
 use super::error::{AuthError, is_sqlstate_denied};
+use super::invitation::{
+    insert_initial_project_role, lock_pending_invitation, parse_initial_project_role,
+    resolve_invitation_token,
+};
 use super::local::{
     DeviceTokenView, IssuedDeviceToken, LocalAuthProvider, login_rate_limit_key, normalize_login,
 };
@@ -43,15 +47,6 @@ struct EncryptedRefreshToken {
     ciphertext: Vec<u8>,
     nonce: Vec<u8>,
     key_version: i32,
-}
-
-#[derive(sqlx::FromRow)]
-struct InvitationRow {
-    invited_email: String,
-    role: String,
-    initial_project_roles: Value,
-    accepted_at: Option<DateTime<Utc>>,
-    expires_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -597,16 +592,13 @@ impl AuthService {
                 "invitation token and password must not be empty",
             ));
         }
-        let token_hash = sha256_hex(invitation_token.trim().as_bytes());
-        let resolved: Option<(Uuid, Uuid)> = sqlx::query_as(
-            "SELECT organization_id, invitation_id FROM resolve_invitation_token_organization($1::TEXT)",
-        )
-        .bind(&token_hash)
-        .fetch_optional(self.pools.app())
-        .await?;
-        let Some((organization_uuid, invitation_uuid)) = resolved else {
+        let Some(resolved) = resolve_invitation_token(self.pools.app(), invitation_token).await?
+        else {
             return Err(AuthError::invalid_invitation_token());
         };
+        let token_hash = resolved.token_sha256;
+        let organization_uuid = resolved.organization_uuid;
+        let invitation_uuid = resolved.invitation_uuid;
         let organization_id = OrganizationId::from_uuid(organization_uuid)
             .map_err(|error| AuthError::internal(error.to_string()))?;
         let password_hash = local
@@ -641,32 +633,20 @@ impl AuthService {
                 return Ok(LocalAcceptInvitationResult::Replayed(reply));
             }
         };
-        let invitation_row = sqlx::query_as::<_, InvitationRow>(
-            "SELECT invited_email, role, initial_project_roles, accepted_at, expires_at \
-             FROM organization_invitations \
-             WHERE id = $1::UUID AND token_sha256 = $2 AND organization_id = $3::UUID \
-             FOR UPDATE",
+        let Some(invitation_row) = lock_pending_invitation(
+            tx.connection(),
+            invitation_uuid,
+            &token_hash,
+            organization_uuid,
         )
-        .bind(invitation_uuid)
-        .bind(&token_hash)
-        .bind(organization_uuid)
-        .fetch_optional(tx.connection())
-        .await?;
-        let Some(InvitationRow {
-            invited_email,
-            role,
-            initial_project_roles: initial_projects,
-            accepted_at,
-            expires_at: expires_at_invitation,
-        }) = invitation_row
+        .await?
         else {
             let _ = tx.rollback().await;
             return Err(AuthError::invalid_invitation_token());
         };
-        if accepted_at.is_some() || expires_at_invitation <= Utc::now() {
-            let _ = tx.rollback().await;
-            return Err(AuthError::invalid_invitation_token());
-        }
+        let invited_email = invitation_row.invited_email;
+        let role = invitation_row.role;
+        let initial_projects = invitation_row.initial_project_roles;
         let created_user: Result<Uuid, sqlx::Error> = sqlx::query_scalar(
             "SELECT create_local_user_for_invitation($1::TEXT, $2::UUID, $3::TEXT, $4::TEXT)",
         )
@@ -1007,41 +987,15 @@ impl AuthService {
         initial_projects: &Value,
     ) -> Result<(), AuthError> {
         let projects = initial_projects.as_array().cloned().unwrap_or_default();
-        for entry in projects {
-            let Some(project_id) = entry
-                .get("project_id")
-                .and_then(Value::as_str)
-                .and_then(|value| Uuid::parse_str(value).ok())
-            else {
-                return Err(AuthError::validation(
-                    "initial_project_roles contains an invalid project_id",
-                ));
-            };
-            let Some(project_role) =
-                entry
-                    .get("project_role")
-                    .and_then(Value::as_str)
-                    .filter(|value| {
-                        matches!(
-                            *value,
-                            "project_admin" | "project_member" | "project_viewer"
-                        )
-                    })
-            else {
-                return Err(AuthError::validation(
-                    "initial_project_roles contains an invalid project_role",
-                ));
-            };
-            sqlx::query(
-                "INSERT INTO organization_membership_projects \
-                 (organization_id, user_id, project_id, project_role) \
-                 VALUES ($1::UUID, $2::UUID, $3::UUID, $4)",
+        for entry in &projects {
+            let parsed = parse_initial_project_role(entry)?;
+            insert_initial_project_role(
+                connection,
+                organization_uuid,
+                user_id.as_uuid(),
+                parsed.project_id,
+                &parsed.project_role,
             )
-            .bind(organization_uuid)
-            .bind(user_id.as_uuid())
-            .bind(project_id)
-            .bind(project_role)
-            .execute(&mut *connection)
             .await?;
         }
         Ok(())
@@ -1057,13 +1011,6 @@ impl AuthService {
 impl AuthError {
     fn unauthorized_password() -> Self {
         Self::unauthenticated("INVALID_CURRENT_PASSWORD", "current password is incorrect")
-    }
-
-    fn invalid_invitation_token() -> Self {
-        Self::unauthenticated(
-            "INVALID_INVITATION_TOKEN",
-            "invalid or expired invitation token",
-        )
     }
 }
 

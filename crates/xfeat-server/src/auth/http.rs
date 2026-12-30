@@ -15,7 +15,6 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
-use xfeat_proto::IDEMPOTENCY_REPLAYED_HEADER;
 
 use super::error::AuthError;
 use super::local::DeviceTokenView;
@@ -25,6 +24,7 @@ use super::service::{
     WsTicketResponse,
 };
 use super::session::{clear_cookie, format_csrf_cookie, format_session_cookie};
+use crate::http_response::{JsonResponseEnvelope, NoContentBehavior, build_json_response};
 use crate::idempotency::HttpReply;
 
 pub use xfeat_proto::MAX_REQUEST_BODY_BYTES;
@@ -384,13 +384,14 @@ async fn local_accept_invitation(
 }
 
 fn replayed_response(reply: HttpReply) -> Response {
-    let mut response = (status_code(reply.status), Json(reply.body)).into_response();
-    response.headers_mut().insert(
-        IDEMPOTENCY_REPLAYED_HEADER,
-        HeaderValue::from_static("true"),
-    );
-    no_store(&mut response);
-    response
+    build_json_response(JsonResponseEnvelope {
+        status: reply.status,
+        body: reply.body,
+        replayed: true,
+        cache_control_no_store: true,
+        tx_id: None,
+        no_content: NoContentBehavior::JsonBody,
+    })
 }
 
 async fn local_password(

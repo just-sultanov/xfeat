@@ -5,6 +5,7 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod http;
+pub(crate) mod invitation;
 pub mod local;
 pub mod oidc;
 pub mod password;

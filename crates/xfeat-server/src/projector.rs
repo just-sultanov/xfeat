@@ -23,7 +23,9 @@ use sqlx::{PgConnection, PgPool};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinSet;
 use uuid::Uuid;
-use xfeat_core::OrganizationId;
+use xfeat_core::{
+    AgentRuntimeKind, IsolationTier, OrganizationId, RunStatus, SandboxRuntime, WorkerNodeScope,
+};
 use xfeat_pg::{PgError, TenantPrincipal, TenantSigner, TenantTx};
 use xfeat_xtdb::{XtdbClient, XtdbError, XtdbTenantRouter, format_xtdb_timestamp};
 
@@ -503,214 +505,51 @@ struct RunSelectorDocument {
     target_node_id: Option<Uuid>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum RequiredScope {
-    #[default]
-    SharedOrganization,
-    ProjectDedicated,
-    PersonalLocal,
+fn parse_required_scope(value: &str) -> Result<WorkerNodeScope, HandlerError> {
+    WorkerNodeScope::parse(value)
+        .map_err(|_| HandlerError::Invalid(format!("invalid required_scope '{value}'")))
 }
 
-impl RequiredScope {
-    fn parse(value: &str) -> Result<Self, HandlerError> {
-        match value {
-            "shared_organization" => Ok(Self::SharedOrganization),
-            "project_dedicated" => Ok(Self::ProjectDedicated),
-            "personal_local" => Ok(Self::PersonalLocal),
-            other => Err(HandlerError::Invalid(format!(
-                "invalid required_scope '{other}'"
-            ))),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::SharedOrganization => "shared_organization",
-            Self::ProjectDedicated => "project_dedicated",
-            Self::PersonalLocal => "personal_local",
-        }
-    }
+fn parse_required_isolation_tier(value: &str) -> Result<IsolationTier, HandlerError> {
+    IsolationTier::parse(value)
+        .map_err(|_| HandlerError::Invalid(format!("invalid required_isolation_tier '{value}'")))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum IsolationTier {
-    #[default]
-    Microvm,
-    UserspaceKernel,
+fn parse_agent_runtime_kind(value: &str) -> Result<AgentRuntimeKind, HandlerError> {
+    AgentRuntimeKind::parse(value)
+        .map_err(|_| HandlerError::Invalid(format!("invalid agent_runtime_kind '{value}'")))
 }
 
-impl IsolationTier {
-    fn parse(value: &str) -> Result<Self, HandlerError> {
-        match value {
-            "microvm" => Ok(Self::Microvm),
-            "userspace_kernel" => Ok(Self::UserspaceKernel),
-            other => Err(HandlerError::Invalid(format!(
-                "invalid required_isolation_tier '{other}'"
-            ))),
-        }
-    }
+fn parse_sandbox_runtime(value: &str) -> Result<SandboxRuntime, HandlerError> {
+    SandboxRuntime::parse(value).map_err(|_| {
+        HandlerError::Invalid(format!("invalid allowed_sandbox_runtimes value '{value}'"))
+    })
+}
 
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Microvm => "microvm",
-            Self::UserspaceKernel => "userspace_kernel",
-        }
+fn parse_run_status(value: &str) -> Result<RunStatus, HandlerError> {
+    RunStatus::parse(value)
+        .map_err(|_| HandlerError::Invalid(format!("unknown run status '{value}'")))
+}
+
+fn run_queue_status(run_status: RunStatus) -> &'static str {
+    run_status.to_run_queue_status(false).as_str()
+}
+
+fn status_key(run_status: RunStatus) -> &'static str {
+    if matches!(run_status, RunStatus::TimedOut) {
+        "timed_out"
+    } else {
+        run_queue_status(run_status)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum AgentRuntimeKind {
-    ClaudeCodeCli,
-    CodexCli,
-    OpencodeCli,
-    PiCli,
-    AntigravityCli,
-    AcpGeneric,
-    #[default]
-    MockDeterministic,
-}
-
-impl AgentRuntimeKind {
-    fn parse(value: &str) -> Result<Self, HandlerError> {
-        match value {
-            "claude_code_cli" => Ok(Self::ClaudeCodeCli),
-            "codex_cli" => Ok(Self::CodexCli),
-            "opencode_cli" => Ok(Self::OpencodeCli),
-            "pi_cli" => Ok(Self::PiCli),
-            "antigravity_cli" => Ok(Self::AntigravityCli),
-            "acp_generic" => Ok(Self::AcpGeneric),
-            "mock_deterministic" => Ok(Self::MockDeterministic),
-            other => Err(HandlerError::Invalid(format!(
-                "invalid agent_runtime_kind '{other}'"
-            ))),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::ClaudeCodeCli => "claude_code_cli",
-            Self::CodexCli => "codex_cli",
-            Self::OpencodeCli => "opencode_cli",
-            Self::PiCli => "pi_cli",
-            Self::AntigravityCli => "antigravity_cli",
-            Self::AcpGeneric => "acp_generic",
-            Self::MockDeterministic => "mock_deterministic",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SandboxRuntime {
-    Kata,
-    Gvisor,
-    Libkrun,
-    DockerSandbox,
-    PodmanMicrovm,
-    WindowsWhp,
-}
-
-impl SandboxRuntime {
-    fn parse(value: &str) -> Result<Self, HandlerError> {
-        match value {
-            "kata" => Ok(Self::Kata),
-            "gvisor" => Ok(Self::Gvisor),
-            "libkrun" => Ok(Self::Libkrun),
-            "docker_sandbox" => Ok(Self::DockerSandbox),
-            "podman_microvm" => Ok(Self::PodmanMicrovm),
-            "windows_whp" => Ok(Self::WindowsWhp),
-            other => Err(HandlerError::Invalid(format!(
-                "invalid allowed_sandbox_runtimes value '{other}'"
-            ))),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Kata => "kata",
-            Self::Gvisor => "gvisor",
-            Self::Libkrun => "libkrun",
-            Self::DockerSandbox => "docker_sandbox",
-            Self::PodmanMicrovm => "podman_microvm",
-            Self::WindowsWhp => "windows_whp",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RunStatus {
-    Queued,
-    Leased,
-    Running,
-    WaitingHuman,
-    Succeeded,
-    Failed,
-    Cancelled,
-    TimedOut,
-}
-
-impl RunStatus {
-    fn parse(value: &str) -> Result<Self, HandlerError> {
-        match value {
-            "queued" => Ok(Self::Queued),
-            "leased" => Ok(Self::Leased),
-            "running" => Ok(Self::Running),
-            "waiting_human" => Ok(Self::WaitingHuman),
-            "succeeded" => Ok(Self::Succeeded),
-            "failed" => Ok(Self::Failed),
-            "cancelled" => Ok(Self::Cancelled),
-            "timed_out" => Ok(Self::TimedOut),
-            other => Err(HandlerError::Invalid(format!(
-                "unknown run status '{other}'"
-            ))),
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Leased => "leased",
-            Self::Running => "running",
-            Self::WaitingHuman => "waiting_human",
-            Self::Succeeded => "succeeded",
-            Self::Failed => "failed",
-            Self::Cancelled => "cancelled",
-            Self::TimedOut => "timed_out",
-        }
-    }
-
-    fn queue_status(self) -> &'static str {
-        match self {
-            Self::Queued => "ready",
-            Self::Leased | Self::Running => "leased",
-            Self::WaitingHuman => "paused_waiting_human",
-            Self::Succeeded | Self::Failed | Self::Cancelled | Self::TimedOut => "completed",
-        }
-    }
-
-    fn status_key(self) -> &'static str {
-        if matches!(self, Self::TimedOut) {
-            "timed_out"
-        } else {
-            self.queue_status()
-        }
-    }
-
-    fn clears_leases(self) -> bool {
-        matches!(
-            self,
-            Self::Queued
-                | Self::WaitingHuman
-                | Self::Succeeded
-                | Self::Failed
-                | Self::Cancelled
-                | Self::TimedOut
-        )
-    }
+fn clears_leases(run_status: RunStatus) -> bool {
+    !matches!(run_status, RunStatus::Leased | RunStatus::Running)
 }
 
 #[derive(Debug)]
 struct RunSelectorSettings {
-    required_scope: RequiredScope,
+    required_scope: WorkerNodeScope,
     required_isolation_tier: IsolationTier,
     require_attested_sandbox: bool,
     allowed_sandbox_runtimes: Vec<String>,
@@ -731,22 +570,22 @@ fn parse_run_selector(
         ))
     })?;
     let required_scope = match selector.required_scope.as_deref() {
-        Some(scope) => RequiredScope::parse(scope)?,
-        None => RequiredScope::default(),
+        Some(scope) => parse_required_scope(scope)?,
+        None => WorkerNodeScope::SharedOrganization,
     };
     let required_isolation_tier = match selector.required_isolation_tier.as_deref() {
-        Some(tier) => IsolationTier::parse(tier)?,
-        None => IsolationTier::default(),
+        Some(tier) => parse_required_isolation_tier(tier)?,
+        None => IsolationTier::Microvm,
     };
     let agent_runtime_kind = match selector.agent_runtime_kind.as_deref() {
-        Some(runtime) => AgentRuntimeKind::parse(runtime)?,
-        None => AgentRuntimeKind::default(),
+        Some(runtime) => parse_agent_runtime_kind(runtime)?,
+        None => AgentRuntimeKind::MockDeterministic,
     };
     let allowed_sandbox_runtimes = match selector.allowed_sandbox_runtimes {
         Some(runtimes) => {
             let mut validated = Vec::with_capacity(runtimes.len());
             for runtime in runtimes {
-                validated.push(SandboxRuntime::parse(&runtime)?.as_str().to_string());
+                validated.push(parse_sandbox_runtime(&runtime)?.as_str().to_string());
             }
             validated
         }
@@ -983,7 +822,7 @@ async fn insert_run_queue(
     .bind(&selector.allowed_sandbox_runtimes)
     .bind(sqlx::types::Json(selector.required_labels.clone()))
     .bind(selector.priority)
-    .bind(projection.run_status.queue_status())
+    .bind(run_queue_status(projection.run_status))
     .bind(event.tx_id)
     .bind(row.fencing_token)
     .execute(&mut *connection)
@@ -1042,7 +881,7 @@ async fn update_run_queue(
     )
     .bind(organization_id)
     .bind(event.tx_id)
-    .bind(projection.run_status.status_key())
+    .bind(status_key(projection.run_status))
     .bind(row.fencing_token)
     .bind(row.id)
     .bind(payload.resume_increment)
@@ -1051,7 +890,7 @@ async fn update_run_queue(
     .bind(payload.human_wait_timeout_sec)
     .execute(&mut *connection)
     .await?;
-    if updated.rows_affected() > 0 && projection.run_status.clears_leases() {
+    if updated.rows_affected() > 0 && clears_leases(projection.run_status) {
         sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
             .bind(organization_id)
             .bind(row.id)
@@ -1109,7 +948,7 @@ impl ProjectionHandler for RunProjectionHandler {
             };
             let row = parse_run_row(&row)?;
             let selector = parse_run_selector(event, &row.selector_raw)?;
-            let run_status = RunStatus::parse(&row.status_text)?;
+            let run_status = parse_run_status(&row.status_text)?;
             let projection = RunProjection {
                 row,
                 selector,
@@ -2472,25 +2311,31 @@ mod tests {
 
     #[test]
     fn selector_enums_parse_as_str_defaults_and_reject_invalid_values() {
-        assert_eq!(RequiredScope::default().as_str(), "shared_organization");
-        assert_eq!(IsolationTier::default().as_str(), "microvm");
-        assert_eq!(AgentRuntimeKind::default().as_str(), "mock_deterministic");
+        assert_eq!(
+            WorkerNodeScope::SharedOrganization.as_str(),
+            "shared_organization"
+        );
+        assert_eq!(IsolationTier::Microvm.as_str(), "microvm");
+        assert_eq!(
+            AgentRuntimeKind::MockDeterministic.as_str(),
+            "mock_deterministic"
+        );
 
         for value in ["shared_organization", "project_dedicated", "personal_local"] {
-            let parsed = value_or_panic(RequiredScope::parse(value));
+            let parsed = value_or_panic(parse_required_scope(value));
             assert_eq!(parsed.as_str(), value);
         }
         assert_eq!(
-            invalid_reason(RequiredScope::parse("SHARED_ORGANIZATION")),
+            invalid_reason(parse_required_scope("SHARED_ORGANIZATION")),
             "invalid required_scope 'SHARED_ORGANIZATION'"
         );
 
         for value in ["microvm", "userspace_kernel"] {
-            let parsed = value_or_panic(IsolationTier::parse(value));
+            let parsed = value_or_panic(parse_required_isolation_tier(value));
             assert_eq!(parsed.as_str(), value);
         }
         assert_eq!(
-            invalid_reason(IsolationTier::parse("MicroVM")),
+            invalid_reason(parse_required_isolation_tier("MicroVM")),
             "invalid required_isolation_tier 'MicroVM'"
         );
 
@@ -2503,11 +2348,11 @@ mod tests {
             "acp_generic",
             "mock_deterministic",
         ] {
-            let parsed = value_or_panic(AgentRuntimeKind::parse(value));
+            let parsed = value_or_panic(parse_agent_runtime_kind(value));
             assert_eq!(parsed.as_str(), value);
         }
         assert_eq!(
-            invalid_reason(AgentRuntimeKind::parse("CODEX_CLI")),
+            invalid_reason(parse_agent_runtime_kind("CODEX_CLI")),
             "invalid agent_runtime_kind 'CODEX_CLI'"
         );
 
@@ -2519,11 +2364,11 @@ mod tests {
             "podman_microvm",
             "windows_whp",
         ] {
-            let parsed = value_or_panic(SandboxRuntime::parse(value));
+            let parsed = value_or_panic(parse_sandbox_runtime(value));
             assert_eq!(parsed.as_str(), value);
         }
         assert_eq!(
-            invalid_reason(SandboxRuntime::parse("Kata")),
+            invalid_reason(parse_sandbox_runtime("Kata")),
             "invalid allowed_sandbox_runtimes value 'Kata'"
         );
     }
@@ -2564,20 +2409,20 @@ mod tests {
                 true,
             ),
         ];
-        for (raw, expected, queue_status, status_key, clears_leases) in cases {
-            let parsed = value_or_panic(RunStatus::parse(raw));
+        for (raw, expected, queue_status, expected_status_key, lease_clearing) in cases {
+            let parsed = value_or_panic(parse_run_status(raw));
             assert_eq!(parsed, expected);
             assert_eq!(parsed.as_str(), raw);
-            assert_eq!(parsed.queue_status(), queue_status);
-            assert_eq!(parsed.status_key(), status_key);
-            assert_eq!(parsed.clears_leases(), clears_leases);
+            assert_eq!(run_queue_status(parsed), queue_status);
+            assert_eq!(status_key(parsed), expected_status_key);
+            assert_eq!(clears_leases(parsed), lease_clearing);
         }
         assert_eq!(
-            invalid_reason(RunStatus::parse("RUNNING")),
+            invalid_reason(parse_run_status("RUNNING")),
             "unknown run status 'RUNNING'"
         );
         assert_eq!(
-            invalid_reason(RunStatus::parse("unknown")),
+            invalid_reason(parse_run_status("unknown")),
             "unknown run status 'unknown'"
         );
     }
@@ -2586,7 +2431,7 @@ mod tests {
     fn parse_run_selector_defaults_and_valid_values() {
         let event = sample_event();
         let defaults = value_or_panic(parse_run_selector(&event, "{}"));
-        assert_eq!(defaults.required_scope, RequiredScope::SharedOrganization);
+        assert_eq!(defaults.required_scope, WorkerNodeScope::SharedOrganization);
         assert_eq!(defaults.required_isolation_tier, IsolationTier::Microvm);
         assert_eq!(
             defaults.agent_runtime_kind,
@@ -2606,12 +2451,12 @@ mod tests {
              \"priority\":7,\"target_node_id\":\"{target_node_id}\"}}"
         );
         let parsed = value_or_panic(parse_run_selector(&event, &raw));
-        assert_eq!(parsed.required_scope, RequiredScope::ProjectDedicated);
+        assert_eq!(parsed.required_scope, WorkerNodeScope::ProjectDedicated);
         assert_eq!(
             parsed.required_isolation_tier,
             IsolationTier::UserspaceKernel
         );
-        assert_eq!(parsed.agent_runtime_kind, AgentRuntimeKind::OpencodeCli);
+        assert_eq!(parsed.agent_runtime_kind, AgentRuntimeKind::OpenCodeCli);
         assert!(!parsed.require_attested_sandbox);
         assert_eq!(
             parsed.allowed_sandbox_runtimes,
