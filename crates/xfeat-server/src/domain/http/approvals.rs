@@ -285,55 +285,41 @@ fn parse_timestamp_optional(value: Option<&str>) -> Option<DateTime<Utc>> {
         .ok()
 }
 
-async fn update_run_queue_after_resume(
-    service: &IamService,
-    user_id: xfeat_core::UserId,
-    organization_id: OrganizationId,
-    run_id: Uuid,
-    new_fencing_token: i64,
-    xtdb_tx_id: i64,
-) {
-    let Ok(mut tx) = service
-        .pools
-        .begin_tenant_tx(
-            organization_id,
-            TenantPrincipal::InteractiveUser(user_id),
-            &service.signer,
-        )
-        .await
-    else {
-        return;
-    };
-    let update = sqlx::query(
-        "UPDATE run_queue SET status = 'ready', fencing_token = $2, \
-         queue_version_tx_id = GREATEST(queue_version_tx_id, $3), \
-         resume_count = resume_count + 1, human_wait_expires_at = NULL, \
-         claiming_node_id = NULL, claim_id = NULL, claim_expires_at = NULL \
-         WHERE organization_id = $1 AND run_id = $4 AND fencing_token <= $2",
-    )
-    .bind(organization_id.as_uuid())
-    .bind(new_fencing_token)
-    .bind(xtdb_tx_id)
-    .bind(run_id)
-    .execute(&mut *tx)
-    .await;
-    if update.is_ok() {
-        let _ = sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
-            .bind(organization_id.as_uuid())
-            .bind(run_id)
-            .execute(&mut *tx)
-            .await;
-        let _ = tx.commit().await;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueFollowUp {
+    Resume,
+    Failure,
+}
+
+impl QueueFollowUp {
+    fn update_sql(self) -> &'static str {
+        match self {
+            Self::Resume => {
+                "UPDATE run_queue SET status = 'ready', fencing_token = $2, \
+                 queue_version_tx_id = GREATEST(queue_version_tx_id, $3), \
+                 resume_count = resume_count + 1, human_wait_expires_at = NULL, \
+                 claiming_node_id = NULL, claim_id = NULL, claim_expires_at = NULL \
+                 WHERE organization_id = $1 AND run_id = $4 AND fencing_token <= $2"
+            }
+            Self::Failure => {
+                "UPDATE run_queue SET status = 'completed', fencing_token = $2, \
+                 queue_version_tx_id = GREATEST(queue_version_tx_id, $3), \
+                 human_wait_expires_at = NULL, claiming_node_id = NULL, claim_id = NULL, \
+                 claim_expires_at = NULL \
+                 WHERE organization_id = $1 AND run_id = $4 AND fencing_token <= $2"
+            }
+        }
     }
 }
 
-async fn update_run_queue_after_failure(
+async fn update_run_queue_after_decision(
     service: &IamService,
     user_id: xfeat_core::UserId,
     organization_id: OrganizationId,
     run_id: Uuid,
     new_fencing_token: i64,
     xtdb_tx_id: i64,
+    follow_up: QueueFollowUp,
 ) {
     let Ok(mut tx) = service
         .pools
@@ -344,22 +330,23 @@ async fn update_run_queue_after_failure(
         )
         .await
     else {
+        // Best-effort queue maintenance: the approval decision is already
+        // committed, so a failed tenant transaction start is intentionally
+        // swallowed.
         return;
     };
-    let update = sqlx::query(
-        "UPDATE run_queue SET status = 'completed', fencing_token = $2, \
-         queue_version_tx_id = GREATEST(queue_version_tx_id, $3), \
-         human_wait_expires_at = NULL, claiming_node_id = NULL, claim_id = NULL, \
-         claim_expires_at = NULL \
-         WHERE organization_id = $1 AND run_id = $4 AND fencing_token <= $2",
-    )
-    .bind(organization_id.as_uuid())
-    .bind(new_fencing_token)
-    .bind(xtdb_tx_id)
-    .bind(run_id)
-    .execute(&mut *tx)
-    .await;
+    let update = sqlx::query(follow_up.update_sql())
+        .bind(organization_id.as_uuid())
+        .bind(new_fencing_token)
+        .bind(xtdb_tx_id)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await;
+    // Intentionally swallow update failure: the approval decision is durable
+    // and queue maintenance remains best effort.
     if update.is_ok() {
+        // Intentionally ignore lease cleanup and commit errors: the approval
+        // decision is durable and queue maintenance remains best effort.
         let _ = sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
             .bind(organization_id.as_uuid())
             .bind(run_id)
@@ -379,50 +366,56 @@ enum ApprovalMutationOutcome {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn execute_approval_mutation(
-    service: &IamService,
-    client: &xfeat_xtdb::XtdbClient,
+struct ApprovalDecisionMutation<'a> {
+    service: &'a IamService,
+    client: &'a xfeat_xtdb::XtdbClient,
     organization_id: Uuid,
     actor_member_id: Uuid,
     approval_id: Uuid,
-    idempotency_key: Option<&str>,
-    request_body: &[u8],
-    response_body: &serde_json::Value,
-    conflict_code: &str,
-    conflict_message: &str,
+    idempotency_key: Option<&'a str>,
+    request_body: &'a [u8],
+    response_body: &'a serde_json::Value,
+    conflict_code: &'a str,
+    conflict_message: &'a str,
     domain_sql: String,
     domain_events: Vec<xfeat_xtdb::DomainEventInput>,
     audit_events: Vec<xfeat_xtdb::AuditEventInput>,
+}
+
+async fn execute_approval_mutation(
+    mutation: ApprovalDecisionMutation<'_>,
 ) -> Result<ApprovalMutationOutcome, AuthError> {
-    if let Some(key) = idempotency_key {
-        let expires_at = Utc::now() + idempotency_ttl_chrono(service)?;
-        let path = format!("/v1/approvals/{approval_id}/decide");
+    if let Some(key) = mutation.idempotency_key {
+        let expires_at = Utc::now() + idempotency_ttl_chrono(mutation.service)?;
+        let path = format!("/v1/approvals/{}/decide", mutation.approval_id);
         let request = build_domain_idempotency_request(
-            format!("member:{actor_member_id}"),
+            format!("member:{}", mutation.actor_member_id),
             "POST",
             path,
             key,
-            request_body,
+            mutation.request_body,
             "approval",
-            approval_id,
+            mutation.approval_id,
             200,
-            response_body.to_string(),
+            mutation.response_body.to_string(),
             expires_at,
         );
         let outcome = match execute_domain_idempotent(
-            client,
-            organization_id,
+            mutation.client,
+            mutation.organization_id,
             &request,
-            &domain_sql,
-            &domain_events,
-            &audit_events,
+            &mutation.domain_sql,
+            &mutation.domain_events,
+            &mutation.audit_events,
         )
         .await
         {
             Ok(outcome) => outcome,
             Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => {
-                return Err(AuthError::conflict(conflict_code, conflict_message));
+                return Err(AuthError::conflict(
+                    mutation.conflict_code,
+                    mutation.conflict_message,
+                ));
             }
             Err(error) => return Err(map_xtdb_error(error)),
         };
@@ -445,19 +438,84 @@ async fn execute_approval_mutation(
         };
     }
     match xfeat_xtdb::execute_domain_operation(
-        client,
-        organization_id,
-        &domain_sql,
-        &domain_events,
-        &audit_events,
+        mutation.client,
+        mutation.organization_id,
+        &mutation.domain_sql,
+        &mutation.domain_events,
+        &mutation.audit_events,
     )
     .await
     {
         Ok(tx_id) => Ok(ApprovalMutationOutcome::Committed { tx_id }),
-        Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => {
-            Err(AuthError::conflict(conflict_code, conflict_message))
-        }
+        Err(xfeat_xtdb::XtdbError::AssertConflict(_)) => Err(AuthError::conflict(
+            mutation.conflict_code,
+            mutation.conflict_message,
+        )),
         Err(error) => Err(map_xtdb_error(error)),
+    }
+}
+
+async fn fetch_other_pending_approval_ids(
+    client: &xfeat_xtdb::XtdbClient,
+    run_id: Uuid,
+    approval_id: Uuid,
+) -> Result<Vec<String>, AuthError> {
+    let sql = format!(
+        "SELECT CAST(_id AS VARCHAR) AS id FROM approvals \
+         WHERE run_id = {} AND status = 'pending' AND _id <> {}",
+        uuid_literal(run_id),
+        uuid_literal(approval_id)
+    );
+    let rows = client.query(&sql, &[]).await.map_err(map_xtdb_error)?;
+    let mut approval_ids = Vec::with_capacity(rows.len());
+    for row in &rows {
+        approval_ids.push(row_text(row, "id")?);
+    }
+    Ok(approval_ids)
+}
+
+enum ApprovalQueueFollowUp {
+    Resume { run_id: Uuid, fencing_token: i64 },
+    Failure { run_id: Uuid, fencing_token: i64 },
+}
+
+async fn finish_approval_mutation(
+    service: &IamService,
+    user_id: xfeat_core::UserId,
+    organization_id: OrganizationId,
+    outcome: ApprovalMutationOutcome,
+    response_body: serde_json::Value,
+    follow_up: Option<ApprovalQueueFollowUp>,
+) -> Result<Response, AuthError> {
+    match outcome {
+        ApprovalMutationOutcome::Committed { tx_id } => {
+            if let Some(follow_up) = follow_up {
+                let (run_id, fencing_token, queue_follow_up) = match follow_up {
+                    ApprovalQueueFollowUp::Resume {
+                        run_id,
+                        fencing_token,
+                    } => (run_id, fencing_token, QueueFollowUp::Resume),
+                    ApprovalQueueFollowUp::Failure {
+                        run_id,
+                        fencing_token,
+                    } => (run_id, fencing_token, QueueFollowUp::Failure),
+                };
+                update_run_queue_after_decision(
+                    service,
+                    user_id,
+                    organization_id,
+                    run_id,
+                    fencing_token,
+                    tx_id,
+                    queue_follow_up,
+                )
+                .await;
+            }
+            Ok(json_response(200, response_body, false, Some(tx_id)))
+        }
+        ApprovalMutationOutcome::Replayed { status, body } => {
+            Ok(json_response(status, body, true, None))
+        }
     }
 }
 
@@ -576,16 +634,7 @@ pub async fn decide_approval(
     match decision {
         Decision::Approve => {
             let other_pending = if run_status == RunStatus::WaitingHuman.as_str() {
-                let other_pending_sql = format!(
-                    "SELECT CAST(_id AS VARCHAR) AS id FROM approvals \
-                     WHERE run_id = {} AND status = 'pending' AND _id <> {}",
-                    uuid_literal(approval.run_id),
-                    uuid_literal(approval_id)
-                );
-                client
-                    .query(&other_pending_sql, &[])
-                    .await
-                    .map_err(map_xtdb_error)?
+                fetch_other_pending_approval_ids(&client, approval.run_id, approval_id).await?
             } else {
                 Vec::new()
             };
@@ -688,57 +737,43 @@ pub async fn decide_approval(
             } else {
                 ("APPROVAL_NOT_PENDING", "approval is no longer pending")
             };
-            match execute_approval_mutation(
-                &service,
-                &client,
-                organization_id.as_uuid(),
+            let follow_up = new_token.map(|fencing_token| ApprovalQueueFollowUp::Resume {
+                run_id: approval.run_id,
+                fencing_token,
+            });
+            let outcome = execute_approval_mutation(ApprovalDecisionMutation {
+                service: &service,
+                client: &client,
+                organization_id: organization_id.as_uuid(),
                 actor_member_id,
                 approval_id,
-                idempotency_key.as_deref(),
-                &body,
-                &response_body,
+                idempotency_key: idempotency_key.as_deref(),
+                request_body: &body,
+                response_body: &response_body,
                 conflict_code,
                 conflict_message,
                 domain_sql,
-                events,
-                audits,
+                domain_events: events,
+                audit_events: audits,
+            })
+            .await?;
+            finish_approval_mutation(
+                &service,
+                identity.user_id,
+                organization_id,
+                outcome,
+                response_body,
+                follow_up,
             )
-            .await?
-            {
-                ApprovalMutationOutcome::Committed { tx_id } => {
-                    if let Some(new_token) = new_token {
-                        update_run_queue_after_resume(
-                            &service,
-                            identity.user_id,
-                            organization_id,
-                            approval.run_id,
-                            new_token,
-                            tx_id,
-                        )
-                        .await;
-                    }
-                    Ok(json_response(200, response_body, false, Some(tx_id)))
-                }
-                ApprovalMutationOutcome::Replayed { status, body } => {
-                    Ok(json_response(status, body, true, None))
-                }
-            }
+            .await
         }
         Decision::Reject => {
             if run_status == RunStatus::WaitingHuman.as_str() {
-                let pending_ids_sql = format!(
-                    "SELECT CAST(_id AS VARCHAR) AS id FROM approvals \
-                     WHERE run_id = {} AND status = 'pending' AND _id <> {}",
-                    uuid_literal(approval.run_id),
-                    uuid_literal(approval_id)
-                );
-                let pending_rows = client
-                    .query(&pending_ids_sql, &[])
-                    .await
-                    .map_err(map_xtdb_error)?;
-                let mut expired_ids = Vec::new();
-                for row in &pending_rows {
-                    expired_ids.push(parse_uuid_text(&row_text(row, "id")?, "approval id")?);
+                let pending_ids =
+                    fetch_other_pending_approval_ids(&client, approval.run_id, approval_id).await?;
+                let mut expired_ids = Vec::with_capacity(pending_ids.len());
+                for pending_id in &pending_ids {
+                    expired_ids.push(parse_uuid_text(pending_id, "approval id")?);
                 }
                 let new_token = run_token
                     .checked_add(1)
@@ -843,39 +878,34 @@ pub async fn decide_approval(
                         failed_payload,
                     ),
                 ];
-                match execute_approval_mutation(
-                    &service,
-                    &client,
-                    organization_id.as_uuid(),
+                let outcome = execute_approval_mutation(ApprovalDecisionMutation {
+                    service: &service,
+                    client: &client,
+                    organization_id: organization_id.as_uuid(),
                     actor_member_id,
                     approval_id,
-                    idempotency_key.as_deref(),
-                    &body,
-                    &response_body,
-                    "APPROVAL_DECISION_CONFLICT",
-                    "approval or run changed concurrently",
+                    idempotency_key: idempotency_key.as_deref(),
+                    request_body: &body,
+                    response_body: &response_body,
+                    conflict_code: "APPROVAL_DECISION_CONFLICT",
+                    conflict_message: "approval or run changed concurrently",
                     domain_sql,
-                    events,
-                    audits,
+                    domain_events: events,
+                    audit_events: audits,
+                })
+                .await?;
+                finish_approval_mutation(
+                    &service,
+                    identity.user_id,
+                    organization_id,
+                    outcome,
+                    response_body,
+                    Some(ApprovalQueueFollowUp::Failure {
+                        run_id: approval.run_id,
+                        fencing_token: new_token,
+                    }),
                 )
-                .await?
-                {
-                    ApprovalMutationOutcome::Committed { tx_id } => {
-                        update_run_queue_after_failure(
-                            &service,
-                            identity.user_id,
-                            organization_id,
-                            approval.run_id,
-                            new_token,
-                            tx_id,
-                        )
-                        .await;
-                        Ok(json_response(200, response_body, false, Some(tx_id)))
-                    }
-                    ApprovalMutationOutcome::Replayed { status, body } => {
-                        Ok(json_response(status, body, true, None))
-                    }
-                }
+                .await
             } else {
                 let domain_sql = format!(
                     "ASSERT EXISTS (SELECT 1 FROM approvals WHERE _id = {} AND run_id = {} AND status = 'pending'), 'approval not pending'; \
@@ -900,31 +930,64 @@ pub async fn decide_approval(
                     client_ip,
                     approval_payload,
                 )];
-                match execute_approval_mutation(
-                    &service,
-                    &client,
-                    organization_id.as_uuid(),
+                let outcome = execute_approval_mutation(ApprovalDecisionMutation {
+                    service: &service,
+                    client: &client,
+                    organization_id: organization_id.as_uuid(),
                     actor_member_id,
                     approval_id,
-                    idempotency_key.as_deref(),
-                    &body,
-                    &response_body,
-                    "APPROVAL_NOT_PENDING",
-                    "approval is no longer pending",
+                    idempotency_key: idempotency_key.as_deref(),
+                    request_body: &body,
+                    response_body: &response_body,
+                    conflict_code: "APPROVAL_NOT_PENDING",
+                    conflict_message: "approval is no longer pending",
                     domain_sql,
-                    events,
-                    audits,
+                    domain_events: events,
+                    audit_events: audits,
+                })
+                .await?;
+                finish_approval_mutation(
+                    &service,
+                    identity.user_id,
+                    organization_id,
+                    outcome,
+                    response_body,
+                    None,
                 )
-                .await?
-                {
-                    ApprovalMutationOutcome::Committed { tx_id } => {
-                        Ok(json_response(200, response_body, false, Some(tx_id)))
-                    }
-                    ApprovalMutationOutcome::Replayed { status, body } => {
-                        Ok(json_response(status, body, true, None))
-                    }
-                }
+                .await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decision, QueueFollowUp, parse_decision};
+
+    #[test]
+    fn resume_queue_sql_sets_ready_and_increments_resume_count() {
+        let sql = QueueFollowUp::Resume.update_sql();
+        assert!(sql.contains("status = 'ready'"));
+        assert!(sql.contains("resume_count = resume_count + 1"));
+        assert!(sql.contains("human_wait_expires_at = NULL"));
+        assert!(sql.contains("queue_version_tx_id = GREATEST(queue_version_tx_id, $3)"));
+        assert!(sql.contains("fencing_token <= $2"));
+    }
+
+    #[test]
+    fn failure_queue_sql_completes_without_incrementing_resume_count() {
+        let sql = QueueFollowUp::Failure.update_sql();
+        assert!(sql.contains("status = 'completed'"));
+        assert!(!sql.contains("resume_count"));
+        assert!(sql.contains("human_wait_expires_at = NULL"));
+        assert!(sql.contains("queue_version_tx_id = GREATEST(queue_version_tx_id, $3)"));
+        assert!(sql.contains("fencing_token <= $2"));
+    }
+
+    #[test]
+    fn parse_decision_accepts_approve_and_reject_aliases() {
+        assert!(matches!(parse_decision("Approve"), Ok(Decision::Approve)));
+        assert!(matches!(parse_decision("deny"), Ok(Decision::Reject)));
+        assert!(parse_decision("maybe").is_err());
     }
 }
