@@ -11,7 +11,8 @@ use std::fmt;
 use serde_json::json;
 use tokio_postgres::{Client, Row};
 use uuid::Uuid;
-use xfeat_xtdb::XtdbClient;
+use xfeat_core::leases::{CLAIM_TTL_SECONDS, RUN_LEASE_TTL_SECONDS};
+use xfeat_xtdb::{XtdbClient, sql_literal, uuid_literal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseOutcome {
@@ -121,14 +122,6 @@ impl From<tokio_postgres::Error> for ControlPlaneError {
     fn from(error: tokio_postgres::Error) -> Self {
         Self::Pg(error)
     }
-}
-
-fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn uuid_literal(value: Uuid) -> String {
-    format!("UUID '{value}'")
 }
 
 fn xtdb_error(committed: bool, error: impl fmt::Display) -> ControlPlaneError {
@@ -680,15 +673,17 @@ pub async fn claim_run(
     pg: &Client,
     request: &ClaimRunRequest,
 ) -> Result<ClaimedRun, ControlPlaneError> {
-    let phase1_sql = "WITH updated AS (\
+    let phase1_sql = format!(
+        "WITH updated AS (\
             UPDATE run_queue SET status = 'claiming', claiming_node_id = $2, \
-                claim_id = $3, claim_expires_at = now() + interval '15 seconds' \
+                claim_id = $3, claim_expires_at = now() + interval '{CLAIM_TTL_SECONDS} seconds' \
             WHERE organization_id = $1 AND run_id = $4 AND status = 'ready' \
             RETURNING fencing_token, attempt\
-        ) SELECT fencing_token, attempt FROM updated";
+        ) SELECT fencing_token, attempt FROM updated"
+    );
     let phase1_rows = pg
         .query(
-            phase1_sql,
+            &phase1_sql,
             &[
                 &request.organization_id,
                 &request.node_id,
@@ -748,7 +743,8 @@ pub async fn claim_run(
     );
     let tx_id = commit_xtdb(xtdb, request_id, batch_id, &body).await?;
 
-    let phase3_sql = "WITH finalized AS (\
+    let phase3_sql = format!(
+        "WITH finalized AS (\
             UPDATE run_queue SET status = 'leased', fencing_token = $5, \
                 queue_version_tx_id = GREATEST(queue_version_tx_id, $6), \
                 claiming_node_id = NULL, claim_id = NULL, claim_expires_at = NULL \
@@ -759,7 +755,7 @@ pub async fn claim_run(
         INSERT INTO run_leases (run_id, organization_id, node_id, selected_sandbox_runtime, \
             fencing_token, lease_expires_at, cancel_requested, heartbeat_at) \
         SELECT f.run_id, f.organization_id, $2, $7, f.fencing_token, \
-            now() + interval '25 seconds', false, now() \
+            now() + interval '{RUN_LEASE_TTL_SECONDS} seconds', false, now() \
         FROM finalized f \
         ON CONFLICT (run_id) DO UPDATE SET \
             node_id = EXCLUDED.node_id, \
@@ -768,10 +764,11 @@ pub async fn claim_run(
             lease_expires_at = EXCLUDED.lease_expires_at, \
             cancel_requested = false, \
             heartbeat_at = now() \
-        RETURNING run_id, fencing_token";
+        RETURNING run_id, fencing_token"
+    );
     let phase3_rows = pg
         .query(
-            phase3_sql,
+            &phase3_sql,
             &[
                 &request.organization_id,
                 &request.node_id,

@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -21,25 +21,25 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::{TenantPrincipal, TenantTx};
+use xfeat_proto::{
+    IDEMPOTENCY_KEY_HEADER, IDEMPOTENCY_REPLAYED_HEADER, MAX_REQUEST_BODY_BYTES,
+    X_ALLOW_STALE_READ_HEADER, X_MIN_TX_ID_HEADER, X_STALE_READ_HEADER, X_TX_ID_HEADER,
+    X_WATERMARK_TX_ID_HEADER,
+};
 
 use super::IamService;
 use crate::auth::crypto::{random_bytes, random_hex_token, sha256_hex};
 use crate::auth::{AuthError, AuthService, auth_router};
+pub(crate) use crate::auth_context::parse_organization_id;
 use crate::auth_context::{
     AuthContext, OrganizationRole, ProjectRole, list_user_organizations,
     resolve_project_organization, resolve_run_organization,
 };
 use crate::idempotency::{
     HttpReply, IdempotentOutcome, PendingTenantIdempotency, TenantIdempotencyStart,
-    begin_tenant_pg_idempotency, finish_tenant_pg_idempotency,
+    begin_tenant_pg_idempotency, finish_tenant_pg_idempotency, idempotency_key,
 };
 use crate::stale_read::{STALE_READ_TIMEOUT_HTTP_STATUS, StaleReadOutcome};
-
-const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
-const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
-const X_TX_ID_HEADER: &str = "X-Tx-Id";
-const X_MIN_TX_ID_HEADER: &str = "X-Min-Tx-Id";
-const X_ALLOW_STALE_READ_HEADER: &str = "X-Allow-Stale-Read";
 
 pub fn iam_router(service: IamService) -> Router {
     Router::new()
@@ -143,7 +143,7 @@ pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
     };
     if replayed {
         response.headers_mut().insert(
-            HeaderName::from_static("idempotency-replayed"),
+            IDEMPOTENCY_REPLAYED_HEADER,
             HeaderValue::from_static("true"),
         );
     }
@@ -153,21 +153,6 @@ pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
 pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
     serde_json::from_slice(bytes.as_ref())
         .map_err(|error| AuthError::validation(format!("invalid JSON request body: {error}")))
-}
-
-pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
-    let Some(value) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
-        return Ok(None);
-    };
-    let value = value
-        .to_str()
-        .map_err(|_| AuthError::validation("Idempotency-Key header is not valid ASCII"))?;
-    Ok(Some(value.to_string()))
-}
-
-pub(crate) fn parse_organization_id(uuid: Uuid) -> Result<OrganizationId, AuthError> {
-    OrganizationId::from_uuid(uuid)
-        .map_err(|error| AuthError::validation(format!("invalid organization_id: {error}")))
 }
 
 pub(crate) fn map_db_error(error: sqlx::Error) -> AuthError {
@@ -1153,35 +1138,19 @@ struct UpdateProfileRequest {
     email: Option<String>,
 }
 
-async fn resolve_profile_organization(
-    service: &IamService,
-    user_id: UserId,
-    requested: Option<Uuid>,
-) -> Result<OrganizationId, AuthError> {
-    if let Some(uuid) = requested {
-        return parse_organization_id(uuid);
-    }
-    let organizations = list_user_organizations(&service.pools, &service.signer, user_id).await?;
-    match organizations.as_slice() {
-        [only] => Ok(only.organization_id),
-        [] => Err(AuthError::forbidden(
-            "NOT_ORGANIZATION_MEMBER",
-            "the authenticated user has no organization memberships",
-        )),
-        _ => Err(AuthError::validation(
-            "organization_id is required when the user belongs to multiple organizations",
-        )),
-    }
-}
-
 async fn get_my_profile(
     State(service): State<IamService>,
     headers: HeaderMap,
     Query(query): Query<ProfileQuery>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organization_id =
-        resolve_profile_organization(&service, identity.user_id, query.organization_id).await?;
+    let organization_id = crate::auth_context::resolve_single_organization(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let mut tx = service
         .pools
         .begin_tenant_tx(
@@ -1224,8 +1193,9 @@ async fn update_my_profile(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: UpdateProfileRequest = parse_json(&body)?;
-    let organization_id = resolve_profile_organization(
-        &service,
+    let organization_id = crate::auth_context::resolve_single_organization(
+        &service.pools,
+        &service.signer,
         identity.user_id,
         query.organization_id.or(request.organization_id),
     )
@@ -1521,16 +1491,13 @@ async fn list_agent_grants(
     Query(query): Query<AgentGrantQuery>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organizations: Vec<OrganizationId> = if let Some(organization_uuid) = query.organization_id
-    {
-        vec![parse_organization_id(organization_uuid)?]
-    } else {
-        list_user_organizations(&service.pools, &service.signer, identity.user_id)
-            .await?
-            .into_iter()
-            .map(|entry| entry.organization_id)
-            .collect()
-    };
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let mut items = Vec::new();
     for organization_id in organizations {
         let mut tx = service
@@ -1850,7 +1817,7 @@ async fn resolve_middleware_organization(
 
 fn insert_watermark_tx_id_header(response: &mut Response, watermark_tx_id: i64) {
     response.headers_mut().insert(
-        HeaderName::from_static("x-watermark-tx-id"),
+        X_WATERMARK_TX_ID_HEADER,
         HeaderValue::from_str(&watermark_tx_id.to_string())
             .unwrap_or_else(|_| HeaderValue::from_static("0")),
     );
@@ -1910,10 +1877,9 @@ pub(crate) async fn min_tx_id_middleware(
         }
         StaleReadOutcome::StaleAllowed { watermark_tx_id } => {
             let mut response = next.run(request).await;
-            response.headers_mut().insert(
-                HeaderName::from_static("x-stale-read"),
-                HeaderValue::from_static("true"),
-            );
+            response
+                .headers_mut()
+                .insert(X_STALE_READ_HEADER, HeaderValue::from_static("true"));
             insert_watermark_tx_id_header(&mut response, watermark_tx_id);
             response
         }
@@ -1947,6 +1913,7 @@ pub const fn header_names() -> [&'static str; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderName;
 
     fn assert_auth_error<T>(result: Result<T, AuthError>, status: u16, code: &str, message: &str) {
         match result {
@@ -2255,6 +2222,19 @@ mod tests {
             }
             Ok(_) => panic!("non-integer header should be rejected"),
         }
+    }
+
+    #[test]
+    fn header_names_exposes_contract_names_in_order() {
+        assert_eq!(
+            header_names(),
+            [
+                "Idempotency-Key",
+                "X-Tx-Id",
+                "X-Min-Tx-Id",
+                "X-Allow-Stale-Read",
+            ]
+        );
     }
 
     #[test]

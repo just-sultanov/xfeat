@@ -29,7 +29,7 @@ use xfeat_server::{
 use xfeat_store::{S3Client, S3Config};
 use xfeat_xtdb::{
     KafkaClusterSettings, XtdbClient, XtdbClusterConfig, XtdbClusterConnection, XtdbTenantRouter,
-    organization_database_name,
+    organization_database_initialization_sql, organization_database_name,
 };
 
 type TestError = Box<dyn Error + Send + Sync>;
@@ -101,34 +101,6 @@ fn router_config(kafka_port: u16) -> TestResult<XtdbTenantRouter> {
         100,
     );
     XtdbTenantRouter::new(vec![config]).map_err(|error| test_error(error.to_string()))
-}
-
-fn schema_initialization_sql() -> Vec<String> {
-    vec![
-        "CREATE TABLE projects (_id, organization_id, owner_team_id, slug, display_name, \
-         status, require_attested_sandbox, sandbox_policy);"
-            .to_string(),
-        "CREATE TABLE tasks (_id, organization_id, project_id, parent_task_id, title, \
-         description, status, priority, assigned_agent_id, node_selector, \
-         retry_on_agent_error, created_by_organization_member_id, version);"
-            .to_string(),
-        "CREATE TABLE runs (_id, organization_id, project_id, task_id, agent_id, \
-         triggered_by_organization_member_id, assigned_node_id, selected_sandbox_runtime, \
-         effective_node_selector, execution_mode, source_erased, status, fencing_token, \
-         snapshot_system_time, snapshot_valid_time, context_manifest_id, \
-         pty_recording_s3_key, workspace_snapshot_s3_key, exit_code, error_summary);"
-            .to_string(),
-        "CREATE TABLE domain_events (_id, organization_id, entity_type, entity_id, \
-         event_type, actor_type, actor_id, payload, event_batch_id);"
-            .to_string(),
-        "CREATE TABLE context_manifests (_id, organization_id, run_id, \
-         agent_config_snapshot_s3_key, effective_sandbox_policy_s3_key, \
-         prompt_bundle_s3_key, skill_bundles_pinned);"
-            .to_string(),
-        "CREATE TABLE audit_events (_id, organization_id, actor_type, actor_id, action, \
-         resource_type, resource_id, decision, client_ip_hmac, metadata);"
-            .to_string(),
-    ]
 }
 
 async fn connect_owner() -> TestResult<PgPool> {
@@ -209,7 +181,7 @@ async fn provision_organization_database(
         .provision_organization_database(
             organization_id,
             "xf18-shared",
-            &schema_initialization_sql(),
+            &organization_database_initialization_sql(),
         )
         .await
         .map_err(|error| test_error(format!("XTDB provisioning failed: {error}")))?;

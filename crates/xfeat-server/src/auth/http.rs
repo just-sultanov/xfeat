@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+use xfeat_proto::IDEMPOTENCY_REPLAYED_HEADER;
 
 use super::error::AuthError;
 use super::local::DeviceTokenView;
@@ -26,7 +27,7 @@ use super::service::{
 use super::session::{clear_cookie, format_csrf_cookie, format_session_cookie};
 use crate::idempotency::HttpReply;
 
-pub const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
+pub use xfeat_proto::MAX_REQUEST_BODY_BYTES;
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
@@ -365,7 +366,7 @@ async fn local_accept_invitation(
     payload: Result<Json<LocalAcceptInvitationRequest>, JsonRejection>,
 ) -> Result<Response, AuthError> {
     let Json(payload) = payload.map_err(reject_json)?;
-    let idempotency_key = crate::iam::http::idempotency_key(&headers)?;
+    let idempotency_key = crate::idempotency::idempotency_key(&headers)?;
     let outcome = service
         .local_accept_invitation(
             &peer_ip(peer),
@@ -385,7 +386,7 @@ async fn local_accept_invitation(
 fn replayed_response(reply: HttpReply) -> Response {
     let mut response = (status_code(reply.status), Json(reply.body)).into_response();
     response.headers_mut().insert(
-        HeaderName::from_static("idempotency-replayed"),
+        IDEMPOTENCY_REPLAYED_HEADER,
         HeaderValue::from_static("true"),
     );
     no_store(&mut response);

@@ -10,7 +10,7 @@ pub mod runs;
 use std::net::SocketAddr;
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -23,9 +23,11 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::{TenantPrincipal, TenantTx};
+use xfeat_proto::{IDEMPOTENCY_REPLAYED_HEADER, MAX_REQUEST_BODY_BYTES, X_TX_ID_HEADER};
 use xfeat_xtdb::{AuditEventInput, DomainEventInput, XtdbClient, XtdbError, XtdbTenantRouter};
 
 use crate::auth::AuthError;
+use crate::auth::crypto::hex_lower;
 use crate::auth_context::{AuthContext, list_user_organizations};
 use crate::iam::IamService;
 use crate::iam::http::{
@@ -38,13 +40,13 @@ use crate::idempotency::{
 };
 
 pub(super) use crate::iam::http::{
-    begin_tenant_mutation as begin_tenant_pg_mutation, idempotency_key as idempotency_key_header,
-    map_db_error as map_sql_error, parse_json as parse_json_body,
-    parse_organization_id as parse_organization_uuid,
+    begin_tenant_mutation as begin_tenant_pg_mutation, map_db_error as map_sql_error,
+    parse_json as parse_json_body, parse_organization_id as parse_organization_uuid,
 };
-pub(super) use crate::idempotency::finish_tenant_pg_idempotency as finish_tenant_pg_mutation;
-
-const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
+pub(super) use crate::idempotency::{
+    finish_tenant_pg_idempotency as finish_tenant_pg_mutation,
+    idempotency_key as idempotency_key_header,
+};
 
 pub fn domain_router(service: IamService) -> Router {
     Router::new()
@@ -193,29 +195,7 @@ pub(super) fn validate_display_name(value: &str) -> Result<String, AuthError> {
     Ok(value.to_string())
 }
 
-pub(super) fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-pub(super) fn uuid_literal(value: Uuid) -> String {
-    format!("UUID '{value}'")
-}
-
-pub(super) fn optional_uuid_literal(value: Option<Uuid>) -> String {
-    value
-        .map(uuid_literal)
-        .unwrap_or_else(|| "NULL".to_string())
-}
-
-pub(super) fn hex_encode(bytes: &[u8]) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        output.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        output.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
-    }
-    output
-}
+pub(super) use xfeat_xtdb::{optional_uuid_literal, sql_literal, uuid_literal};
 
 pub(super) fn audit_ip_hmac(service: &IamService, peer: &SocketAddr) -> String {
     let ip = peer.ip().to_string();
@@ -224,7 +204,7 @@ pub(super) fn audit_ip_hmac(service: &IamService, peer: &SocketAddr) -> String {
         return "hmac-sha256:invalid-key".to_string();
     };
     mac.update(ip.as_bytes());
-    format!("hmac-sha256:{}", hex_encode(&mac.finalize().into_bytes()))
+    format!("hmac-sha256:{}", hex_lower(&mac.finalize().into_bytes()))
 }
 
 pub(super) fn map_xtdb_error(error: XtdbError) -> AuthError {
@@ -322,20 +302,13 @@ pub(super) async fn resolve_single_organization(
     user_id: UserId,
     requested: Option<Uuid>,
 ) -> Result<OrganizationId, AuthError> {
-    if let Some(uuid) = requested {
-        return parse_organization_uuid(uuid);
-    }
-    let organizations = list_user_organizations(&service.pools, &service.signer, user_id).await?;
-    match organizations.as_slice() {
-        [only] => Ok(only.organization_id),
-        [] => Err(AuthError::forbidden(
-            "NOT_ORGANIZATION_MEMBER",
-            "the authenticated user has no organization memberships",
-        )),
-        _ => Err(AuthError::validation(
-            "organization_id is required when the user belongs to multiple organizations",
-        )),
-    }
+    crate::auth_context::resolve_single_organization(
+        &service.pools,
+        &service.signer,
+        user_id,
+        requested,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -419,7 +392,7 @@ pub(super) async fn find_record_organization_in_table(
 
 fn mark_idempotency_replayed(response: &mut Response) {
     response.headers_mut().insert(
-        HeaderName::from_static("idempotency-replayed"),
+        IDEMPOTENCY_REPLAYED_HEADER,
         HeaderValue::from_static("true"),
     );
 }
@@ -446,9 +419,7 @@ pub(super) fn json_response(
     if let Some(tx_id) = tx_id
         && let Ok(value) = HeaderValue::from_str(&tx_id.to_string())
     {
-        response
-            .headers_mut()
-            .insert(HeaderName::from_static("x-tx-id"), value);
+        response.headers_mut().insert(X_TX_ID_HEADER, value);
     }
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -738,17 +709,4 @@ pub(super) async fn begin_bootstrap_idempotency_for_tx(
         DEFAULT_IDEMPOTENCY_TTL,
     )
     .await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_encode_formats_lowercase_two_digit_bytes() {
-        assert_eq!(hex_encode(&[]), "");
-        assert_eq!(hex_encode(&[0x00]), "00");
-        assert_eq!(hex_encode(&[0x0f, 0xa5, 0xff]), "0fa5ff");
-        assert_eq!(hex_encode(b"abc"), "616263");
-    }
 }

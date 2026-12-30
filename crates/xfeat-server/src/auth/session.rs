@@ -15,7 +15,7 @@ use super::crypto::{
 };
 use super::error::AuthError;
 
-pub const CSRF_TOKEN_HEADER: &str = "X-CSRF-Token";
+pub use xfeat_proto::CSRF_TOKEN_HEADER;
 
 #[derive(Clone, Debug)]
 pub struct SessionMaterial {

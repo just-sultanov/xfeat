@@ -10,12 +10,11 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use xfeat_core::{
-    NodeSelector, OrganizationId, RunStatus, SandboxPolicy, merge_effective_node_selector,
-};
+use xfeat_core::{NodeSelector, RunStatus, SandboxPolicy, merge_effective_node_selector};
 use xfeat_pg::TenantPrincipal;
+use xfeat_proto::X_TX_ID_HEADER;
 
-use super::agents_tasks::{fetch_agent, fetch_task, require_can_write_project};
+use super::agents_tasks::{fetch_agent, fetch_task};
 use super::projects::fetch_project;
 use super::{
     DomainMutation, RecordTable, audit_ip_hmac, execute_domain_mutation_http,
@@ -27,7 +26,6 @@ use super::{
     sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
-use crate::auth_context::list_user_organizations;
 use crate::iam::IamService;
 
 #[derive(Debug, Clone, Serialize)]
@@ -207,7 +205,7 @@ pub(super) async fn create_task_run(
     let Some(task) = fetch_task(&client, task_id).await? else {
         return Err(AuthError::not_found("task not found"));
     };
-    require_can_write_project(&ctx, task.project_id)?;
+    ctx.require_can_write_project(task.project_id)?;
     if matches!(task.status.as_str(), "done" | "cancelled") {
         return Err(AuthError::new(
             422,
@@ -470,15 +468,13 @@ pub(super) async fn list_runs(
         }
         return Ok((StatusCode::OK, Json(RunListResponse { items })).into_response());
     }
-    let organizations: Vec<OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_organization_uuid(uuid)?]
-    } else {
-        list_user_organizations(&service.pools, &service.signer, identity.user_id)
-            .await?
-            .into_iter()
-            .map(|entry| entry.organization_id)
-            .collect()
-    };
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let explicit_organization = query.organization_id.is_some();
     for organization_id in organizations {
         let ctx = match load_context_snapshot(&service, identity.user_id, organization_id).await {
@@ -539,7 +535,7 @@ pub(super) async fn cancel_run(
     let Some(current) = fetch_run(&client, run_id).await? else {
         return Err(AuthError::not_found("run not found"));
     };
-    require_can_write_project(&ctx, current.project_id)?;
+    ctx.require_can_write_project(current.project_id)?;
     let current_status = RunStatus::parse(&current.status).map_err(|error| {
         AuthError::internal(format!("stored run status invalid: {}", error.message()))
     })?;
@@ -645,7 +641,7 @@ pub(super) async fn cancel_run(
     .await?;
     if let Some(tx_id) = response
         .headers()
-        .get("x-tx-id")
+        .get(X_TX_ID_HEADER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<i64>().ok())
         && let Ok(mut tx) = service
@@ -1028,15 +1024,13 @@ pub(super) async fn list_audit_events(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
-    let organizations: Vec<OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_organization_uuid(uuid)?]
-    } else {
-        list_user_organizations(&service.pools, &service.signer, identity.user_id)
-            .await?
-            .into_iter()
-            .map(|entry| entry.organization_id)
-            .collect()
-    };
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let mut items = Vec::new();
     let mut saw_requested = query.organization_id.is_none();
     for organization_id in organizations {

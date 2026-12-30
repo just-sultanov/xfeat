@@ -27,6 +27,8 @@ use uuid::Uuid;
 use xfeat_store::{S3Client, S3Error};
 use xfeat_xtdb::{XtdbError, XtdbTenantRouter};
 
+use crate::auth::crypto::{hex_lower as hex_encode, sha256_hex};
+
 pub const AUDIT_WORM_BUCKET: &str = "xfeat-audit-worm";
 pub const WORM_AUDIT_EXPORT_INTERVAL: Duration = Duration::from_secs(300);
 pub const AUDIT_SEGMENT_MAX_EVENTS: usize = 1000;
@@ -293,18 +295,6 @@ pub fn audit_manifest_key(organization_id: Uuid, from_seq: i64, to_seq: i64) -> 
     )
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX_DIGITS: [char; 16] = [
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-    ];
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX_DIGITS[usize::from(byte >> 4)]);
-        output.push(HEX_DIGITS[usize::from(byte & 0x0f)]);
-    }
-    output
-}
-
 fn decode_hex(value: &str) -> Result<Vec<u8>, AuditError> {
     if !value.len().is_multiple_of(2) {
         return Err(AuditError::Signature(
@@ -333,12 +323,6 @@ fn hex_nibble(byte: u8) -> Result<u8, AuditError> {
             byte as char
         ))),
     }
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex_encode(&hasher.finalize())
 }
 
 fn compute_event_hash(prev_hash: &str, event: &AuditChainEvent) -> Result<String, AuditError> {

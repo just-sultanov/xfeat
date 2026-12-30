@@ -12,7 +12,6 @@ use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
 };
-use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -302,17 +301,7 @@ impl NodeCertAuthority {
 
 /// Encodes the SHA-256 digest of `bytes` as a 64-character lowercase hex string.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-    let digest = Sha256::digest(bytes);
-    let mut output = String::with_capacity(digest.len() * 2);
-    // Push hex digits directly instead of discarding the infallible `write!`
-    // result from `std::fmt::Write`.
-    for byte in digest {
-        output.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
-        output.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
-    }
-    output
+    crate::auth::crypto::sha256_hex(bytes)
 }
 
 /// Parsed peer certificate identity extracted from a validated node leaf.

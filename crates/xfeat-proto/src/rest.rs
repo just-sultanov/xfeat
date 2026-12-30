@@ -15,9 +15,11 @@ pub const REST_API_PREFIX: &str = "/v1";
 pub const WS_PATH: &str = "/v1/ws";
 
 pub const IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
+pub const IDEMPOTENCY_REPLAYED_HEADER: &str = "Idempotency-Replayed";
 pub const X_TX_ID_HEADER: &str = "X-Tx-Id";
 pub const X_MIN_TX_ID_HEADER: &str = "X-Min-Tx-Id";
 pub const X_STALE_READ_HEADER: &str = "X-Stale-Read";
+pub const X_WATERMARK_TX_ID_HEADER: &str = "X-Watermark-Tx-Id";
 pub const X_ALLOW_STALE_READ_HEADER: &str = "X-Allow-Stale-Read";
 pub const CSRF_TOKEN_HEADER: &str = "X-CSRF-Token";
 
@@ -185,6 +187,23 @@ mod tests {
         });
         let parsed: Result<CreateTaskRequest, _> = serde_json::from_value(request);
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn rest_wire_constants_match_contract() {
+        assert_eq!(REST_API_PREFIX, "/v1");
+        assert_eq!(WS_PATH, "/v1/ws");
+        assert_eq!(IDEMPOTENCY_KEY_HEADER, "Idempotency-Key");
+        assert_eq!(IDEMPOTENCY_REPLAYED_HEADER, "Idempotency-Replayed");
+        assert_eq!(X_TX_ID_HEADER, "X-Tx-Id");
+        assert_eq!(X_MIN_TX_ID_HEADER, "X-Min-Tx-Id");
+        assert_eq!(X_STALE_READ_HEADER, "X-Stale-Read");
+        assert_eq!(X_WATERMARK_TX_ID_HEADER, "X-Watermark-Tx-Id");
+        assert_eq!(X_ALLOW_STALE_READ_HEADER, "X-Allow-Stale-Read");
+        assert_eq!(CSRF_TOKEN_HEADER, "X-CSRF-Token");
+        assert_eq!(MAX_REQUEST_BODY_BYTES, 1_048_576);
+        assert_eq!(DEFAULT_PAGE_SIZE, 50);
+        assert_eq!(MAX_PAGE_SIZE, 100);
     }
 
     #[test]

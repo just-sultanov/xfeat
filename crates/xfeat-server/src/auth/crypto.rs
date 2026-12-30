@@ -157,6 +157,26 @@ mod tests {
     }
 
     #[test]
+    fn hex_lower_formats_lowercase_two_digit_bytes() {
+        assert_eq!(hex_lower(&[]), "");
+        assert_eq!(hex_lower(&[0x00]), "00");
+        assert_eq!(hex_lower(&[0x0f, 0xa5, 0xff]), "0fa5ff");
+        assert_eq!(hex_lower(b"abc"), "616263");
+    }
+
+    #[test]
+    fn sha256_hex_matches_known_answers() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn pkce_challenge_is_s256_base64url() -> Result<(), AuthError> {
         let verifier = random_token()?;
         assert_eq!(verifier.len(), 43);

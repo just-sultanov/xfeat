@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::Row as _;
 use tokio::net::TcpListener;
@@ -27,6 +27,7 @@ use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 use tower::{Layer, Service};
 use uuid::Uuid;
+use xfeat_core::leases::{CLAIM_TTL_SECONDS, RUN_LEASE_TTL_SECONDS};
 use xfeat_core::{
     AgentRuntimeKind, IsolationTier, OrganizationId, OrganizationMemberId, RunId, RunStatus,
     SandboxAttestationStatus, SandboxPolicy, SandboxRuntime, WorkerNodeScope,
@@ -42,10 +43,11 @@ use xfeat_proto::worker_v1::{
     StreamRunIoResponse,
     worker_service_server::{WorkerService, WorkerServiceServer},
 };
-use xfeat_store::{BlobStoreContext, S3BlobStore};
+use xfeat_store::{BlobStoreContext, S3BlobStore, organization_blob_key};
 use xfeat_xtdb::{
     AuditEventInput, DomainEventInput, RunTransitionRequest, XtdbClient, XtdbError,
-    XtdbTenantRouter, execute_domain_operation, record_run_transition,
+    XtdbTenantRouter, execute_domain_operation, format_xtdb_timestamp, record_run_transition,
+    sql_literal, uuid_literal as uuid_sql_literal,
 };
 
 use super::ca::{
@@ -525,14 +527,6 @@ fn grpc_error_from_xtdb(error: XtdbError) -> Status {
     }
 }
 
-fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn uuid_sql_literal(value: Uuid) -> String {
-    format!("UUID '{value}'")
-}
-
 fn proto_timestamp(value: DateTime<Utc>) -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: value.timestamp(),
@@ -553,10 +547,6 @@ fn parse_xtdb_timestamp(text: &str) -> Result<DateTime<Utc>, Status> {
     DateTime::parse_from_rfc3339(&spaced)
         .map(|value| value.with_timezone(&Utc))
         .map_err(|error| Status::internal(format!("invalid XTDB timestamp '{text}': {error}")))
-}
-
-fn format_xtdb_timestamp(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
 fn scope_from_proto(value: i32) -> Result<WorkerNodeScope, Status> {
@@ -1543,7 +1533,7 @@ impl WorkerGrpcService {
             return Ok(None);
         };
         let claim_id = Uuid::now_v7();
-        let row = sqlx::query(
+        let claim_sql = format!(
             "WITH active_cnt AS ( \
                  SELECT ( \
                      (SELECT count(*)::int FROM run_leases \
@@ -1605,7 +1595,7 @@ impl WorkerGrpcService {
              ) \
              UPDATE run_queue q \
              SET status = 'claiming', claiming_node_id = $2, claim_id = $3, \
-                 claim_expires_at = now() + interval '15 seconds' \
+                 claim_expires_at = now() + interval '{CLAIM_TTL_SECONDS} seconds' \
              FROM next_run nr \
              WHERE q.run_id = nr.run_id AND q.organization_id = nr.organization_id \
              RETURNING q.run_id, q.organization_id, q.project_id, q.task_id, q.agent_id, \
@@ -1613,13 +1603,14 @@ impl WorkerGrpcService {
                        q.fencing_token, q.required_isolation_tier, q.require_attested_sandbox, \
                        q.allowed_sandbox_runtimes, q.agent_runtime_kind, q.required_labels, \
                        q.priority",
-        )
-        .bind(node.organization_id)
-        .bind(node.node_id)
-        .bind(claim_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|error| Status::unavailable(error.to_string()))?;
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(claim_sql))
+            .bind(node.organization_id)
+            .bind(node.node_id)
+            .bind(claim_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
         let Some(row) = row else {
             let _ = tx.rollback().await;
             return Ok(None);
@@ -1764,7 +1755,7 @@ impl WorkerGrpcService {
         };
 
         let mut lease_tx = self.begin_run_worker_tx(organization_id).await?;
-        let lease_row: Option<(DateTime<Utc>,)> = sqlx::query_as(
+        let run_lease_sql = format!(
             "WITH finalized AS ( \
                  UPDATE run_queue \
                  SET status = 'leased', fencing_token = $5, \
@@ -1778,7 +1769,7 @@ impl WorkerGrpcService {
              (run_id, organization_id, node_id, selected_sandbox_runtime, fencing_token, \
               lease_expires_at, cancel_requested, heartbeat_at) \
              SELECT f.run_id, f.organization_id, $4, $7, f.fencing_token, \
-                    now() + interval '25 seconds', false, now() \
+                    now() + interval '{RUN_LEASE_TTL_SECONDS} seconds', false, now() \
              FROM finalized f \
              ON CONFLICT (run_id) DO UPDATE \
              SET node_id = EXCLUDED.node_id, \
@@ -1788,17 +1779,19 @@ impl WorkerGrpcService {
                  cancel_requested = false, \
                  heartbeat_at = now() \
              RETURNING lease_expires_at",
-        )
-        .bind(node.organization_id)
-        .bind(candidate.run_id)
-        .bind(candidate.claim_id)
-        .bind(node.node_id)
-        .bind(candidate.next_fencing_token)
-        .bind(xtdb_tx_id)
-        .bind(&candidate.selected_sandbox_runtime)
-        .fetch_optional(&mut *lease_tx)
-        .await
-        .map_err(|error| Status::unavailable(error.to_string()))?;
+        );
+        let lease_row: Option<(DateTime<Utc>,)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(run_lease_sql))
+                .bind(node.organization_id)
+                .bind(candidate.run_id)
+                .bind(candidate.claim_id)
+                .bind(node.node_id)
+                .bind(candidate.next_fencing_token)
+                .bind(xtdb_tx_id)
+                .bind(&candidate.selected_sandbox_runtime)
+                .fetch_optional(&mut *lease_tx)
+                .await
+                .map_err(|error| Status::unavailable(error.to_string()))?;
         let Some((lease_expires_at,)) = lease_row else {
             let _ = lease_tx.rollback().await;
             return Ok(None);
@@ -2952,7 +2945,7 @@ impl WorkerGrpcService {
                 + chrono::Duration::seconds(
                     i64::try_from(human_wait_timeout_sec).unwrap_or(i64::MAX),
                 );
-            let deadline_text = deadline.to_rfc3339_opts(SecondsFormat::Micros, true);
+            let deadline_text = format_xtdb_timestamp(deadline);
             domain_sql.push_str(&format!(
                 "UPDATE approvals SET expires_at = TIMESTAMP {} \
                  WHERE run_id = {} AND status = 'pending'; ",
@@ -3402,19 +3395,20 @@ impl WorkerGrpcService {
             authorize_run_request(self, node, &request.run_id, request.fencing_token).await?;
         let organization_id = node_organization_id(node)?;
         let mut tx = self.begin_run_worker_tx(organization_id).await?;
-        let row: Option<(DateTime<Utc>, bool)> = sqlx::query_as(
+        let heartbeat_sql = format!(
             "UPDATE run_leases \
-             SET lease_expires_at = now() + interval '25 seconds', heartbeat_at = now() \
+             SET lease_expires_at = now() + interval '{RUN_LEASE_TTL_SECONDS} seconds', heartbeat_at = now() \
              WHERE organization_id = $1 AND run_id = $2 AND node_id = $3 \
                AND lease_expires_at > now() \
-             RETURNING lease_expires_at, cancel_requested",
-        )
-        .bind(node.organization_id)
-        .bind(run_id)
-        .bind(node.node_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|error| Status::unavailable(error.to_string()))?;
+             RETURNING lease_expires_at, cancel_requested"
+        );
+        let row: Option<(DateTime<Utc>, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(heartbeat_sql))
+            .bind(node.organization_id)
+            .bind(run_id)
+            .bind(node.node_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
         let Some((lease_expires_at, cancel_requested)) = row else {
             let _ = tx.rollback().await;
             return Err(Status::failed_precondition(
@@ -3636,10 +3630,9 @@ impl WorkerGrpcService {
             .blob_store
             .as_ref()
             .ok_or_else(|| Status::unavailable("blob store is not configured"))?;
-        let staging_object_key = format!(
-            "organizations/{}/staging/{run_id}/{upload_id}",
-            node.organization_id
-        );
+        let staging_suffix = format!("staging/{run_id}/{upload_id}");
+        let staging_object_key = organization_blob_key(node.organization_id, &staging_suffix)
+            .map_err(|error| Status::internal(format!("invalid staging object key: {error}")))?;
         {
             let uploads = self
                 .artifact_uploads
