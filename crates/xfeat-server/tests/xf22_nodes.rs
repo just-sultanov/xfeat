@@ -7,24 +7,26 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod common;
+
 use std::collections::HashMap;
-use std::error::Error;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use rcgen::{CertificateParams, KeyPair};
+use common::auth::{create_local_user, local_auth_config};
+use common::http::{ApiSession, build_router, rest_json, session_headers};
+use common::mock_s3::spawn_mock_s3;
+use common::nodes::{
+    SeededNode, create_join_token, generate_csr, mtls_channel, public_tls_channel,
+};
+use common::postgres::{connect_owner, connect_pools, connect_superuser, reset_database, signer};
+use common::{TestResult, required_env, sql_literal, test_error};
 use reqwest::StatusCode;
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, OrganizationMemberId, RunId};
-use xfeat_pg::{PgPools, PgPoolsConfig, TenantSigner};
 use xfeat_proto::worker_v1::{
     self, ClaimRunRequest, CommitUsageRequest, EnrollNodeRequest, ExtendLeaseRequest,
     HeartbeatNodeRequest, PrepareRunContextRequest, RegisterWorkspaceBaseBundleRequest,
@@ -35,333 +37,14 @@ use xfeat_server::auth::password::PasswordHasher;
 use xfeat_server::run_jwt::{RunScopedJwtClaims, RunScopedJwtKeyRing};
 use xfeat_server::worker::ca::NodeCertAuthority;
 use xfeat_server::worker::grpc::{EnrollRateLimiter, WorkerGrpcService, spawn_worker_grpc_server};
-use xfeat_server::{
-    AuthMode, AuthService, AuthServiceConfig, BootstrapPolicy, IamService, RateLimitPolicy,
-    SessionConfig, spawn_api_server,
-};
+use xfeat_server::{AuthService, BootstrapPolicy, IamService, spawn_api_server};
 use xfeat_store::{S3BlobStore, S3Client, S3Config};
-use xfeat_xtdb::{
-    LocalClusterSettings, XtdbClient, XtdbClusterConfig, XtdbClusterConnection, XtdbClusterRow,
-    XtdbTenantRouter,
-};
-
-type TestError = Box<dyn Error + Send + Sync>;
-type TestResult<T = ()> = Result<T, TestError>;
+use xfeat_xtdb::XtdbClient;
 
 const KEY_ID: &str = "xf22-k1";
 const KEY: [u8; 32] = [0x66; 32];
 const JWT_SEED: [u8; 32] = [0x22; 32];
-const SESSION_COOKIE: &str = "xfeat_bff_session";
-const CSRF_COOKIE: &str = "xfeat_csrf";
-const PUBLIC_ORIGIN: &str = "https://app.example";
 const PASSWORD: &str = "correct horse battery staple";
-
-fn test_error(message: impl Into<String>) -> TestError {
-    Box::new(std::io::Error::other(message.into()))
-}
-
-fn required_env(name: &str) -> TestResult<String> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
-}
-
-async fn connect_owner() -> TestResult<PgPool> {
-    let owner = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF22_OWNER_URL")?)
-        .await?;
-    xfeat_pg::MIGRATOR
-        .run(&owner)
-        .await
-        .map_err(|error| test_error(format!("migration failed: {error}")))?;
-    Ok(owner)
-}
-
-async fn connect_superuser() -> TestResult<PgPool> {
-    Ok(PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF22_SUPERUSER_URL")?)
-        .await?)
-}
-
-async fn connect_pools() -> TestResult<Arc<PgPools>> {
-    let pools = PgPools::connect(
-        &PgPoolsConfig::new(
-            required_env("XFEAT_XF22_APP_URL")?,
-            required_env("XFEAT_XF22_PROJECTOR_URL")?,
-            required_env("XFEAT_XF22_ADMIN_URL")?,
-        )
-        .with_max_connections(16),
-    )
-    .await
-    .map_err(|error| test_error(error.to_string()))?;
-    Ok(Arc::new(pools))
-}
-
-async fn reset_database(owner: &PgPool) -> TestResult {
-    sqlx::query(
-        "TRUNCATE TABLE users, organizations, bff_sessions, local_bootstrap_tokens, \
-         local_user_credentials, user_device_tokens, user_organization_lookup, \
-         invitation_token_lookup, node_join_token_lookup, webhook_inbound_lookup, \
-         bootstrap_idempotency_keys, leader_leases, tenant_context_keyring, xtdb_clusters CASCADE",
-    )
-    .execute(owner)
-    .await?;
-    sqlx::query("UPDATE tenant_context_keyring SET is_active = false WHERE key_id <> $1")
-        .bind(KEY_ID)
-        .execute(owner)
-        .await?;
-    sqlx::query(
-        "INSERT INTO tenant_context_keyring (key_id, key_material, is_active) \
-         VALUES ($1, $2, true) \
-         ON CONFLICT (key_id) DO UPDATE SET key_material = EXCLUDED.key_material, is_active = true",
-    )
-    .bind(KEY_ID)
-    .bind(KEY.as_slice())
-    .execute(owner)
-    .await?;
-    Ok(())
-}
-
-fn signer() -> Arc<TenantSigner> {
-    Arc::new(TenantSigner::new(KEY_ID, KEY))
-}
-
-fn local_auth_config() -> AuthServiceConfig {
-    AuthServiceConfig {
-        mode: AuthMode::Local,
-        session: SessionConfig {
-            cookie_name: SESSION_COOKIE.to_string(),
-            csrf_cookie_name: CSRF_COOKIE.to_string(),
-            secure: true,
-            public_origin: PUBLIC_ORIGIN.to_string(),
-            ttl: Duration::from_secs(3600),
-        },
-        oidc: None,
-        rate_limit: RateLimitPolicy {
-            ip_max_attempts: 100_000,
-            ip_window: Duration::from_secs(60),
-            login_free_attempts: 100_000,
-            login_base_backoff: Duration::from_millis(10),
-            login_max_backoff: Duration::from_millis(20),
-            entry_ttl: Duration::from_secs(3600),
-        },
-        argon2_pool_size: 2,
-        refresh_token_kek: [0x44; 32],
-        ws_ticket_ttl: Duration::from_secs(30),
-        oidc_pending_ttl: Duration::from_secs(300),
-    }
-}
-
-async fn create_local_user(owner: &PgPool, login: &str, password_hash: &str) -> TestResult<Uuid> {
-    let user_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO users (id, oidc_issuer, oidc_subject, is_disabled) \
-         VALUES ($1, 'local', $2, false)",
-    )
-    .bind(user_id)
-    .bind(login)
-    .execute(owner)
-    .await?;
-    sqlx::query("INSERT INTO local_user_credentials (user_id, password_hash) VALUES ($1, $2)")
-        .bind(user_id)
-        .bind(password_hash)
-        .execute(owner)
-        .await?;
-    Ok(user_id)
-}
-
-struct ApiSession {
-    cookie: String,
-    csrf: String,
-}
-
-fn session_headers(session: &ApiSession) -> HashMap<String, String> {
-    HashMap::from([
-        (
-            "cookie".to_string(),
-            format!("{SESSION_COOKIE}={}", session.cookie),
-        ),
-        ("x-csrf-token".to_string(), session.csrf.clone()),
-        ("origin".to_string(), PUBLIC_ORIGIN.to_string()),
-    ])
-}
-
-async fn rest_json(
-    client: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    headers: &HashMap<String, String>,
-    body: Option<&Value>,
-) -> TestResult<(StatusCode, Value)> {
-    let mut request = client.request(method, url);
-    for (name, value) in headers {
-        request = request.header(name, value);
-    }
-    if let Some(body) = body {
-        request = request.json(body);
-    }
-    let response = request.send().await?;
-    let status = response.status();
-    let text = response.text().await?;
-    let value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    Ok((status, value))
-}
-
-async fn spawn_mock_s3() -> TestResult<SocketAddr> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                continue;
-            };
-            tokio::spawn(async move {
-                let mut request = Vec::new();
-                let mut chunk = [0_u8; 2048];
-                let mut header_end = None;
-                while header_end.is_none() {
-                    let Ok(read) = stream.read(&mut chunk).await else {
-                        return;
-                    };
-                    if read == 0 {
-                        return;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                    header_end = request
-                        .windows(4)
-                        .position(|window| window == b"\r\n\r\n")
-                        .map(|position| position + 4);
-                }
-                let Some(header_end) = header_end else {
-                    return;
-                };
-                let header_text = String::from_utf8_lossy(&request[..header_end]);
-                let content_length = header_text
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                while request.len() < header_end + content_length {
-                    let Ok(read) = stream.read(&mut chunk).await else {
-                        return;
-                    };
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                }
-                let _ = stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                    .await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    Ok(address)
-}
-
-async fn build_router(pools: &PgPools, port: u16) -> TestResult<Arc<XtdbTenantRouter>> {
-    let row: (String, String, String, Option<i32>, bool) = sqlx::query_as(
-        "SELECT id, isolation_mode, log_backend, max_databases, is_active \
-         FROM xtdb_clusters WHERE id = 'xf22-local-shared'",
-    )
-    .fetch_one(pools.admin())
-    .await?;
-    let cluster_row = XtdbClusterRow {
-        id: row.0,
-        isolation_mode: row.1,
-        log_backend: row.2,
-        pgwire_dsn_secret_name: "xf22-dsn".to_string(),
-        max_databases: row.3.and_then(|value| usize::try_from(value).ok()),
-        is_active: row.4,
-    };
-    let config = XtdbClusterConfig::from_cluster_row(
-        &cluster_row,
-        XtdbClusterConnection::new("127.0.0.1", port, "xtdb"),
-        None,
-        Some(LocalClusterSettings {
-            root_path: "/var/lib/xtdb".to_string(),
-        }),
-    )
-    .map_err(|error| test_error(error.to_string()))?;
-    let router =
-        XtdbTenantRouter::new(vec![config]).map_err(|error| test_error(error.to_string()))?;
-    Ok(Arc::new(router))
-}
-
-struct SeededNode {
-    node_id: Uuid,
-    cert_pem: String,
-    key_pem: String,
-}
-
-fn generate_csr() -> TestResult<(KeyPair, String)> {
-    let key = KeyPair::generate()?;
-    let parameters = CertificateParams::new(Vec::new())?;
-    let csr = parameters.serialize_request(&key)?.pem()?;
-    Ok((key, csr))
-}
-
-async fn public_tls_channel(port: u16, ca_pem: &str) -> TestResult<Channel> {
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(ca_pem))
-        .domain_name("localhost");
-    let endpoint = Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
-        .map_err(|error| test_error(error.to_string()))?
-        .tls_config(tls)
-        .map_err(|error| test_error(error.to_string()))?;
-    endpoint
-        .connect()
-        .await
-        .map_err(|error| test_error(error.to_string()))
-}
-
-async fn mtls_channel(
-    port: u16,
-    ca_pem: &str,
-    cert_pem: &str,
-    key_pem: &str,
-) -> TestResult<Channel> {
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(ca_pem))
-        .identity(Identity::from_pem(cert_pem, key_pem))
-        .domain_name("localhost");
-    let endpoint = Endpoint::from_shared(format!("https://127.0.0.1:{port}"))
-        .map_err(|error| test_error(error.to_string()))?
-        .tls_config(tls)
-        .map_err(|error| test_error(error.to_string()))?;
-    endpoint
-        .connect()
-        .await
-        .map_err(|error| test_error(error.to_string()))
-}
-
-async fn create_join_token(
-    http: &reqwest::Client,
-    base: &str,
-    session: &ApiSession,
-    body: &Value,
-) -> TestResult<String> {
-    let (status, value) = rest_json(
-        http,
-        reqwest::Method::POST,
-        &format!("{base}/v1/nodes/join-tokens"),
-        &session_headers(session),
-        Some(body),
-    )
-    .await?;
-    if status != StatusCode::CREATED {
-        return Err(test_error(format!("join token failed: {status} {value}")));
-    }
-    value["token"]
-        .as_str()
-        .map(str::to_string)
-        .ok_or_else(|| test_error("join token response missing token"))
-}
 
 #[allow(clippy::too_many_arguments)]
 async fn enroll_node(
@@ -402,10 +85,6 @@ async fn enroll_node(
         cert_pem: response.certificate_pem,
         key_pem: key.serialize_pem(),
     })
-}
-
-fn sql_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 struct SeededWork {
@@ -534,11 +213,17 @@ async fn seed_run(
 #[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run spike:xf22:test"]
 #[tokio::test]
 async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
-    let owner = connect_owner().await?;
-    let superuser = connect_superuser().await?;
-    reset_database(&owner).await?;
-    let pools = connect_pools().await?;
-    let signing = signer();
+    let owner = connect_owner("XFEAT_XF22_OWNER_URL", 2).await?;
+    let superuser = connect_superuser("XFEAT_XF22_SUPERUSER_URL", 2).await?;
+    reset_database(&owner, KEY_ID, KEY).await?;
+    let pools = connect_pools(
+        "XFEAT_XF22_APP_URL",
+        "XFEAT_XF22_PROJECTOR_URL",
+        "XFEAT_XF22_ADMIN_URL",
+        16,
+    )
+    .await?;
+    let signing = signer(KEY_ID, KEY);
     let xtdb_port = required_env("XFEAT_XF22_XTDB_PORT")?.parse::<u16>()?;
 
     sqlx::query(
@@ -548,7 +233,7 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
     )
     .execute(&owner)
     .await?;
-    let router = build_router(&pools, xtdb_port).await?;
+    let router = build_router(&pools, xtdb_port, "xf22-local-shared", "xf22-dsn").await?;
     let auth = AuthService::new(
         local_auth_config(),
         Arc::clone(&pools),

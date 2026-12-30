@@ -5,115 +5,32 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod common;
+
 use std::collections::HashMap;
-use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::auth::session_config;
+use common::http::{auth_headers, http_client, send_get, send_patch_json, send_post_json};
+use common::postgres::{connect_owner, connect_pools, connect_superuser, reset_database, signer};
+use common::{SESSION_COOKIE, TestResult, test_error};
 use reqwest::StatusCode;
-use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
-use xfeat_pg::{PgPools, PgPoolsConfig, TenantPrincipal, TenantSigner};
+use xfeat_pg::{PgPools, TenantPrincipal, TenantSigner};
 use xfeat_server::auth::password::PasswordHasher;
 use xfeat_server::{
     AuthContext, AuthError, AuthMode, AuthService, AuthServiceConfig, BootstrapIdempotencyStart,
-    HttpReply, IamService, RateLimitPolicy, SessionConfig, begin_bootstrap_pg_idempotency,
+    HttpReply, IamService, RateLimitPolicy, begin_bootstrap_pg_idempotency,
     finish_bootstrap_pg_idempotency, spawn_api_server,
 };
 
-type TestError = Box<dyn Error + Send + Sync>;
-type TestResult<T = ()> = Result<T, TestError>;
-
 const KEY_ID: &str = "xf20-k1";
 const KEY: [u8; 32] = [0x6B; 32];
-const SESSION_COOKIE: &str = "xfeat_bff_session";
-const CSRF_COOKIE: &str = "xfeat_csrf";
-const PUBLIC_ORIGIN: &str = "https://app.example";
 const PASSWORD: &str = "correct horse battery staple";
-
-fn test_error(message: impl Into<String>) -> TestError {
-    Box::new(std::io::Error::other(message.into()))
-}
-
-fn required_env(name: &str) -> TestResult<String> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
-}
-
-async fn connect_owner() -> TestResult<PgPool> {
-    let owner = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF20_OWNER_URL")?)
-        .await?;
-    xfeat_pg::MIGRATOR
-        .run(&owner)
-        .await
-        .map_err(|error| test_error(format!("migration failed: {error}")))?;
-    Ok(owner)
-}
-
-async fn connect_superuser() -> TestResult<PgPool> {
-    Ok(PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF20_SUPERUSER_URL")?)
-        .await?)
-}
-
-async fn connect_pools() -> TestResult<Arc<PgPools>> {
-    let pools = PgPools::connect(
-        &PgPoolsConfig::new(
-            required_env("XFEAT_XF20_APP_URL")?,
-            required_env("XFEAT_XF20_PROJECTOR_URL")?,
-            required_env("XFEAT_XF20_ADMIN_URL")?,
-        )
-        .with_max_connections(8),
-    )
-    .await
-    .map_err(|error| test_error(error.to_string()))?;
-    Ok(Arc::new(pools))
-}
-
-async fn reset_database(owner: &PgPool) -> TestResult {
-    sqlx::query(
-        "TRUNCATE TABLE users, organizations, bff_sessions, local_bootstrap_tokens, \
-         local_user_credentials, user_device_tokens, user_organization_lookup, \
-         invitation_token_lookup, node_join_token_lookup, webhook_inbound_lookup, \
-         bootstrap_idempotency_keys, leader_leases, tenant_context_keyring, xtdb_clusters CASCADE",
-    )
-    .execute(owner)
-    .await?;
-    sqlx::query("UPDATE tenant_context_keyring SET is_active = false WHERE key_id <> $1")
-        .bind(KEY_ID)
-        .execute(owner)
-        .await?;
-    sqlx::query(
-        "INSERT INTO tenant_context_keyring (key_id, key_material, is_active) \
-         VALUES ($1, $2, true) \
-         ON CONFLICT (key_id) DO UPDATE SET key_material = EXCLUDED.key_material, is_active = true",
-    )
-    .bind(KEY_ID)
-    .bind(KEY.as_slice())
-    .execute(owner)
-    .await?;
-    Ok(())
-}
-
-fn signer() -> Arc<TenantSigner> {
-    Arc::new(TenantSigner::new(KEY_ID, KEY))
-}
-
-fn session_config() -> SessionConfig {
-    SessionConfig {
-        cookie_name: SESSION_COOKIE.to_string(),
-        csrf_cookie_name: CSRF_COOKIE.to_string(),
-        secure: true,
-        public_origin: PUBLIC_ORIGIN.to_string(),
-        ttl: Duration::from_secs(3600),
-    }
-}
 
 fn local_config() -> AuthServiceConfig {
     AuthServiceConfig {
@@ -135,124 +52,12 @@ fn local_config() -> AuthServiceConfig {
     }
 }
 
-fn http_client() -> TestResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(Policy::none())
-        .build()
-        .map_err(|error| test_error(error.to_string()))
-}
-
-struct Reply {
-    status: StatusCode,
-    headers: reqwest::header::HeaderMap,
-    body: Value,
-}
-
-impl Reply {
-    fn text_field(&self, path: &[&str]) -> Option<String> {
-        let mut value = &self.body;
-        for key in path {
-            value = value.get(*key)?;
-        }
-        value.as_str().map(str::to_string)
-    }
-
-    fn header(&self, name: &str) -> Option<String> {
-        self.headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
-    }
-
-    fn cookie_value(&self, name: &str) -> Option<String> {
-        for value in self.headers.get_all(reqwest::header::SET_COOKIE) {
-            let Ok(text) = value.to_str() else {
-                continue;
-            };
-            if let Some(rest) = text.strip_prefix(&format!("{name}=")) {
-                let value = rest.split(';').next().unwrap_or_default();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-        None
-    }
-}
-
-async fn into_reply(response: reqwest::Response) -> TestResult<Reply> {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let text = response.text().await?;
-    let body = serde_json::from_str(&text).unwrap_or(Value::Null);
-    Ok(Reply {
-        status,
-        headers,
-        body,
-    })
-}
-
-async fn send_request(
-    client: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    headers: &HashMap<&str, String>,
-    body: Option<&Value>,
-) -> TestResult<Reply> {
-    let mut request = client.request(method, url);
-    for (name, value) in headers {
-        request = request.header(*name, value);
-    }
-    if let Some(body) = body {
-        request = request.json(body);
-    }
-    into_reply(request.send().await?).await
-}
-
-async fn send_get(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<&str, String>,
-) -> TestResult<Reply> {
-    send_request(client, reqwest::Method::GET, url, headers, None).await
-}
-
-async fn send_post_json(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<&str, String>,
-    body: &Value,
-) -> TestResult<Reply> {
-    send_request(client, reqwest::Method::POST, url, headers, Some(body)).await
-}
-
-async fn send_patch_json(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<&str, String>,
-    body: &Value,
-) -> TestResult<Reply> {
-    send_request(client, reqwest::Method::PATCH, url, headers, Some(body)).await
-}
-
 async fn send_delete(
     client: &reqwest::Client,
     url: &str,
     headers: &HashMap<&str, String>,
-) -> TestResult<Reply> {
-    send_request(client, reqwest::Method::DELETE, url, headers, None).await
-}
-
-fn cookie_header(name: &str, value: &str) -> String {
-    format!("{name}={value}")
-}
-
-fn auth_headers(cookie: &str, csrf: &str) -> HashMap<&'static str, String> {
-    let mut headers = HashMap::new();
-    headers.insert("cookie", cookie_header(SESSION_COOKIE, cookie));
-    headers.insert("x-csrf-token", csrf.to_string());
-    headers.insert("origin", PUBLIC_ORIGIN.to_string());
-    headers
+) -> TestResult<common::http::Reply> {
+    common::http::send_delete(client, url, headers, None).await
 }
 
 struct Session {
@@ -571,7 +376,7 @@ async fn verify_auth_context_load_fails_closed(
     pools: Arc<PgPools>,
     signing: Arc<TenantSigner>,
 ) -> TestResult {
-    reset_database(&owner_pool).await?;
+    reset_database(&owner_pool, KEY_ID, KEY).await?;
 
     let organization_id = Uuid::now_v7();
     let organization_database = format!(
@@ -804,11 +609,17 @@ async fn verify_auth_context_load_fails_closed(
 #[ignore = "requires PostgreSQL 19; run mise run spike:xf20:test"]
 #[tokio::test]
 async fn rbac_iam_idempotency_and_watermark() -> TestResult {
-    let owner_pool = connect_owner().await?;
-    let superuser = connect_superuser().await?;
-    reset_database(&owner_pool).await?;
-    let pools = connect_pools().await?;
-    let signing = signer();
+    let owner_pool = connect_owner("XFEAT_XF20_OWNER_URL", 2).await?;
+    let superuser = connect_superuser("XFEAT_XF20_SUPERUSER_URL", 2).await?;
+    reset_database(&owner_pool, KEY_ID, KEY).await?;
+    let pools = connect_pools(
+        "XFEAT_XF20_APP_URL",
+        "XFEAT_XF20_PROJECTOR_URL",
+        "XFEAT_XF20_ADMIN_URL",
+        8,
+    )
+    .await?;
+    let signing = signer(KEY_ID, KEY);
     let auth = AuthService::new(local_config(), Arc::clone(&pools), Arc::clone(&signing))
         .map_err(|error| test_error(error.to_string()))?;
     let iam = IamService::new(auth.clone()).with_stale_read_timeout(Duration::from_millis(600));

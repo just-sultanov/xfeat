@@ -6,8 +6,9 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod common;
+
 use std::collections::HashMap;
-use std::error::Error;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,120 +19,35 @@ use axum::extract::State;
 use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use common::auth::{create_local_user, session_config};
+use common::http::{
+    Reply, auth_headers, build_router, http_client, send_delete, send_get, send_patch_json,
+    send_post_json,
+};
+use common::postgres::{connect_owner, connect_pools, connect_superuser, reset_database, signer};
+use common::{SESSION_COOKIE, TestResult, required_env, test_error};
 use ed25519_dalek::Signer;
 use reqwest::StatusCode;
-use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use sha2::Digest;
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 use uuid::Uuid;
-use xfeat_pg::{PgPools, PgPoolsConfig, TenantSigner};
 use xfeat_server::auth::password::PasswordHasher;
 use xfeat_server::{
     AuthMode, AuthService, AuthServiceConfig, BootstrapPolicy, IamService, OidcConfig,
-    RateLimitPolicy, SessionConfig, spawn_api_server,
+    RateLimitPolicy, spawn_api_server,
 };
-use xfeat_xtdb::{
-    LocalClusterSettings, XtdbClusterConfig, XtdbClusterConnection, XtdbClusterRow,
-    XtdbTenantRouter, organization_database_name,
-};
-
-type TestError = Box<dyn Error + Send + Sync>;
-type TestResult<T = ()> = Result<T, TestError>;
+use xfeat_xtdb::{XtdbTenantRouter, organization_database_name};
 
 const KEY_ID: &str = "xf21-k1";
 const KEY: [u8; 32] = [0x7A; 32];
-const SESSION_COOKIE: &str = "xfeat_bff_session";
-const CSRF_COOKIE: &str = "xfeat_csrf";
-const PUBLIC_ORIGIN: &str = "https://app.example";
 const PASSWORD: &str = "correct horse battery staple";
 const INVITEE_PASSWORD: &str = "invitee-password";
 const RACE_PASSWORD: &str = "race-password";
 const INVALID_TOKEN_PASSWORD: &str = "not-a-token";
 const OIDC_ISSUER: &str = "https://idp.example";
 const OIDC_CLIENT_ID: &str = "xfeat-web";
-
-fn test_error(message: impl Into<String>) -> TestError {
-    Box::new(std::io::Error::other(message.into()))
-}
-
-fn required_env(name: &str) -> TestResult<String> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
-}
-
-async fn connect_owner() -> TestResult<PgPool> {
-    let owner = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF21_OWNER_URL")?)
-        .await?;
-    xfeat_pg::MIGRATOR
-        .run(&owner)
-        .await
-        .map_err(|error| test_error(format!("migration failed: {error}")))?;
-    Ok(owner)
-}
-
-async fn connect_superuser() -> TestResult<PgPool> {
-    Ok(PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF21_SUPERUSER_URL")?)
-        .await?)
-}
-
-async fn connect_pools() -> TestResult<Arc<PgPools>> {
-    let pools = PgPools::connect(
-        &PgPoolsConfig::new(
-            required_env("XFEAT_XF21_APP_URL")?,
-            required_env("XFEAT_XF21_PROJECTOR_URL")?,
-            required_env("XFEAT_XF21_ADMIN_URL")?,
-        )
-        .with_max_connections(12),
-    )
-    .await
-    .map_err(|error| test_error(error.to_string()))?;
-    Ok(Arc::new(pools))
-}
-
-async fn reset_database(owner: &PgPool) -> TestResult {
-    sqlx::query(
-        "TRUNCATE TABLE users, organizations, bff_sessions, local_bootstrap_tokens, \
-         local_user_credentials, user_device_tokens, user_organization_lookup, \
-         invitation_token_lookup, node_join_token_lookup, webhook_inbound_lookup, \
-         bootstrap_idempotency_keys, leader_leases, tenant_context_keyring, xtdb_clusters CASCADE",
-    )
-    .execute(owner)
-    .await?;
-    sqlx::query("UPDATE tenant_context_keyring SET is_active = false WHERE key_id <> $1")
-        .bind(KEY_ID)
-        .execute(owner)
-        .await?;
-    sqlx::query(
-        "INSERT INTO tenant_context_keyring (key_id, key_material, is_active) \
-         VALUES ($1, $2, true) \
-         ON CONFLICT (key_id) DO UPDATE SET key_material = EXCLUDED.key_material, is_active = true",
-    )
-    .bind(KEY_ID)
-    .bind(KEY.as_slice())
-    .execute(owner)
-    .await?;
-    Ok(())
-}
-
-fn signer() -> Arc<TenantSigner> {
-    Arc::new(TenantSigner::new(KEY_ID, KEY))
-}
-
-fn session_config() -> SessionConfig {
-    SessionConfig {
-        cookie_name: SESSION_COOKIE.to_string(),
-        csrf_cookie_name: CSRF_COOKIE.to_string(),
-        secure: true,
-        public_origin: PUBLIC_ORIGIN.to_string(),
-        ttl: Duration::from_secs(3600),
-    }
-}
 
 fn local_config() -> AuthServiceConfig {
     AuthServiceConfig {
@@ -188,127 +104,6 @@ fn oidc_config(jwks_uri: String) -> AuthServiceConfig {
     }
 }
 
-fn http_client() -> TestResult<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(Policy::none())
-        .build()
-        .map_err(|error| test_error(error.to_string()))
-}
-
-struct Reply {
-    status: StatusCode,
-    headers: reqwest::header::HeaderMap,
-    body: Value,
-}
-
-impl Reply {
-    fn text_field(&self, path: &[&str]) -> Option<String> {
-        let mut value = &self.body;
-        for key in path {
-            value = value.get(*key)?;
-        }
-        value.as_str().map(str::to_string)
-    }
-
-    fn header(&self, name: &str) -> Option<String> {
-        self.headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_string)
-    }
-
-    fn cookie_value(&self, name: &str) -> Option<String> {
-        for value in self.headers.get_all(reqwest::header::SET_COOKIE) {
-            let Ok(text) = value.to_str() else {
-                continue;
-            };
-            if let Some(rest) = text.strip_prefix(&format!("{name}=")) {
-                let value = rest.split(';').next().unwrap_or_default();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
-            }
-        }
-        None
-    }
-
-    fn error_code(&self) -> Option<String> {
-        self.text_field(&["error", "code"])
-    }
-}
-
-async fn into_reply(response: reqwest::Response) -> TestResult<Reply> {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let text = response.text().await?;
-    let body = serde_json::from_str(&text).unwrap_or(Value::Null);
-    Ok(Reply {
-        status,
-        headers,
-        body,
-    })
-}
-
-async fn send_request(
-    client: &reqwest::Client,
-    method: reqwest::Method,
-    url: &str,
-    headers: &HashMap<&str, String>,
-    body: Option<&Value>,
-) -> TestResult<Reply> {
-    let mut request = client.request(method, url);
-    for (name, value) in headers {
-        request = request.header(*name, value);
-    }
-    if let Some(body) = body {
-        request = request.json(body);
-    }
-    into_reply(request.send().await?).await
-}
-
-async fn send_get(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<&str, String>,
-) -> TestResult<Reply> {
-    send_request(client, reqwest::Method::GET, url, headers, None).await
-}
-
-async fn send_post_json(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<&str, String>,
-    body: &Value,
-) -> TestResult<Reply> {
-    send_request(client, reqwest::Method::POST, url, headers, Some(body)).await
-}
-
-async fn send_patch_json(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<&str, String>,
-    body: &Value,
-) -> TestResult<Reply> {
-    send_request(client, reqwest::Method::PATCH, url, headers, Some(body)).await
-}
-
-async fn send_delete(
-    client: &reqwest::Client,
-    url: &str,
-    headers: &HashMap<&str, String>,
-    body: Option<&Value>,
-) -> TestResult<Reply> {
-    send_request(client, reqwest::Method::DELETE, url, headers, body).await
-}
-
-fn auth_headers(cookie: &str, csrf: &str) -> HashMap<&'static str, String> {
-    let mut headers = HashMap::new();
-    headers.insert("cookie", format!("{SESSION_COOKIE}={cookie}"));
-    headers.insert("x-csrf-token", csrf.to_string());
-    headers.insert("origin", PUBLIC_ORIGIN.to_string());
-    headers
-}
-
 fn with_idempotency(
     mut headers: HashMap<&'static str, String>,
     key: &str,
@@ -363,24 +158,6 @@ async fn local_login(client: &reqwest::Client, base: &str, login: &str) -> TestR
     session_from_reply(&reply)
 }
 
-async fn create_local_user(owner: &PgPool, login: &str, password_hash: &str) -> TestResult<Uuid> {
-    let user_id = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO users (id, oidc_issuer, oidc_subject, is_disabled) \
-         VALUES ($1, 'local', $2, false)",
-    )
-    .bind(user_id)
-    .bind(login)
-    .execute(owner)
-    .await?;
-    sqlx::query("INSERT INTO local_user_credentials (user_id, password_hash) VALUES ($1, $2)")
-        .bind(user_id)
-        .bind(password_hash)
-        .execute(owner)
-        .await?;
-    Ok(user_id)
-}
-
 fn sign_jwt(seed: &[u8; 32], kid: &str, claims: &Value) -> TestResult<String> {
     use ed25519_dalek::SigningKey;
     let header = json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid });
@@ -430,38 +207,6 @@ async fn spawn_mock_jwks(seed: [u8; 32]) -> TestResult<(String, tokio::task::Joi
     Ok((format!("http://{address}/jwks"), handle))
 }
 
-async fn build_router(service_pools: &PgPools) -> TestResult<Arc<XtdbTenantRouter>> {
-    let xtdb_port = required_env("XFEAT_XF21_XTDB_PORT")?
-        .parse::<u16>()
-        .map_err(|error| test_error(error.to_string()))?;
-    let row: (String, String, String, Option<i32>, bool) = sqlx::query_as(
-        "SELECT id, isolation_mode, log_backend, max_databases, is_active \
-         FROM xtdb_clusters WHERE id = 'xf21-local-shared'",
-    )
-    .fetch_one(service_pools.admin())
-    .await?;
-    let cluster_row = XtdbClusterRow {
-        id: row.0,
-        isolation_mode: row.1,
-        log_backend: row.2,
-        pgwire_dsn_secret_name: "xf21-dsn".to_string(),
-        max_databases: row.3.and_then(|value| usize::try_from(value).ok()),
-        is_active: row.4,
-    };
-    let config = XtdbClusterConfig::from_cluster_row(
-        &cluster_row,
-        XtdbClusterConnection::new("127.0.0.1", xtdb_port, "xtdb"),
-        None,
-        Some(LocalClusterSettings {
-            root_path: "/var/lib/xtdb".to_string(),
-        }),
-    )
-    .map_err(|error| test_error(error.to_string()))?;
-    let router =
-        XtdbTenantRouter::new(vec![config]).map_err(|error| test_error(error.to_string()))?;
-    Ok(Arc::new(router))
-}
-
 async fn xtdb_version(
     router: &XtdbTenantRouter,
     organization_id: Uuid,
@@ -490,11 +235,17 @@ async fn xtdb_version(
 #[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run spike:xf21:test"]
 #[tokio::test]
 async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestResult {
-    let owner_pool = connect_owner().await?;
-    let superuser = connect_superuser().await?;
-    reset_database(&owner_pool).await?;
-    let pools = connect_pools().await?;
-    let signing = signer();
+    let owner_pool = connect_owner("XFEAT_XF21_OWNER_URL", 2).await?;
+    let superuser = connect_superuser("XFEAT_XF21_SUPERUSER_URL", 2).await?;
+    reset_database(&owner_pool, KEY_ID, KEY).await?;
+    let pools = connect_pools(
+        "XFEAT_XF21_APP_URL",
+        "XFEAT_XF21_PROJECTOR_URL",
+        "XFEAT_XF21_ADMIN_URL",
+        12,
+    )
+    .await?;
+    let signing = signer(KEY_ID, KEY);
     let auth = AuthService::new(local_config(), Arc::clone(&pools), Arc::clone(&signing))
         .map_err(|error| test_error(error.to_string()))?;
 
@@ -505,7 +256,10 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     )
     .execute(&owner_pool)
     .await?;
-    let router = build_router(&pools).await?;
+    let xtdb_port = required_env("XFEAT_XF21_XTDB_PORT")?
+        .parse::<u16>()
+        .map_err(|error| test_error(error.to_string()))?;
+    let router = build_router(&pools, xtdb_port, "xf21-local-shared", "xf21-dsn").await?;
     let iam = IamService::new(auth.clone())
         .with_xtdb(Arc::clone(&router))
         .with_bootstrap_policy(BootstrapPolicy {
