@@ -195,15 +195,39 @@ impl fmt::Debug for RunScopedJwtKeyRing {
 }
 
 impl RunScopedJwtKeyRing {
-    pub fn from_seed(active_kid: impl Into<String>, seed: [u8; 32]) -> Result<Self, RunJwtError> {
-        let active_kid = active_kid.into();
-        if active_kid.trim().is_empty() {
+    fn validate_key_id(kid: &str) -> Result<(), RunJwtError> {
+        if kid.trim().is_empty() {
             return Err(RunJwtError::Validation(
                 "key id must not be empty".to_string(),
             ));
         }
-        let mut seed = seed;
-        let key = SigningKey::from_bytes(&seed);
+        Ok(())
+    }
+
+    fn signing_key_from_seed(seed: &mut [u8; 32]) -> SigningKey {
+        let key = SigningKey::from_bytes(seed);
+        seed.fill(0);
+        key
+    }
+
+    fn generate_seed(seed: &mut [u8; 32]) -> Result<(), RunJwtError> {
+        if let Err(error) = getrandom::fill(seed) {
+            seed.fill(0);
+            return Err(RunJwtError::Crypto(error.to_string()));
+        }
+        Ok(())
+    }
+
+    pub fn from_seed(
+        active_kid: impl Into<String>,
+        mut seed: [u8; 32],
+    ) -> Result<Self, RunJwtError> {
+        let active_kid = active_kid.into();
+        if let Err(error) = Self::validate_key_id(&active_kid) {
+            seed.fill(0);
+            return Err(error);
+        }
+        let key = Self::signing_key_from_seed(&mut seed);
         seed.fill(0);
         Ok(Self {
             active: KeyRecord {
@@ -217,7 +241,7 @@ impl RunScopedJwtKeyRing {
 
     pub fn generate(active_kid: impl Into<String>) -> Result<Self, RunJwtError> {
         let mut seed = [0_u8; 32];
-        getrandom::fill(&mut seed).map_err(|error| RunJwtError::Crypto(error.to_string()))?;
+        Self::generate_seed(&mut seed)?;
         let result = Self::from_seed(active_kid, seed);
         seed.fill(0);
         result
@@ -240,11 +264,7 @@ impl RunScopedJwtKeyRing {
     /// verification key so tokens issued before rotation remain valid.
     pub fn rotate(&mut self, new_kid: impl Into<String>) -> Result<(), RunJwtError> {
         let new_kid = new_kid.into();
-        if new_kid.trim().is_empty() {
-            return Err(RunJwtError::Validation(
-                "key id must not be empty".to_string(),
-            ));
-        }
+        Self::validate_key_id(&new_kid)?;
         if new_kid == self.active.kid || self.verification.contains_key(&new_kid) {
             return Err(RunJwtError::Validation(format!(
                 "key id {new_kid} already exists"
@@ -264,8 +284,8 @@ impl RunScopedJwtKeyRing {
 
     fn generate_seed_key() -> Result<SigningKey, RunJwtError> {
         let mut seed = [0_u8; 32];
-        getrandom::fill(&mut seed).map_err(|error| RunJwtError::Crypto(error.to_string()))?;
-        let key = SigningKey::from_bytes(&seed);
+        Self::generate_seed(&mut seed)?;
+        let key = Self::signing_key_from_seed(&mut seed);
         seed.fill(0);
         Ok(key)
     }
@@ -307,14 +327,37 @@ impl RunScopedJwtKeyRing {
         token: &str,
         now: DateTime<Utc>,
     ) -> Result<VerifiedRunScopedJwt, RunJwtError> {
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() != 3 {
-            return Err(RunJwtError::Validation(
-                "JWT must have three dot-separated segments".to_string(),
-            ));
+        let (header_part, payload_part, signature_part) = Self::split_token(token)?;
+        let header = Self::parse_header(header_part)?;
+        let record = self.resolve_key(&header.kid)?;
+        let signing_input = format!("{header_part}.{payload_part}");
+        Self::verify_signature(record, &signing_input, signature_part)?;
+        let claims = Self::parse_claims(payload_part)?;
+        self.validate_claims(&claims, now)?;
+        Ok(VerifiedRunScopedJwt {
+            claims,
+            kid: record.kid.clone(),
+        })
+    }
+
+    fn split_token(token: &str) -> Result<(&str, &str, &str), RunJwtError> {
+        let invalid_segments =
+            || RunJwtError::Validation("JWT must have three dot-separated segments".to_string());
+        let Some((header_part, rest)) = token.split_once('.') else {
+            return Err(invalid_segments());
+        };
+        let Some((payload_part, signature_part)) = rest.split_once('.') else {
+            return Err(invalid_segments());
+        };
+        if signature_part.contains('.') {
+            return Err(invalid_segments());
         }
+        Ok((header_part, payload_part, signature_part))
+    }
+
+    fn parse_header(header_part: &str) -> Result<JwtHeader, RunJwtError> {
         let header_bytes = URL_SAFE_NO_PAD
-            .decode(parts[0])
+            .decode(header_part)
             .map_err(|error| RunJwtError::Validation(error.to_string()))?;
         let header: JwtHeader = serde_json::from_slice(&header_bytes)
             .map_err(|error| RunJwtError::Validation(error.to_string()))?;
@@ -324,30 +367,50 @@ impl RunScopedJwtKeyRing {
         if header.typ != "JWT" {
             return Err(RunJwtError::Validation("unexpected JWT typ".to_string()));
         }
-        let record = if header.kid == self.active.kid {
-            &self.active
+        Ok(header)
+    }
+
+    fn resolve_key(&self, kid: &str) -> Result<&KeyRecord, RunJwtError> {
+        if kid == self.active.kid {
+            Ok(&self.active)
         } else {
             self.verification
-                .get(&header.kid)
-                .ok_or_else(|| RunJwtError::UnknownKey(header.kid.clone()))?
-        };
+                .get(kid)
+                .ok_or_else(|| RunJwtError::UnknownKey(kid.to_string()))
+        }
+    }
+
+    fn verify_signature(
+        record: &KeyRecord,
+        signing_input: &str,
+        signature_part: &str,
+    ) -> Result<(), RunJwtError> {
         let signature_bytes = URL_SAFE_NO_PAD
-            .decode(parts[2])
+            .decode(signature_part)
             .map_err(|_| RunJwtError::InvalidSignature)?;
         let signature_array: [u8; 64] = signature_bytes
             .try_into()
             .map_err(|_| RunJwtError::InvalidSignature)?;
         let signature = Signature::from_bytes(&signature_array);
         let verifying_key: VerifyingKey = record.key.verifying_key();
-        let signing_input = format!("{}.{}", parts[0], parts[1]);
         verifying_key
             .verify_strict(signing_input.as_bytes(), &signature)
-            .map_err(|_| RunJwtError::InvalidSignature)?;
+            .map_err(|_| RunJwtError::InvalidSignature)
+    }
+
+    fn parse_claims(payload_part: &str) -> Result<RunScopedJwtClaims, RunJwtError> {
         let payload_bytes = URL_SAFE_NO_PAD
-            .decode(parts[1])
+            .decode(payload_part)
             .map_err(|error| RunJwtError::Validation(error.to_string()))?;
-        let claims: RunScopedJwtClaims = serde_json::from_slice(&payload_bytes)
-            .map_err(|error| RunJwtError::Validation(error.to_string()))?;
+        serde_json::from_slice(&payload_bytes)
+            .map_err(|error| RunJwtError::Validation(error.to_string()))
+    }
+
+    fn validate_claims(
+        &self,
+        claims: &RunScopedJwtClaims,
+        now: DateTime<Utc>,
+    ) -> Result<(), RunJwtError> {
         if claims.iss != RUN_SCOPED_JWT_ISSUER || claims.aud != RUN_SCOPED_JWT_AUDIENCE {
             return Err(RunJwtError::Validation(
                 "unexpected JWT issuer or audience".to_string(),
@@ -366,10 +429,7 @@ impl RunScopedJwtKeyRing {
                 "JWT issued-at is in the future".to_string(),
             ));
         }
-        Ok(VerifiedRunScopedJwt {
-            claims,
-            kid: record.kid.clone(),
-        })
+        Ok(())
     }
 
     /// Verifies the signature/claims and binds the token to the current run
@@ -504,6 +564,266 @@ mod tests {
             ring.verify(&none_token),
             Err(RunJwtError::InvalidAlgorithm(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn verify_checks_header_key_signature_and_payload_in_order() -> Result<(), RunJwtError> {
+        let ring = RunScopedJwtKeyRing::generate("run-k1")?;
+        let claims = test_claims(1, vec!["memory.search"])?;
+
+        let bad_alg_header =
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"JWT","kid":"missing-key"}"#);
+        let bad_alg_token = format!("{bad_alg_header}.payload.!!!");
+        assert_eq!(
+            ring.verify(&bad_alg_token),
+            Err(RunJwtError::InvalidAlgorithm("none".to_string()))
+        );
+
+        let bad_alg_wrong_typ_header =
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"none","typ":"NOTJWT","kid":"run-k1"}"#);
+        let bad_alg_wrong_typ_token = format!("{bad_alg_wrong_typ_header}.payload.!!!");
+        assert_eq!(
+            ring.verify(&bad_alg_wrong_typ_token),
+            Err(RunJwtError::InvalidAlgorithm("none".to_string()))
+        );
+
+        let wrong_typ_header =
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"NOTJWT","kid":"run-k1"}"#);
+        let wrong_typ_token = format!("{wrong_typ_header}.payload.!!!");
+        assert_eq!(
+            ring.verify(&wrong_typ_token),
+            Err(RunJwtError::Validation("unexpected JWT typ".to_string()))
+        );
+
+        let unknown_kid_header =
+            URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT","kid":"missing-key"}"#);
+        let unknown_kid_token = format!("{unknown_kid_header}.payload.!!!");
+        assert_eq!(
+            ring.verify(&unknown_kid_token),
+            Err(RunJwtError::UnknownKey("missing-key".to_string()))
+        );
+
+        let valid_token = ring.sign(&claims)?;
+        let parts: Vec<&str> = valid_token.split('.').collect();
+        let [header_part, _, signature_part] = parts.as_slice() else {
+            panic!("signed token must have three segments");
+        };
+        let malformed_payload = URL_SAFE_NO_PAD.encode(b"not-json");
+        let bad_signature_token = format!("{header_part}.{malformed_payload}.{signature_part}");
+        assert_eq!(
+            ring.verify(&bad_signature_token),
+            Err(RunJwtError::InvalidSignature)
+        );
+
+        let segment_error = Err(RunJwtError::Validation(
+            "JWT must have three dot-separated segments".to_string(),
+        ));
+        assert_eq!(
+            ring.verify(&format!("{header_part}.payload")),
+            segment_error
+        );
+        assert_eq!(
+            ring.verify(&format!("{header_part}.payload.signature.extra")),
+            segment_error
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leeway_boundaries_for_expiry_and_future_issued_at() -> Result<(), RunJwtError> {
+        let ring = RunScopedJwtKeyRing::generate("run-k1")?.with_leeway_seconds(30);
+        let now = DateTime::<Utc>::from_timestamp(1_767_225_600, 0)
+            .ok_or_else(|| RunJwtError::Validation("invalid test timestamp".to_string()))?;
+        let mut claims = RunScopedJwtClaims::new(
+            RunId::generate(),
+            OrganizationId::generate(),
+            1,
+            vec!["memory.search".to_string()],
+            Duration::from_secs(120),
+            now,
+        )?;
+        claims.iat = now.timestamp();
+        claims.exp = now.timestamp() - 30;
+        let expired_token = ring.sign(&claims)?;
+        assert_eq!(
+            ring.verify_at(&expired_token, now),
+            Err(RunJwtError::Expired)
+        );
+
+        claims.exp = now.timestamp() - 29;
+        let valid_expiry_token = ring.sign(&claims)?;
+        assert!(ring.verify_at(&valid_expiry_token, now).is_ok());
+
+        claims.exp = now.timestamp() + 120;
+        claims.iat = now.timestamp() + 30;
+        let boundary_iat_token = ring.sign(&claims)?;
+        assert!(ring.verify_at(&boundary_iat_token, now).is_ok());
+
+        claims.iat = now.timestamp() + 31;
+        let future_iat_token = ring.sign(&claims)?;
+        match ring.verify_at(&future_iat_token, now) {
+            Err(RunJwtError::Validation(reason)) => {
+                assert_eq!(reason, "JWT issued-at is in the future");
+            }
+            other => panic!("expected future issued-at validation error, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_wrong_claims_future_iat_and_run_mismatch() -> Result<(), RunJwtError> {
+        let ring = RunScopedJwtKeyRing::generate("run-k1")?;
+        let now = Utc::now();
+        let claims = RunScopedJwtClaims::new(
+            RunId::generate(),
+            OrganizationId::generate(),
+            7,
+            vec!["memory.search".to_string()],
+            Duration::from_secs(60),
+            now,
+        )?;
+
+        let mut wrong_issuer = claims.clone();
+        wrong_issuer.iss = "another-issuer".to_string();
+        let wrong_issuer_token = ring.sign(&wrong_issuer)?;
+        match ring.verify(&wrong_issuer_token) {
+            Err(RunJwtError::Validation(reason)) => {
+                assert_eq!(reason, "unexpected JWT issuer or audience");
+            }
+            other => panic!("expected issuer validation error, got {other:?}"),
+        }
+
+        let mut wrong_audience = claims.clone();
+        wrong_audience.aud = "another-audience".to_string();
+        let wrong_audience_token = ring.sign(&wrong_audience)?;
+        match ring.verify(&wrong_audience_token) {
+            Err(RunJwtError::Validation(reason)) => {
+                assert_eq!(reason, "unexpected JWT issuer or audience");
+            }
+            other => panic!("expected audience validation error, got {other:?}"),
+        }
+
+        let mut wrong_subject = claims.clone();
+        wrong_subject.sub = "not-the-run-id".to_string();
+        let wrong_subject_token = ring.sign(&wrong_subject)?;
+        match ring.verify(&wrong_subject_token) {
+            Err(RunJwtError::Validation(reason)) => {
+                assert_eq!(reason, "JWT subject does not match run_id");
+            }
+            other => panic!("expected subject validation error, got {other:?}"),
+        }
+
+        let mut wrong_issuer_and_subject = claims.clone();
+        wrong_issuer_and_subject.iss = "another-issuer".to_string();
+        wrong_issuer_and_subject.sub = "not-the-run-id".to_string();
+        let wrong_issuer_and_subject_token = ring.sign(&wrong_issuer_and_subject)?;
+        match ring.verify(&wrong_issuer_and_subject_token) {
+            Err(RunJwtError::Validation(reason)) => {
+                assert_eq!(reason, "unexpected JWT issuer or audience");
+            }
+            other => {
+                panic!("expected issuer/audience validation error before subject, got {other:?}")
+            }
+        }
+
+        let mut future_claims = claims.clone();
+        future_claims.iat = now.timestamp() + 1;
+        let future_token = ring.sign(&future_claims)?;
+        match ring.verify_at(&future_token, now) {
+            Err(RunJwtError::Validation(reason)) => {
+                assert_eq!(reason, "JWT issued-at is in the future");
+            }
+            other => panic!("expected future issued-at validation error, got {other:?}"),
+        }
+
+        let mut expired_future_claims = claims.clone();
+        expired_future_claims.iat = now.timestamp() + 1;
+        expired_future_claims.exp = now.timestamp() - 1;
+        let expired_future_token = ring.sign(&expired_future_claims)?;
+        assert_eq!(
+            ring.verify_at(&expired_future_token, now),
+            Err(RunJwtError::Expired)
+        );
+
+        let token = ring.sign(&claims)?;
+        let other_run = RunId::generate();
+        assert_eq!(
+            ring.verify_for_run(&token, other_run, 7),
+            Err(RunJwtError::RunMismatch)
+        );
+        assert_eq!(
+            ring.verify_for_run(&token, other_run, 8),
+            Err(RunJwtError::RunMismatch)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn key_id_validation_rotation_errors_and_retire_active() -> Result<(), RunJwtError> {
+        let empty_message = "key id must not be empty";
+        assert_eq!(
+            RunScopedJwtKeyRing::from_seed("", [7_u8; 32]).err(),
+            Some(RunJwtError::Validation(empty_message.to_string()))
+        );
+        assert_eq!(
+            RunScopedJwtKeyRing::from_seed("   ", [7_u8; 32]).err(),
+            Some(RunJwtError::Validation(empty_message.to_string()))
+        );
+        assert_eq!(
+            RunScopedJwtKeyRing::generate("").err(),
+            Some(RunJwtError::Validation(empty_message.to_string()))
+        );
+
+        let mut ring = RunScopedJwtKeyRing::generate("run-k1")?;
+        let claims = test_claims(1, vec!["memory.search"])?;
+        let token = ring.sign(&claims)?;
+
+        assert_eq!(
+            ring.retire_key("run-k1"),
+            Err(RunJwtError::Validation(
+                "cannot retire the active signing key".to_string()
+            ))
+        );
+        assert_eq!(ring.active_key_id(), "run-k1");
+        assert!(ring.verification_key_ids().is_empty());
+
+        assert_eq!(
+            ring.rotate("   "),
+            Err(RunJwtError::Validation(empty_message.to_string()))
+        );
+        assert_eq!(ring.active_key_id(), "run-k1");
+        assert!(ring.verification_key_ids().is_empty());
+
+        assert_eq!(
+            ring.rotate("run-k1"),
+            Err(RunJwtError::Validation(
+                "key id run-k1 already exists".to_string()
+            ))
+        );
+        assert_eq!(ring.active_key_id(), "run-k1");
+        assert!(ring.verification_key_ids().is_empty());
+        assert_eq!(ring.verify(&token)?.kid, "run-k1");
+
+        ring.rotate("run-k2")?;
+        assert_eq!(ring.active_key_id(), "run-k2");
+        assert_eq!(ring.verification_key_ids(), vec!["run-k1".to_string()]);
+
+        assert_eq!(
+            ring.rotate("run-k1"),
+            Err(RunJwtError::Validation(
+                "key id run-k1 already exists".to_string()
+            ))
+        );
+        assert_eq!(
+            ring.rotate("run-k2"),
+            Err(RunJwtError::Validation(
+                "key id run-k2 already exists".to_string()
+            ))
+        );
+        assert_eq!(ring.active_key_id(), "run-k2");
+        assert_eq!(ring.verification_key_ids(), vec!["run-k1".to_string()]);
+        assert_eq!(ring.verify(&token)?.kid, "run-k1");
         Ok(())
     }
 
