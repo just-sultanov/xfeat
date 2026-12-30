@@ -23,6 +23,9 @@ use crate::worker::ca::sha256_hex;
 
 const DEFAULT_JOIN_TOKEN_TTL_SECONDS: i64 = 15 * 60;
 const MAX_JOIN_TOKEN_TTL_SECONDS: i64 = 15 * 60;
+const NODE_COLUMNS: &str = "id, organization_id, name, scope, project_id, owner_user_id, \
+    attestation_status, status, os, arch, supported_isolation_tiers, sandbox_runtimes, \
+    installed_agent_runtimes, labels, max_concurrency, cert_fingerprint, last_heartbeat_at";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -108,35 +111,51 @@ pub(super) struct UpdateNodeRequest {
 
 impl UpdateNodeRequest {
     fn has_immutable_field(&self) -> Option<&'static str> {
-        if self.scope.is_some() {
-            return Some("scope");
-        }
-        if self.project_id.is_some() {
-            return Some("project_id");
-        }
-        if self.owner_user_id.is_some() {
-            return Some("owner_user_id");
-        }
-        if self.attestation_status.is_some() {
-            return Some("attestation_status");
-        }
-        if self.supported_isolation_tiers.is_some() {
-            return Some("supported_isolation_tiers");
-        }
-        if self.sandbox_runtimes.is_some() {
-            return Some("sandbox_runtimes");
-        }
-        if self.installed_agent_runtimes.is_some() {
-            return Some("installed_agent_runtimes");
-        }
-        if self.max_concurrency.is_some() {
-            return Some("max_concurrency");
-        }
-        if self.labels.is_some() {
-            return Some("labels");
-        }
-        None
+        [
+            ("scope", self.scope.is_some()),
+            ("project_id", self.project_id.is_some()),
+            ("owner_user_id", self.owner_user_id.is_some()),
+            ("attestation_status", self.attestation_status.is_some()),
+            (
+                "supported_isolation_tiers",
+                self.supported_isolation_tiers.is_some(),
+            ),
+            ("sandbox_runtimes", self.sandbox_runtimes.is_some()),
+            (
+                "installed_agent_runtimes",
+                self.installed_agent_runtimes.is_some(),
+            ),
+            ("max_concurrency", self.max_concurrency.is_some()),
+            ("labels", self.labels.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(field, present)| present.then_some(field))
     }
+}
+
+fn validate_node_update(request: &UpdateNodeRequest) -> Result<(), AuthError> {
+    if let Some(field) = request.has_immutable_field() {
+        return Err(AuthError::new(
+            422,
+            "IMMUTABLE_NODE_FIELD",
+            format!("HeartbeatNode/PATCH cannot modify immutable node field {field}"),
+        ));
+    }
+    if let Some(status) = request.status.as_deref()
+        && !matches!(status, "online" | "draining" | "offline")
+    {
+        return Err(AuthError::new(
+            422,
+            "IMMUTABLE_NODE_FIELD",
+            "status may only be changed to online, draining or offline; use DELETE to revoke",
+        ));
+    }
+    if let Some(name) = request.name.as_deref()
+        && (name.trim().is_empty() || name.chars().count() > 200)
+    {
+        return Err(AuthError::validation("name must be 1..=200 characters"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -160,25 +179,27 @@ struct NodeDbRow {
     last_heartbeat_at: DateTime<Utc>,
 }
 
-fn node_view(row: NodeDbRow) -> WorkerNodeView {
-    WorkerNodeView {
-        id: row.id,
-        organization_id: row.organization_id,
-        name: row.name,
-        scope: row.scope,
-        project_id: row.project_id,
-        owner_user_id: row.owner_user_id,
-        attestation_status: row.attestation_status,
-        status: row.status,
-        os: row.os,
-        arch: row.arch,
-        supported_isolation_tiers: row.supported_isolation_tiers,
-        sandbox_runtimes: row.sandbox_runtimes,
-        installed_agent_runtimes: row.installed_agent_runtimes,
-        labels: row.labels,
-        max_concurrency: row.max_concurrency,
-        cert_fingerprint: row.cert_fingerprint,
-        last_heartbeat_at: row.last_heartbeat_at,
+impl From<NodeDbRow> for WorkerNodeView {
+    fn from(row: NodeDbRow) -> Self {
+        Self {
+            id: row.id,
+            organization_id: row.organization_id,
+            name: row.name,
+            scope: row.scope,
+            project_id: row.project_id,
+            owner_user_id: row.owner_user_id,
+            attestation_status: row.attestation_status,
+            status: row.status,
+            os: row.os,
+            arch: row.arch,
+            supported_isolation_tiers: row.supported_isolation_tiers,
+            sandbox_runtimes: row.sandbox_runtimes,
+            installed_agent_runtimes: row.installed_agent_runtimes,
+            labels: row.labels,
+            max_concurrency: row.max_concurrency,
+            cert_fingerprint: row.cert_fingerprint,
+            last_heartbeat_at: row.last_heartbeat_at,
+        }
     }
 }
 
@@ -192,12 +213,17 @@ fn require_non_auditor(ctx: &AuthContext) -> Result<(), AuthError> {
     Ok(())
 }
 
-async fn authorize_join_token_request(
-    service: &IamService,
+#[derive(Debug, PartialEq, Eq)]
+struct JoinTokenGrant {
+    project_id: Option<Uuid>,
+    owner_user_id: Option<Uuid>,
+}
+
+fn authorize_join_token_request(
     ctx: &AuthContext,
     scope: WorkerNodeScope,
     project_id: Option<Uuid>,
-) -> Result<(Option<Uuid>, Option<Uuid>), AuthError> {
+) -> Result<JoinTokenGrant, AuthError> {
     require_non_auditor(ctx)?;
     match scope {
         WorkerNodeScope::SharedOrganization => {
@@ -212,7 +238,10 @@ async fn authorize_join_token_request(
                     "organization_admin+ is required for shared_organization join tokens",
                 ));
             }
-            Ok((None, None))
+            Ok(JoinTokenGrant {
+                project_id: None,
+                owner_user_id: None,
+            })
         }
         WorkerNodeScope::ProjectDedicated => {
             let project_id = project_id.ok_or_else(|| {
@@ -224,8 +253,10 @@ async fn authorize_join_token_request(
                     "project_admin on the target project is required",
                 ));
             }
-            let _ = service;
-            Ok((Some(project_id), None))
+            Ok(JoinTokenGrant {
+                project_id: Some(project_id),
+                owner_user_id: None,
+            })
         }
         WorkerNodeScope::PersonalLocal => {
             if project_id.is_some() {
@@ -233,7 +264,10 @@ async fn authorize_join_token_request(
                     "project_id must be omitted for personal_local join tokens",
                 ));
             }
-            Ok((None, Some(ctx.user_id.as_uuid())))
+            Ok(JoinTokenGrant {
+                project_id: None,
+                owner_user_id: Some(ctx.user_id.as_uuid()),
+            })
         }
     }
 }
@@ -248,10 +282,7 @@ async fn insert_join_token(
 ) -> Result<NodeJoinTokenResponse, AuthError> {
     let mut token_bytes = [0_u8; 32];
     fill_random(&mut token_bytes).map_err(|error| AuthError::internal(error.to_string()))?;
-    let token = token_bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let token = super::hex_encode(&token_bytes);
     let token_sha256 = sha256_hex(token.as_bytes());
     let token_id = Uuid::now_v7();
     let expires_at = Utc::now() + Duration::seconds(expires_in_seconds);
@@ -305,8 +336,7 @@ pub(super) async fn create_node_join_token(
             .await?;
     let ctx = super::load_context_snapshot(&service, identity.user_id, organization_id).await?;
     let scope = WorkerNodeScope::parse(&request.scope).map_err(map_policy_error)?;
-    let (project_id, owner_user_id) =
-        authorize_join_token_request(&service, &ctx, scope, request.project_id).await?;
+    let grant = authorize_join_token_request(&ctx, scope, request.project_id)?;
     let ttl = request
         .expires_in_seconds
         .unwrap_or(DEFAULT_JOIN_TOKEN_TTL_SECONDS);
@@ -315,7 +345,15 @@ pub(super) async fn create_node_join_token(
             "expires_in_seconds must be between 1 and 900",
         ));
     }
-    let response = insert_join_token(&service, &ctx, scope, project_id, owner_user_id, ttl).await?;
+    let response = insert_join_token(
+        &service,
+        &ctx,
+        scope,
+        grant.project_id,
+        grant.owner_user_id,
+        ttl,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
@@ -331,33 +369,37 @@ async fn fetch_nodes_for_organization(
             &service.signer,
         )
         .await?;
-    let rows: Vec<NodeDbRow> = sqlx::query_as(
-        "SELECT id, organization_id, name, scope, project_id, owner_user_id, \
-                attestation_status, status, os, arch, supported_isolation_tiers, \
-                sandbox_runtimes, installed_agent_runtimes, labels, max_concurrency, \
-                cert_fingerprint, last_heartbeat_at \
-         FROM worker_nodes ORDER BY created_at DESC, id ASC",
-    )
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(super::map_sql_error)?;
+    let query = format!("SELECT {NODE_COLUMNS} FROM worker_nodes ORDER BY created_at DESC, id ASC");
+    let rows: Vec<NodeDbRow> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(super::map_sql_error)?;
     tx.rollback().await?;
     let all = ctx.organization_role.is_admin_or_owner();
     let mut items = Vec::new();
     for row in rows {
-        let view = node_view(row);
-        let visible = all
-            || (view.scope == "personal_local"
-                && view.owner_user_id == Some(ctx.user_id.as_uuid()))
-            || (view.scope == "project_dedicated"
-                && view
-                    .project_id
-                    .is_some_and(|project_id| ctx.can_manage_project(project_id)));
+        let visible =
+            all || node_owned_or_managed_by(ctx, &row.scope, row.owner_user_id, row.project_id);
         if visible {
-            items.push(view);
+            items.push(row.into());
         }
     }
     Ok(items)
+}
+
+fn node_owned_or_managed_by(
+    ctx: &AuthContext,
+    scope: &str,
+    owner_user_id: Option<Uuid>,
+    project_id: Option<Uuid>,
+) -> bool {
+    match scope {
+        "personal_local" => owner_user_id == Some(ctx.user_id.as_uuid()),
+        "project_dedicated" => {
+            project_id.is_some_and(|project_id| ctx.can_manage_project(project_id))
+        }
+        _ => false,
+    }
 }
 
 pub(super) async fn list_nodes(
@@ -404,17 +446,12 @@ async fn find_node(
                 &service.signer,
             )
             .await?;
-        let row: Option<NodeDbRow> = sqlx::query_as(
-            "SELECT id, organization_id, name, scope, project_id, owner_user_id, \
-                    attestation_status, status, os, arch, supported_isolation_tiers, \
-                    sandbox_runtimes, installed_agent_runtimes, labels, max_concurrency, \
-                    cert_fingerprint, last_heartbeat_at \
-             FROM worker_nodes WHERE id = $1",
-        )
-        .bind(node_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(super::map_sql_error)?;
+        let query = format!("SELECT {NODE_COLUMNS} FROM worker_nodes WHERE id = $1");
+        let row: Option<NodeDbRow> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+            .bind(node_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(super::map_sql_error)?;
         tx.rollback().await?;
         if let Some(row) = row {
             return Ok(Some((ctx, row)));
@@ -428,14 +465,7 @@ fn authorize_node_management(ctx: &AuthContext, node: &NodeDbRow) -> Result<(), 
     if ctx.organization_role.is_admin_or_owner() {
         return Ok(());
     }
-    let allowed = match node.scope.as_str() {
-        "personal_local" => node.owner_user_id == Some(ctx.user_id.as_uuid()),
-        "project_dedicated" => node
-            .project_id
-            .is_some_and(|project_id| ctx.can_manage_project(project_id)),
-        _ => false,
-    };
-    if allowed {
+    if node_owned_or_managed_by(ctx, &node.scope, node.owner_user_id, node.project_id) {
         Ok(())
     } else {
         Err(AuthError::forbidden(
@@ -453,27 +483,7 @@ pub(super) async fn update_node(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: UpdateNodeRequest = parse_json_body(&body)?;
-    if let Some(field) = request.has_immutable_field() {
-        return Err(AuthError::new(
-            422,
-            "IMMUTABLE_NODE_FIELD",
-            format!("HeartbeatNode/PATCH cannot modify immutable node field {field}"),
-        ));
-    }
-    if let Some(status) = request.status.as_deref()
-        && !matches!(status, "online" | "draining" | "offline")
-    {
-        return Err(AuthError::new(
-            422,
-            "IMMUTABLE_NODE_FIELD",
-            "status may only be changed to online, draining or offline; use DELETE to revoke",
-        ));
-    }
-    if let Some(name) = request.name.as_deref()
-        && (name.trim().is_empty() || name.chars().count() > 200)
-    {
-        return Err(AuthError::validation("name must be 1..=200 characters"));
-    }
+    validate_node_update(&request)?;
     let Some((ctx, node)) = find_node(&service, identity.user_id, node_id).await? else {
         return Err(AuthError::not_found("worker node not found"));
     };
@@ -486,25 +496,22 @@ pub(super) async fn update_node(
             &service.signer,
         )
         .await?;
-    let updated: Option<NodeDbRow> = sqlx::query_as(
+    let query = format!(
         "UPDATE worker_nodes SET name = COALESCE($2, name), status = COALESCE($3, status) \
-         WHERE id = $1 \
-         RETURNING id, organization_id, name, scope, project_id, owner_user_id, \
-                   attestation_status, status, os, arch, supported_isolation_tiers, \
-                   sandbox_runtimes, installed_agent_runtimes, labels, max_concurrency, \
-                   cert_fingerprint, last_heartbeat_at",
-    )
-    .bind(node_id)
-    .bind(request.name.as_deref().map(str::trim))
-    .bind(request.status.as_deref())
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(super::map_sql_error)?;
+         WHERE id = $1 RETURNING {NODE_COLUMNS}"
+    );
+    let updated: Option<NodeDbRow> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .bind(node_id)
+        .bind(request.name.as_deref().map(str::trim))
+        .bind(request.status.as_deref())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(super::map_sql_error)?;
     tx.commit().await?;
     let Some(row) = updated else {
         return Err(AuthError::not_found("worker node not found"));
     };
-    Ok((StatusCode::OK, Json(node_view(row))).into_response())
+    Ok((StatusCode::OK, Json(WorkerNodeView::from(row))).into_response())
 }
 
 pub(super) async fn delete_node(
@@ -542,4 +549,450 @@ pub(super) async fn delete_node(
     .map_err(super::map_sql_error)?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::auth_context::{OrganizationRole, ProjectRole};
+    use xfeat_core::{OrganizationId, OrganizationMemberId, UserId};
+
+    fn test_context(role: OrganizationRole) -> AuthContext {
+        AuthContext {
+            user_id: UserId::generate(),
+            organization_id: OrganizationId::generate(),
+            organization_member_id: OrganizationMemberId::generate(),
+            organization_role: role,
+            project_roles: BTreeMap::new(),
+            allow_self_approval: false,
+        }
+    }
+
+    fn assert_error(
+        result: Result<impl std::fmt::Debug, AuthError>,
+        status: u16,
+        code: &str,
+        message: &str,
+    ) {
+        let Err(error) = result else {
+            panic!("expected error {code}");
+        };
+        assert_eq!(error.status(), status);
+        assert_eq!(error.code(), code);
+        assert_eq!(error.message(), message);
+    }
+
+    fn set_immutable_field(request: &mut UpdateNodeRequest, field: &str) {
+        match field {
+            "scope" => request.scope = Some(Value::Null),
+            "project_id" => request.project_id = Some(Value::Null),
+            "owner_user_id" => request.owner_user_id = Some(Value::Null),
+            "attestation_status" => request.attestation_status = Some(Value::Null),
+            "supported_isolation_tiers" => {
+                request.supported_isolation_tiers = Some(Value::Null);
+            }
+            "sandbox_runtimes" => request.sandbox_runtimes = Some(Value::Null),
+            "installed_agent_runtimes" => {
+                request.installed_agent_runtimes = Some(Value::Null);
+            }
+            "max_concurrency" => request.max_concurrency = Some(Value::Null),
+            "labels" => request.labels = Some(Value::Null),
+            _ => panic!("unknown immutable field {field}"),
+        }
+    }
+
+    fn test_node_row(
+        scope: &str,
+        project_id: Option<Uuid>,
+        owner_user_id: Option<Uuid>,
+    ) -> NodeDbRow {
+        NodeDbRow {
+            id: Uuid::now_v7(),
+            organization_id: Uuid::now_v7(),
+            name: "node".to_string(),
+            scope: scope.to_string(),
+            project_id,
+            owner_user_id,
+            attestation_status: "attested".to_string(),
+            status: "online".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            supported_isolation_tiers: vec!["microvm".to_string()],
+            sandbox_runtimes: vec!["kata".to_string()],
+            installed_agent_runtimes: vec!["claude_code_cli".to_string()],
+            labels: Value::Null,
+            max_concurrency: 1,
+            cert_fingerprint: "fingerprint".to_string(),
+            last_heartbeat_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn immutable_field_reports_first_present_in_canonical_order() {
+        const IMMUTABLE_FIELDS: [&str; 9] = [
+            "scope",
+            "project_id",
+            "owner_user_id",
+            "attestation_status",
+            "supported_isolation_tiers",
+            "sandbox_runtimes",
+            "installed_agent_runtimes",
+            "max_concurrency",
+            "labels",
+        ];
+
+        for field in IMMUTABLE_FIELDS {
+            let mut request = UpdateNodeRequest::default();
+            set_immutable_field(&mut request, field);
+            assert_eq!(request.has_immutable_field(), Some(field));
+        }
+
+        for (index, expected) in IMMUTABLE_FIELDS.iter().enumerate() {
+            let mut request = UpdateNodeRequest::default();
+            for field in &IMMUTABLE_FIELDS[index..] {
+                set_immutable_field(&mut request, field);
+            }
+            assert_eq!(request.has_immutable_field(), Some(*expected));
+        }
+
+        assert_eq!(UpdateNodeRequest::default().has_immutable_field(), None);
+    }
+
+    #[test]
+    fn validate_node_update_checks_immutable_then_status_then_name() {
+        let request = UpdateNodeRequest {
+            labels: Some(Value::Null),
+            status: Some("revoked".to_string()),
+            name: Some(String::new()),
+            ..UpdateNodeRequest::default()
+        };
+        assert_error(
+            validate_node_update(&request),
+            422,
+            "IMMUTABLE_NODE_FIELD",
+            "HeartbeatNode/PATCH cannot modify immutable node field labels",
+        );
+
+        let request = UpdateNodeRequest {
+            status: Some("revoked".to_string()),
+            name: Some(String::new()),
+            ..UpdateNodeRequest::default()
+        };
+        assert_error(
+            validate_node_update(&request),
+            422,
+            "IMMUTABLE_NODE_FIELD",
+            "status may only be changed to online, draining or offline; use DELETE to revoke",
+        );
+
+        for name in [String::new(), " ".to_string(), "x".repeat(201)] {
+            let request = UpdateNodeRequest {
+                name: Some(name),
+                ..UpdateNodeRequest::default()
+            };
+            assert_error(
+                validate_node_update(&request),
+                422,
+                "VALIDATION_FAILED",
+                "name must be 1..=200 characters",
+            );
+        }
+
+        for status in ["online", "draining", "offline"] {
+            let request = UpdateNodeRequest {
+                name: Some("x".repeat(200)),
+                status: Some(status.to_string()),
+                ..UpdateNodeRequest::default()
+            };
+            assert!(
+                validate_node_update(&request).is_ok(),
+                "expected status {status} with a 200-character name to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn authorize_join_token_request_enforces_role_and_scope_rules() {
+        let project_id = Uuid::now_v7();
+        let auditor = test_context(OrganizationRole::OrganizationAuditor);
+        assert_error(
+            authorize_join_token_request(
+                &auditor,
+                WorkerNodeScope::SharedOrganization,
+                Some(project_id),
+            ),
+            403,
+            "NODE_BOARD_FORBIDDEN",
+            "auditors cannot manage worker nodes",
+        );
+
+        let member = test_context(OrganizationRole::OrganizationMember);
+        assert_error(
+            authorize_join_token_request(
+                &member,
+                WorkerNodeScope::SharedOrganization,
+                Some(project_id),
+            ),
+            422,
+            "VALIDATION_FAILED",
+            "project_id must be omitted for shared_organization join tokens",
+        );
+        assert_error(
+            authorize_join_token_request(&member, WorkerNodeScope::SharedOrganization, None),
+            403,
+            "NODE_JOIN_TOKEN_FORBIDDEN",
+            "organization_admin+ is required for shared_organization join tokens",
+        );
+
+        let admin = test_context(OrganizationRole::OrganizationAdmin);
+        let Ok(grant) =
+            authorize_join_token_request(&admin, WorkerNodeScope::SharedOrganization, None)
+        else {
+            panic!("expected shared_organization grant");
+        };
+        assert_eq!(
+            grant,
+            JoinTokenGrant {
+                project_id: None,
+                owner_user_id: None,
+            }
+        );
+
+        assert_error(
+            authorize_join_token_request(&member, WorkerNodeScope::ProjectDedicated, None),
+            422,
+            "VALIDATION_FAILED",
+            "project_id is required for project_dedicated join tokens",
+        );
+        assert_error(
+            authorize_join_token_request(
+                &member,
+                WorkerNodeScope::ProjectDedicated,
+                Some(project_id),
+            ),
+            403,
+            "NODE_JOIN_TOKEN_FORBIDDEN",
+            "project_admin on the target project is required",
+        );
+
+        let mut project_admin = test_context(OrganizationRole::OrganizationMember);
+        project_admin
+            .project_roles
+            .insert(project_id, ProjectRole::ProjectAdmin);
+        let Ok(grant) = authorize_join_token_request(
+            &project_admin,
+            WorkerNodeScope::ProjectDedicated,
+            Some(project_id),
+        ) else {
+            panic!("expected project_dedicated grant");
+        };
+        assert_eq!(
+            grant,
+            JoinTokenGrant {
+                project_id: Some(project_id),
+                owner_user_id: None,
+            }
+        );
+
+        assert_error(
+            authorize_join_token_request(&member, WorkerNodeScope::PersonalLocal, Some(project_id)),
+            422,
+            "VALIDATION_FAILED",
+            "project_id must be omitted for personal_local join tokens",
+        );
+        let Ok(grant) = authorize_join_token_request(&member, WorkerNodeScope::PersonalLocal, None)
+        else {
+            panic!("expected personal_local grant");
+        };
+        assert_eq!(
+            grant,
+            JoinTokenGrant {
+                project_id: None,
+                owner_user_id: Some(member.user_id.as_uuid()),
+            }
+        );
+    }
+
+    #[test]
+    fn node_owned_or_managed_by_matches_scope_and_roles() {
+        let project_id = Uuid::now_v7();
+        let other_project_id = Uuid::now_v7();
+        let member = test_context(OrganizationRole::OrganizationMember);
+        let mut project_admin = test_context(OrganizationRole::OrganizationMember);
+        project_admin
+            .project_roles
+            .insert(project_id, ProjectRole::ProjectAdmin);
+        let admin = test_context(OrganizationRole::OrganizationAdmin);
+
+        assert!(node_owned_or_managed_by(
+            &member,
+            "personal_local",
+            Some(member.user_id.as_uuid()),
+            None,
+        ));
+        assert!(!node_owned_or_managed_by(
+            &member,
+            "personal_local",
+            Some(UserId::generate().as_uuid()),
+            None,
+        ));
+        assert!(!node_owned_or_managed_by(
+            &member,
+            "personal_local",
+            None,
+            None,
+        ));
+
+        assert!(node_owned_or_managed_by(
+            &project_admin,
+            "project_dedicated",
+            None,
+            Some(project_id),
+        ));
+        assert!(node_owned_or_managed_by(
+            &admin,
+            "project_dedicated",
+            None,
+            Some(other_project_id),
+        ));
+        assert!(!node_owned_or_managed_by(
+            &member,
+            "project_dedicated",
+            None,
+            Some(project_id),
+        ));
+        assert!(!node_owned_or_managed_by(
+            &project_admin,
+            "project_dedicated",
+            None,
+            None,
+        ));
+
+        for role in [ProjectRole::ProjectViewer, ProjectRole::ProjectMember] {
+            let mut project_role = test_context(OrganizationRole::OrganizationMember);
+            project_role.project_roles.insert(project_id, role);
+            assert!(
+                !node_owned_or_managed_by(
+                    &project_role,
+                    "project_dedicated",
+                    None,
+                    Some(project_id),
+                ),
+                "expected {role:?} not to manage a project_dedicated node"
+            );
+        }
+
+        assert!(!node_owned_or_managed_by(
+            &admin,
+            "shared_organization",
+            Some(admin.user_id.as_uuid()),
+            None,
+        ));
+        assert!(!node_owned_or_managed_by(
+            &admin,
+            "unknown_scope",
+            Some(admin.user_id.as_uuid()),
+            Some(project_id),
+        ));
+    }
+
+    #[test]
+    fn authorize_node_management_enforces_auditor_and_role_rules() {
+        let auditor = test_context(OrganizationRole::OrganizationAuditor);
+        let own_personal = test_node_row("personal_local", None, Some(auditor.user_id.as_uuid()));
+        assert_error(
+            authorize_node_management(&auditor, &own_personal),
+            403,
+            "NODE_BOARD_FORBIDDEN",
+            "auditors cannot manage worker nodes",
+        );
+
+        for role in [
+            OrganizationRole::OrganizationOwner,
+            OrganizationRole::OrganizationAdmin,
+        ] {
+            let admin = test_context(role);
+            let shared = test_node_row("shared_organization", None, None);
+            assert!(
+                authorize_node_management(&admin, &shared).is_ok(),
+                "expected {role:?} to manage a shared_organization node"
+            );
+        }
+
+        let member = test_context(OrganizationRole::OrganizationMember);
+        let other_personal =
+            test_node_row("personal_local", None, Some(UserId::generate().as_uuid()));
+        assert_error(
+            authorize_node_management(&member, &other_personal),
+            403,
+            "NODE_MANAGEMENT_FORBIDDEN",
+            "the authenticated role cannot manage this worker node",
+        );
+
+        let project_id = Uuid::now_v7();
+        let mut project_admin = test_context(OrganizationRole::OrganizationMember);
+        project_admin
+            .project_roles
+            .insert(project_id, ProjectRole::ProjectAdmin);
+        let dedicated = test_node_row("project_dedicated", Some(project_id), None);
+        assert!(authorize_node_management(&project_admin, &dedicated).is_ok());
+    }
+
+    #[test]
+    fn worker_node_view_maps_every_node_row_field() {
+        let id = Uuid::now_v7();
+        let organization_id = Uuid::now_v7();
+        let project_id = Uuid::now_v7();
+        let owner_user_id = Uuid::now_v7();
+        let Some(last_heartbeat_at) = DateTime::<Utc>::from_timestamp(1_700_000_000, 0) else {
+            panic!("expected valid heartbeat timestamp");
+        };
+        let row = NodeDbRow {
+            id,
+            organization_id,
+            name: "node-alpha".to_string(),
+            scope: "project_dedicated".to_string(),
+            project_id: Some(project_id),
+            owner_user_id: Some(owner_user_id),
+            attestation_status: "attested".to_string(),
+            status: "online".to_string(),
+            os: "linux".to_string(),
+            arch: "aarch64".to_string(),
+            supported_isolation_tiers: vec!["microvm".to_string()],
+            sandbox_runtimes: vec!["kata".to_string()],
+            installed_agent_runtimes: vec!["claude_code_cli".to_string()],
+            labels: serde_json::json!({"zone": "west"}),
+            max_concurrency: 7,
+            cert_fingerprint: "fingerprint-abc".to_string(),
+            last_heartbeat_at,
+        };
+        let view = WorkerNodeView::from(row);
+        let Ok(serialized) = serde_json::to_value(&view) else {
+            panic!("expected worker node view to serialize");
+        };
+        assert_eq!(
+            serialized,
+            serde_json::json!({
+                "id": id,
+                "organization_id": organization_id,
+                "name": "node-alpha",
+                "scope": "project_dedicated",
+                "project_id": project_id,
+                "owner_user_id": owner_user_id,
+                "attestation_status": "attested",
+                "status": "online",
+                "os": "linux",
+                "arch": "aarch64",
+                "supported_isolation_tiers": ["microvm"],
+                "sandbox_runtimes": ["kata"],
+                "installed_agent_runtimes": ["claude_code_cli"],
+                "labels": {"zone": "west"},
+                "max_concurrency": 7,
+                "cert_fingerprint": "fingerprint-abc",
+                "last_heartbeat_at": last_heartbeat_at,
+            })
+        );
+    }
 }
