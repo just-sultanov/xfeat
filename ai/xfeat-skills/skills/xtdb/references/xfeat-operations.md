@@ -158,7 +158,7 @@ Strict sequence from `docs/process/dr-runbook.md` "Organization purge teardown c
 - WORM production hardening: deployment readiness Object Lock preflight, separation of WORM credentials, denial of retention/legal-hold/delete-version/bypass permissions to the application writer, legal/privacy retention sign-off; ledger/audit fields remain potentially pseudonymous personal data, not "0 PII" (`XF-17`/`XF-43`/`XF-60`).
 - Restore automation with signed roles/functions, `finalize_erased_user_if_orphaned`, and measured profile RPO/RTO restore drills (`XF-43`/`XF-60`).
 - `XTDB_SKIP_DBS` on the team Kafka/S3 profile and its purge/restore interaction (`XF-9`/`XF-43`/`XF-60`).
-- Multi-region XTDB HA is outside v1.0; no 2.3/2.2.2 features until an explicit upgrade and re-verification; XTQL/ADBC/Flight SQL and analytical exports (`arrow-flight`) remain unused/post-v1.0.
+- Multi-region XTDB HA is outside v1.0; no 2.2.2+ features until an explicit upgrade and re-verification; XTQL/ADBC/Flight SQL and analytical exports (`arrow-flight`) remain unused/post-v1.0.
 
 **Safety rules:**
 
@@ -174,5 +174,5 @@ Strict sequence from `docs/process/dr-runbook.md` "Organization purge teardown c
 ## Owning tasks and local evidence
 
 - Owning tasks: `XF-43` (subject `ERASE` and organization purge production implementation, GC horizon, purge orchestrator), `XF-9` (backup/restore, external Erasure Ledger, WORM drill; restricted go), `XF-60` (production deployment manifests, Kafka durability, restore automation, measured RPO/RTO), `XF-17` (tenant router/repository, pgwire router, WORM exporter), `XF-18` (Projector, Reconciler, leader leases, failover), with `XF-30`/`XF-21` for chaos readiness and source-log recovery.
-- Local sources: `docs/architecture/data-and-storage.md`, `docs/architecture/security.md`, `docs/architecture/privacy-and-erasure.md`, `docs/adr/0002-xtdb-isolation-modes-and-worm-audit.md`, `docs/process/dr-runbook.md`, `docs/reference/sources.md`, `docs/reference/database/xtdb-schema.sql`, `docs/reference/database/postgres-schema.sql`, `docs/domain-model.md`, `deploy/xtdb/config.yaml`, `deploy/docker-compose.dev.yml`, `crates/xfeat-xtdb/src/attach.rs`, `router.rs`, `pgwire_router.rs`, `client.rs`, `repository.rs`; spikes `docs/spikes/XF-2.md`, `XF-3.md`, `XF-4.md`, `XF-9.md`, `XF-14.md`, `XF-17.md`, `XF-18.md`.
+- Local sources: `docs/architecture/data-and-storage.md`, `docs/architecture/security.md`, `docs/architecture/privacy-and-erasure.md`, `docs/adr/0002-xtdb-isolation-modes-and-worm-audit.md`, `docs/process/dr-runbook.md`, `docs/reference/sources.md`, `docs/reference/xtdb-upstream-deltas.md`, `docs/reference/database/xtdb-schema.sql`, `docs/reference/database/postgres-schema.sql`, `docs/domain-model.md`, `deploy/xtdb/config.yaml`, `deploy/docker-compose.dev.yml`, `crates/xfeat-xtdb/src/attach.rs`, `router.rs`, `pgwire_router.rs`, `client.rs`, `repository.rs`; spikes `docs/spikes/XF-2.md`, `XF-3.md`, `XF-4.md`, `XF-9.md`, `XF-14.md`, `XF-17.md`, `XF-18.md`.
 - Pinned version, discrepancies, and traps: `references/xfeat-pinned-2.2.1.md`; hard guardrails: `references/xfeat-guardrails.md`.

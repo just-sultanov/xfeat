@@ -80,7 +80,7 @@ Client summary for XTDB 2.x. The upstream documentation snapshot at commit [`115
 
 ## Rust ADBC
 
-- There is no pure-Rust Flight SQL ADBC driver documented. The documented stack uses `adbc_core` + `adbc_driver_manager` (which loads the native `libadbc_driver_flightsql` shared library) plus the `adbc-driver-flightsql` shim crate whose build script downloads the native library from the PyPI wheel and exposes `DRIVER_PATH`. Set `ADBC_FLIGHTSQL_VERSION=1.11.0` on the first build; the shim defaults to native driver v1.9.0, which is too old because ingest option keys (`adbc.ingest.target_table`, `adbc.ingest.mode`) landed in 1.10.0 and 1.11.0 cleaned up option dispatch.
+- The upstream documented Rust stack uses `adbc_core` + `adbc_driver_manager` (which loads the native `libadbc_driver_flightsql` shared library) plus the `adbc-driver-flightsql` shim crate whose build script downloads the native library from the PyPI wheel and exposes `DRIVER_PATH`. Set `ADBC_FLIGHTSQL_VERSION=1.11.0` on the first build; the shim defaults to native driver v1.9.0, which is too old because ingest option keys (`adbc.ingest.target_table`, `adbc.ingest.mode`) landed in 1.10.0 and 1.11.0 cleaned up option dispatch. XFeat has not verified any pure-Rust Flight SQL client and does not use ADBC/Flight SQL (`docs/reference/xtdb-upstream-deltas.md`, D11).
 - The documented example pins a compatible set exactly and warns to change them together:
 
 ```toml

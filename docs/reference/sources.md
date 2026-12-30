@@ -4,7 +4,7 @@ _Date of verification of official sources and versions for revision 7: **2026-12
 
 ### Official sources
 
-1. **XTDB 2.2.1 (MPL-2.0):** <https://docs.xtdb.com/> | <https://github.com/xtdb/xtdb/releases>
+1. **XTDB 2.2.1 (MPL-2.0):** <https://docs.xtdb.com/> | <https://github.com/xtdb/xtdb/releases>; local upstream-delta register: [docs/reference/xtdb-upstream-deltas.md](xtdb-upstream-deltas.md). Re-verification trigger: on every XTDB image bump (tag or digest change), re-check every register row against the new pinned image, update both the register and the `xtdb` skill, require a spike for behavior changes, and synchronize the owning task and review control.
 2. **GPUI (`zed-industries/gpui`, `0.3.0`, pre-1.0, Apache-2.0):** <https://github.com/zed-industries/gpui> | <https://docs.rs/gpui>
 3. **PostgreSQL 19.0 (released 2026-11-19; 18.7 remains a separate supported branch) and `pgvector` 1.0.0 (2026-12-08):** <https://www.postgresql.org/docs/release/19.0/> | <https://www.postgresql.org/support/versioning/> | <https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md>
 4. **SeaweedFS 4.x (`4.59`, release published 2026-12-21, Apache-2.0):** <https://github.com/seaweedfs/seaweedfs/releases>; Compliance Object Lock, legal hold and delete-denial behavior were verified on the pinned image digest in Block 0 (`XF-9`); production IAM restrictions and legal retention sign-off remain downstream obligations.

@@ -8,7 +8,7 @@ XFeat-only reference. It pins the XTDB version, source precedence, verified evid
 - [Authoritative sources and precedence](#authoritative-sources-and-precedence)
 - [Upstream documentation snapshot](#upstream-documentation-snapshot)
 - [Verified facts from Block 0 spikes](#verified-facts-from-block-0-spikes)
-- [Upstream versus XFeat discrepancies (issue #103)](#upstream-versus-xfeat-discrepancies-issue-103)
+- [Upstream versus XFeat discrepancies](#upstream-versus-xfeat-discrepancies)
 - [Why ADBC and Flight SQL are not used](#why-adbc-and-flight-sql-are-not-used)
 - [2.2.2 and later trap list](#222-and-later-trap-list)
 - [Requires verification register](#requires-verification-register)
@@ -21,7 +21,7 @@ XFeat-only reference. It pins the XTDB version, source precedence, verified evid
   `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c`
 - The image reports `Starting 2.2.1 [73ec0f0]` at startup. The `xtdb-aws` variant is used because the standalone image does not include the Kafka log module (`docs/spikes/XF-1.md`).
 - Companion pinned stack: Apache Kafka `4.4.0` (`sha256:833b867a...`), SeaweedFS `4.59` (`sha256:99e4fa17...`), PostgreSQL `19` + `pgvector 1.0` (`pgvector/pgvector:1.0.0-pg19@sha256:98295009...`), Keycloak `26.8.4`, Caddy `2.11.9`; Rust `1.100.1`, `tokio-postgres 0.7.19`, `deadpool-postgres 0.15.0`, `chrono 0.4.46`, `uuid 1.30.0`, `serde_json 1.0.157`. Exact pins are a compatible verified set; floating `latest` is forbidden and upgrades require re-verification of the semantics in this file.
-- Full pin and verification register: `docs/reference/sources.md`; deployment configuration: `deploy/xtdb/config.yaml`, `deploy/docker-compose.dev.yml`.
+- Full pin and verification register: `docs/reference/sources.md`; local upstream-delta register: `docs/reference/xtdb-upstream-deltas.md`; deployment configuration: `deploy/xtdb/config.yaml`, `deploy/docker-compose.dev.yml`.
 
 ## Authoritative sources and precedence
 
@@ -31,12 +31,12 @@ Read sources in this order; earlier sources win on conflict:
 2. `docs/architecture/*` (notably `data-and-storage.md`, `security.md`, `privacy-and-erasure.md`, `api-contracts.md`), `docs/adr/*` (notably `0002-xtdb-isolation-modes-and-worm-audit.md`), `docs/reference/database/xtdb-schema.sql`, `docs/domain-model.md`, `docs/process/dr-runbook.md`, `docs/reference/sources.md`, and `docs/spikes/XF-*.md` — local architecture, schema, runbooks, and verified spike evidence.
 3. Upstream XTDB documentation snapshot (see below) — orientation only for the pinned version; it describes `main`, not necessarily 2.2.1.
 
-On any XTDB image bump, re-check every row in the discrepancy register and the `[REQUIRES VERIFICATION]` items against the new image before widening the pin. Behavior changes require a spike on the pinned image and synchronization with the owning task and review control.
+On any XTDB image bump (any change to tag or digest), follow the re-verification trigger in `docs/reference/xtdb-upstream-deltas.md`: re-check every row in the discrepancy register and the `[REQUIRES VERIFICATION]` items against the new pinned image and new upstream documentation snapshot before widening the pin, update both the register and this skill, and require a spike on the pinned image plus synchronization with the owning task and affected `R7-*` review control for any behavior change.
 
 ## Upstream documentation snapshot
 
-- The upstream tree at [`docs/src/content/docs` at commit `115c2c2d76b6bda3200ae979e1be377e5be6c432`](https://github.com/xtdb/xtdb/tree/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs) (2026-12-24) contains 108 files, including 92 Markdown/MDX documentation pages. GitHub issue #103 records the comparison against XFeat evidence (repository `just-sultanov/xfeat`).
-- Several pages already carry `v2.2.2` changelog entries and some mention `v2.3.0` previews. This is an immutable snapshot of upstream `main`, not a 2.2.1 specification.
+- The upstream tree at [`docs/src/content/docs` at commit `115c2c2d76b6bda3200ae979e1be377e5be6c432`](https://github.com/xtdb/xtdb/tree/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs) (2026-12-24) contains 108 files, including 92 Markdown/MDX documentation pages. The comparison against XFeat evidence is the local register `docs/reference/xtdb-upstream-deltas.md` (provenance: repository issue #103 in `just-sultanov/xfeat`).
+- Several pages already carry `v2.2.2` changelog entries; the snapshot contains no `v2.3.0` material. This is an immutable snapshot of upstream `main`, not a 2.2.1 specification.
 - Personal reading notes are transient and not part of the repository; use the local evidence files listed below for durable links.
 
 ## Verified facts from Block 0 spikes
@@ -114,29 +114,29 @@ All verified on the pinned XTDB `2.2.1` image.
 - SIGKILL leader failover measured ~14.9 s (remaining lease + detection/promotion); standby takes over after `lease_expires_at < database_now()`, epoch increments, projections and WORM export recover without duplicates or gaps.
 - `/healthz/ready` behavior on an empty primary Kafka database is unchanged; production composite readiness remains `XF-30`/`XF-60`.
 
-## Upstream versus XFeat discrepancies (issue #103)
+## Upstream versus XFeat discrepancies
 
-The register was filed as repository issue #103. Condensed summary:
+The full durable register is `docs/reference/xtdb-upstream-deltas.md` (provenance: repository issue #103). Condensed summary:
 
-- **D1 — Upstream docs include 2.2.2 and 2.3.0 material; XFeat pins 2.2.1.** Pages at the snapshot commit include 2.2.2 changelogs (config/compactor format, SQL queries/outer joins/UNNEST naming, data types, aggregates, table functions, URI, XTQL `left-join`) and 2.3 preview notes. XFeat spike evidence is 2.2.1 only. Impact: exclude 2.2.2+ syntax/configuration from XFeat guidance; re-verify on upgrade.
+- **D1 — Upstream snapshot includes 2.2.2 material; XFeat pins 2.2.1.** Pages at the snapshot commit include 2.2.2 changelogs (config/compactor format, SQL queries/outer joins/UNNEST naming, data types, aggregates, table functions, URI, XTQL `left-join`); the snapshot contains no 2.3.0 material, and `ops/config.md` documents the v2.2.2 compactor historical format with an early 2.2.1 opt-in (`XTDB_COMPACTOR_221_OPT_IN=true`). XFeat spike evidence is 2.2.1 only. Impact: exclude 2.2.2+ syntax/configuration from XFeat guidance; re-verify on upgrade.
 - **D2 — `ERASE` is logically irrevocable but superseded object-store files persist until GC.** Upstream states `ERASE` removes documents for all valid/system time; XF-3/XF-9 verify immediate logical absence and clean new compacted files, but old L0/L1 files retain erased bytes until `garbageCollector.blocksToKeep` (10) and `garbageLifetime` (24 h). There is no per-erasure compaction-complete API. Impact: never claim immediate physical destruction; require absence queries, block-upload timestamp, compactor metrics, and GC/prefix cleanup where physical destruction is claimed (`XF-43`/`XF-9`).
 - **D3 — Role membership grants no object privileges; no `REVOKE ATTACH DATABASE`.** Upstream authorization docs describe `GRANT`/`REVOKE` roles and `xt.role_membership` and can read as table authorization. XF-2 verifies roles are recorded but grant no object privileges and do not restrict cross-database access. Impact: never present XTDB roles as tenant isolation; use the `XtdbClient` validator, optional pgwire router allowlist, and `dedicated_cluster` (`docs/adr/0002-xtdb-isolation-modes-and-worm-audit.md`, `docs/architecture/security.md`).
 - **D4 — Cross-database queries are supported upstream but forbidden in XFeat application SQL.** Upstream documents three-part `database.schema.table` queries. XFeat's `XtdbClient` static validator rejects cross-database qualified references and `ATTACH`/`DETACH` (`crates/xfeat-xtdb/src/client.rs`, `docs/spikes/XF-17.md`), and architecture requires reconnecting to the organization database. Impact: route to the correct database connection/pool; never use cross-database names in application SQL.
 - **D5 — `DETACH` returns before teardown; permanent dormant removal is not verified by XFeat.** Upstream documents asynchronous `DETACH` and permanent removal of a dormant database. XF-9 measured return in ~14 ms versus teardown after 16 probes (~434 ms); XF-4 did not exercise permanent dormant `DETACH`. `DETACH` leaves S3 prefixes, Kafka topics, and shared `diskCache` entries; deleting cache files under a running node breaks neighboring databases. Impact: never set `storage_detached_at` on command return; require the teardown probe plus explicit cleanup; mark permanent dormant `DETACH` as `[REQUIRES VERIFICATION]` (`XF-43`/`XF-9`).
 - **D6 — Configuration snippets are inconsistent and must be validated on 2.2.1.** Upstream `about/dbs-in-xtdb.md` shows `storage: !S3`, while `ops/config/storage.md` shows `storage: !Remote` with `objectStore: !S3` and top-level `diskCache`. XFeat's verified `deploy/xtdb/config.yaml` and fixtures use `storage: !Remote` + `objectStore: !S3` with top-level `diskCache`. Impact: do not copy upstream `ATTACH` snippets without validating on the pinned image; keep the verified shape.
 - **D7 — `/healthz/ready` did not respond on an empty primary Kafka database.** Upstream documents started/alive/ready with critical database semantics. XF-17/XF-18 observed `/healthz/ready` not returning on an empty primary Kafka database while pgwire and the node were healthy; XFeat waits for `Node started`. XFeat does not mark secondary organizations `critical: true`. Impact: do not treat `/healthz/ready` as the sole startup gate for team Kafka/S3; production composite readiness remains `XF-30`/`XF-60`.
-- **D8 — Backup/restore differs: upstream storage-first with optional log vs XFeat coordinated restore and mandatory Erasure Ledger replay.** Upstream says storage is primary and log backup is optional for lower RPO; back up storage before log and bump/reset the epoch on mismatch. XFeat `docs/process/dr-runbook.md` and XF-9 require coordinated restoration of PostgreSQL, XTDB log, XTDB S3, and SeaweedFS state, plus mandatory external Erasure Ledger replay before traffic to prevent erased-data resurrection. Impact: do not repeat "log backup optional" as XFeat guidance; preserve ledger replay as a hard precondition (`XF-9`/`XF-14`/`XF-60`).
+- **D8 — Backup/restore differs: upstream storage-first with optional log vs XFeat coordinated restore and mandatory Erasure Ledger replay.** Upstream says storage is primary and log backup is optional for lower RPO; back up storage before log and bump/reset the epoch on mismatch. XFeat `docs/process/dr-runbook.md` and XF-9 require coordinated restoration of PostgreSQL, XTDB log, XTDB S3, and SeaweedFS data state (`xfeat-blobs` + `xfeat-xtdb`), plus mandatory external Erasure Ledger replay before traffic to prevent erased-data resurrection; the independent Object-Lock WORM bucket (`xfeat-audit-worm`) is never restored and is read live for the replay. Impact: do not repeat "log backup optional" as XFeat guidance; preserve ledger replay as a hard precondition (`XF-9`/`XF-14`/`XF-60`).
 - **D9 — Kafka production durability requirements vs development configuration.** Upstream requires one partition per topic and recommends pre-created topics with replication factor >= 3, `min.insync.replicas > 1`, `unclean.leader.election.enable=false`, and `LogAppendTime`; auto-created topics are replication factor 1. XFeat `deploy/xtdb/config.yaml` uses `autoCreateTopic: true` with single-broker Kafka `4.4.0`; production durability/topic settings remain `XF-60`. Impact: keep the dev config dev-only and never cite it as production-ready.
 - **D10 — Clojure configuration cookbook is stale (last updated v2.1).** Upstream `ops/config/clojure.md` still shows the old single-topic Kafka shape and nested cache layout. XFeat is Rust/JVM-server based with YAML configuration and no embedded Clojure node. Impact: exclude the cookbook from recommendations; if Clojure interop is needed, derive configuration from the current 2.2.1 schema and validate on the pinned image.
 - **D11 — ADBC docs contradict each other on uncommitted transaction visibility (out of XFeat scope).** `adbc/reference.md` says reads do not see pending DML before `COMMIT`; `adbc/guides/prepared-statements-and-transactions.md` says they do and prints different counts; the guide also notes missing Flight SQL transaction advertisement in builds before 2026-05 and recommends nightly/main. ADBC/Flight SQL is not used in XFeat v0.1; Plan B2a is not activated. Impact: do not include ADBC transaction recipes in XFeat guidance; spike and measure on the pinned 2.2.1 image if ever considered.
 
 ## Why ADBC and Flight SQL are not used
 
-From issue #103 and `docs/reference/sources.md`:
+From `docs/reference/xtdb-upstream-deltas.md`, `docs/reference/sources.md`, and provenance issue #103:
 
 - **Plan B2a is a fallback, not the selected path.** It exists only if the pgwire/`tokio-postgres` transport fails (`docs/planning/roadmap.md`). XF-2 proved pgwire works with zero protocol errors, parameter binding as text with explicit casts, JSON kept in `VARCHAR`, and dynamic `ATTACH DATABASE`; XF-14 records B2a not activated.
 - **XFeat operations are transactional DML/temporal SQL, not Arrow bulk analytics.** `ASSERT`/CAS/idempotency, `ERASE`/compaction confirmation, `xt.txs` ordering, two-step Projector watermarks, and tenant attach/detach were verified over pgwire (`XF-2`/`XF-3`/`XF-4`/`XF-9`/`XF-17`). XFeat also forbids cross-database application queries and depends on the pgwire validator/router.
-- **ADBC in Rust is heavier and less verified here.** Upstream documents no pure-Rust Flight SQL ADBC driver (it requires the `adbc-driver-flightsql` native shim with coupled exact pins), and Flight SQL transaction support has the upstream version caveat in D11 and has not been verified against XFeat's pinned 2.2.1 image. The dev config exposes the Flight SQL listener on port 3000, but it is unused.
+- **ADBC in Rust is heavier and less verified here.** The upstream documented Rust stack uses the native `adbc-driver-flightsql` shim with coupled exact pins (`references/drivers.md`), and Flight SQL transaction support has the upstream version caveat in D11 and has not been verified against XFeat's pinned 2.2.1 image. The dev config exposes the Flight SQL listener on port 3000, but it is unused.
 - **Re-evaluation condition:** only if Plan B2a is activated by a transport failure, or for post-v1.0 analytical exports (`docs/reference/sources.md`, where analytical exports remain open and `XF-43`/`XF-60`/`XF-30` own related production work).
 
 ## 2.2.2 and later trap list
@@ -149,7 +149,7 @@ Do not use these on XFeat's pinned 2.2.1 without a new spike and upgrade decisio
 - 2.2.2 `UNNEST`, series, and scalar-function-in-FROM column naming from an alias without a column list; earlier versions generate `_column_N`.
 - Row comparisons `(a, b) = (x, y)`/`ROW(...)`; `STRING_AGG` support and its reserved-word treatment; `ARRAY_TO_STRING`; URI normal form, URI `_id`, and pgwire `uri` type (URI `_id` fails `Invalid ID type` on 2.2.1 and URIs compare as written).
 - 2.2.2 compactor recency-branched historical file format; on 2.2.1 it is only available via `XTDB_COMPACTOR_221_OPT_IN=true` with a two-roll procedure (compactor off across all writers, then on with the flag), and XFeat does not enable it.
-- 2.3.0 preview features, `XTDB_COMPACTOR_221_OPT_IN`, and any storage-format change beyond the verified 2.2.1 default.
+- `XTDB_COMPACTOR_221_OPT_IN`, any storage-format change beyond the verified 2.2.1 default, and any future 2.3+ feature (the snapshot contains no 2.3.0 material).
 - Any upstream configuration or behavior, such as `storage: !S3` shorthand, that has not been validated against `deploy/xtdb/config.yaml` and the pinned image.
 
 ## Requires verification register
@@ -169,11 +169,11 @@ These remain open or conditional; never present them as proven:
 - `xt.txs.system_time` uniqueness and the `domain_events` join correlation — verified on 2.2.1 under XF-4 concurrency; re-verify on XTDB upgrades and fail closed on ambiguity.
 - Concurrent `dag_versions` CAS throughput on the team Kafka/S3 profile with production block settings — `XF-30`/`XF-61`; measured on `!Local`.
 - Interactive `BEGIN READ WRITE` + `ASSERT` via Rust `arrow-flight`, and analytical exports via `arrow-flight` — not activated/post-v1.0 (`docs/reference/sources.md`).
-- Production key/secret handling, OIDC for XFeat application auth, and any 2.2.2/2.3 feature — out of the current pin.
+- Production key/secret handling, OIDC for XFeat application auth, and any 2.2.2+ feature — out of the current pin.
 
 ## Local evidence index
 
 - Architecture and contracts: `docs/architecture/data-and-storage.md`, `docs/architecture/security.md`, `docs/architecture/privacy-and-erasure.md`, `docs/architecture/api-contracts.md`, `docs/adr/0001-xtdb-postgres-ssot.md`, `docs/adr/0002-xtdb-isolation-modes-and-worm-audit.md`, `docs/reference/review-r7.md`, `docs/reference/review-controls.md`, `docs/reference/sources.md`, `docs/domain-model.md`, `docs/reference/database/xtdb-schema.sql`, `docs/process/dr-runbook.md`.
 - Spikes: `docs/spikes/XF-2.md`, `XF-3.md`, `XF-4.md`, `XF-9.md`, `XF-14.md`, `XF-17.md`, `XF-18.md` (also `XF-1.md`, `XF-8.md` for context).
 - Code and configuration: `crates/xfeat-xtdb/src/client.rs`, `attach.rs`, `router.rs`, `pgwire_router.rs`, `repository.rs`; `crates/xfeat-xtdb/tests/fixtures/`; `deploy/xtdb/config.yaml`; `deploy/docker-compose.dev.yml`; `crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml`; `crates/xfeat-worker/tests/fixtures/xtdb-xf8.yaml`.
-- Upstream snapshot: [`115c2c2d76b6bda3200ae979e1be377e5be6c432`](https://github.com/xtdb/xtdb/tree/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs); issue #103 holds the full register.
+- Upstream snapshot: [`115c2c2d76b6bda3200ae979e1be377e5be6c432`](https://github.com/xtdb/xtdb/tree/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs); full local register: `docs/reference/xtdb-upstream-deltas.md` (provenance: issue #103).
