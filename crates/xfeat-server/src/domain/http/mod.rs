@@ -39,11 +39,13 @@ use crate::idempotency::{
 };
 
 pub(super) use crate::iam::http::{
-    begin_tenant_mutation as begin_tenant_pg_mutation, idempotency_key as idempotency_key_header,
-    map_db_error as map_sql_error, parse_json as parse_json_body,
-    parse_organization_id as parse_organization_uuid,
+    begin_tenant_mutation as begin_tenant_pg_mutation, map_db_error as map_sql_error,
+    parse_json as parse_json_body, parse_organization_id as parse_organization_uuid,
 };
-pub(super) use crate::idempotency::finish_tenant_pg_idempotency as finish_tenant_pg_mutation;
+pub(super) use crate::idempotency::{
+    finish_tenant_pg_idempotency as finish_tenant_pg_mutation,
+    idempotency_key as idempotency_key_header,
+};
 
 pub fn domain_router(service: IamService) -> Router {
     Router::new()

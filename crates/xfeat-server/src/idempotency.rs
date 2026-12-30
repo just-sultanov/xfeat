@@ -14,12 +14,14 @@
 
 use std::time::Duration;
 
+use axum::http::HeaderMap;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, UserId};
 use xfeat_pg::TenantTx;
+use xfeat_proto::IDEMPOTENCY_KEY_HEADER;
 use xfeat_xtdb::{
     AuditEventInput, DomainEventInput, DomainMutationOutcome, IdempotencyRequest, XtdbClient,
     XtdbError, execute_domain_mutation,
@@ -73,6 +75,16 @@ pub fn validate_idempotency_key(key: &str) -> Result<(), AuthError> {
         )));
     }
     Ok(())
+}
+
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
+    let Some(value) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| AuthError::validation("Idempotency-Key header is not valid ASCII"))?;
+    Ok(Some(value.to_string()))
 }
 
 fn expiry(ttl: Duration) -> Result<DateTime<Utc>, AuthError> {
@@ -459,6 +471,39 @@ pub async fn execute_domain_idempotent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn idempotency_key_returns_none_when_header_missing() {
+        let headers = HeaderMap::new();
+        assert_eq!(idempotency_key(&headers), Ok(None));
+    }
+
+    #[test]
+    fn idempotency_key_returns_exact_header_value() {
+        let mut headers = HeaderMap::new();
+        let Ok(value) = HeaderValue::from_str("Key-1 ") else {
+            panic!("header value should be constructible");
+        };
+        headers.insert(IDEMPOTENCY_KEY_HEADER, value);
+        assert_eq!(idempotency_key(&headers), Ok(Some("Key-1 ".to_string())));
+    }
+
+    #[test]
+    fn idempotency_key_rejects_non_ascii_header_value() {
+        let mut headers = HeaderMap::new();
+        let Ok(value) = HeaderValue::from_bytes(b"key-\xff") else {
+            panic!("non-ASCII header value should be constructible");
+        };
+        headers.insert(IDEMPOTENCY_KEY_HEADER, value);
+        let error = match idempotency_key(&headers) {
+            Ok(_) => panic!("non-ASCII header must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "VALIDATION_FAILED");
+        assert_eq!(error.message(), "Idempotency-Key header is not valid ASCII");
+    }
 
     #[test]
     fn domain_request_binds_principal_and_request_hash() {

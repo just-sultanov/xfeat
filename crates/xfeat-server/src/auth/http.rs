@@ -366,7 +366,7 @@ async fn local_accept_invitation(
     payload: Result<Json<LocalAcceptInvitationRequest>, JsonRejection>,
 ) -> Result<Response, AuthError> {
     let Json(payload) = payload.map_err(reject_json)?;
-    let idempotency_key = crate::iam::http::idempotency_key(&headers)?;
+    let idempotency_key = crate::idempotency::idempotency_key(&headers)?;
     let outcome = service
         .local_accept_invitation(
             &peer_ip(peer),

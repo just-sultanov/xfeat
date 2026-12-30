@@ -36,7 +36,7 @@ use crate::auth_context::{
 };
 use crate::idempotency::{
     HttpReply, IdempotentOutcome, PendingTenantIdempotency, TenantIdempotencyStart,
-    begin_tenant_pg_idempotency, finish_tenant_pg_idempotency,
+    begin_tenant_pg_idempotency, finish_tenant_pg_idempotency, idempotency_key,
 };
 use crate::stale_read::{STALE_READ_TIMEOUT_HTTP_STATUS, StaleReadOutcome};
 
@@ -152,16 +152,6 @@ pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
 pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
     serde_json::from_slice(bytes.as_ref())
         .map_err(|error| AuthError::validation(format!("invalid JSON request body: {error}")))
-}
-
-pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AuthError> {
-    let Some(value) = headers.get(IDEMPOTENCY_KEY_HEADER) else {
-        return Ok(None);
-    };
-    let value = value
-        .to_str()
-        .map_err(|_| AuthError::validation("Idempotency-Key header is not valid ASCII"))?;
-    Ok(Some(value.to_string()))
 }
 
 pub(crate) fn parse_organization_id(uuid: Uuid) -> Result<OrganizationId, AuthError> {
