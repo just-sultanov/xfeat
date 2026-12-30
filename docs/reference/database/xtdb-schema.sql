@@ -56,11 +56,11 @@ $$;
 -- and persists them via record_organization_xtdb_storage_kms_key_reference()/record_organization_worker_cache_kms_key_reference();
 -- the document must never contain key material.
 INSERT INTO organization_controls RECORDS {
-  _id: 'organization:0193f1a0-0000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  xtdb_storage_kms_key_reference: 'kms://xtdb/storage/0193f1a0-0000-7000-8000-000000000001',
-  worker_cache_kms_key_reference: NULL,
-  cache_epoch: 0::BIGINT
+    _id: 'organization:0193f1a0-0000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    xtdb_storage_kms_key_reference: 'kms://xtdb/storage/0193f1a0-0000-7000-8000-000000000001',
+    worker_cache_kms_key_reference: NULL,
+    cache_epoch: 0::BIGINT
 };
 
 -- projects (project domain entity with a project-level SandboxPolicy and lifecycle)
@@ -68,15 +68,15 @@ INSERT INTO organization_controls RECORDS {
 -- SandboxPolicy merge: parent_organization -> organization -> project -> agent works strictly as strengthening (floor);
 -- a child level cannot weaken the parent's required_isolation_tier, egress_allowlist or resource limits.
 INSERT INTO projects RECORDS {
-  _id: UUID '0193f1a0-2000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
-  slug: 'endpoint-core',
-  display_name: 'Endpoint Agent Core',
-  status: 'active',
-  require_attested_sandbox: true, -- true forbids routing project tasks to unattested personal_local nodes
-  sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":4,"memory_mb":8192,"pids_limit":256}}',
-  created_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001'
+    _id: UUID '0193f1a0-2000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
+    slug: 'endpoint-core',
+    display_name: 'Endpoint Agent Core',
+    status: 'active',
+    require_attested_sandbox: true, -- true forbids routing project tasks to unattested personal_local nodes
+    sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":4,"memory_mb":8192,"pids_limit":256}}',
+    created_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001'
 };
 
 -- PRIVACY NOTE (GDPR / WORM): in all subject fields in XTDB and audit_events
@@ -89,197 +89,200 @@ INSERT INTO projects RECORDS {
 -- idempotency_records (transactional idempotency of domain mutations in XTDB without dual write with PG;
 -- _id = 'sha256:' || hex(sha256(organization_id || ':' || principal_id || ':' || method || ':' || path || ':' || idempotency_key))
 INSERT INTO idempotency_records RECORDS {
-  _id: 'sha256:9f86d081...',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  principal_id: 'member:0193f1a0-4100-7000-8000-000000000001', -- member:<organization_member_id>
-  method: 'POST',
-  path: '/v1/tasks',
-  request_hash: 'sha256:e3b0c442...',
-  result_entity_type: 'task',
-  result_entity_id: UUID '0193f1a1-1000-7000-8000-000000000001',
-  response_status: 201,
-  response_body: '{"id":"0193f1a1-1000-7000-8000-000000000001","status":"ready"}',
-  expires_at: TIMESTAMP '2026-12-25T10:00:00.000000Z'
+    _id: 'sha256:9f86d081...',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    principal_id: 'member:0193f1a0-4100-7000-8000-000000000001', -- member:<organization_member_id>
+    method: 'POST',
+    path: '/v1/tasks',
+    request_hash: 'sha256:e3b0c442...',
+    result_entity_type: 'task',
+    result_entity_id: UUID '0193f1a1-1000-7000-8000-000000000001',
+    response_status: 201,
+    response_body: '{"id":"0193f1a1-1000-7000-8000-000000000001","status":"ready"}',
+    expires_at: TIMESTAMP '2026-12-25T10:00:00.000000Z'
 };
 
 -- tasks: status IN ('draft','ready','in_progress','blocked','in_review','failed','done','cancelled')
 INSERT INTO tasks RECORDS {
-  _id: UUID '0193f1a1-1000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
-  parent_task_id: NULL,
-  title: 'Add webhook signature verification',
-  description: 'Implement HMAC-SHA256 validation...', -- Markdown
-  status: 'ready',
-  priority: 20,
-  assigned_agent_id: UUID '0193f1a0-3000-7000-8000-000000000001',
-  node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"],"agent_runtime_kind":"claude_code_cli"}',
-  retry_on_agent_error: false, -- when true, agent failure is retried via the retry loop (attempt++/backoff) up to max_attempts; default is false
-  created_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001',
-  version: 1
+    _id: UUID '0193f1a1-1000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
+    parent_task_id: NULL,
+    title: 'Add webhook signature verification',
+    description: 'Implement HMAC-SHA256 validation...', -- Markdown
+    status: 'ready',
+    priority: 20,
+    assigned_agent_id: UUID '0193f1a0-3000-7000-8000-000000000001',
+    node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"],"agent_runtime_kind":"claude_code_cli"}',
+    retry_on_agent_error: false, -- when true, agent failure is retried via the retry loop (attempt++/backoff) up to max_attempts; default is false
+    created_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001',
+    version: 1
 };
 
 -- task_dependencies (acyclic DAG; path check in the transaction that adds the edge)
 INSERT INTO task_dependencies RECORDS {
-  _id: '0193f1a1-1000-7000-8000-000000000002:0193f1a1-1000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
-  task_id: UUID '0193f1a1-1000-7000-8000-000000000002',
-  blocked_by_task_id: UUID '0193f1a1-1000-7000-8000-000000000001'
+    _id: '0193f1a1-1000-7000-8000-000000000002:0193f1a1-1000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
+    task_id: UUID '0193f1a1-1000-7000-8000-000000000002',
+    blocked_by_task_id: UUID '0193f1a1-1000-7000-8000-000000000001'
 };
 
 -- teams (engineering teams of the organization; optional parent_team_id hierarchy up to 5 levels without cycles)
 -- The full roster of team members and leads is stored in PG IAM SSoT: team_memberships(organization_id, team_id, user_id, team_role IN ('team_lead', 'team_member')).
 INSERT INTO teams RECORDS {
-  _id: UUID '0193f1a0-1500-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  parent_team_id: NULL, -- optional UUID of the parent team/unit (NULL = root team; up to 5 levels, depth <= 4)
-  slug: 'agents-core',
-  display_name: 'Agents Core Team (C++/Rust)',
-  default_skill_bundles: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]', -- inherited by child teams top-down
-  approval_escalation_timeout_sec: 14400 -- optional timeout for approval escalation to team_role = 'team_lead' of the parent team (in team_memberships)
+    _id: UUID '0193f1a0-1500-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    parent_team_id: NULL, -- optional UUID of the parent team/unit (NULL = root team; up to 5 levels, depth <= 4)
+    slug: 'agents-core',
+    display_name: 'Agents Core Team (C++/Rust)',
+    default_skill_bundles: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]', -- inherited by child teams top-down
+    approval_escalation_timeout_sec: 14400 -- optional timeout for approval escalation to team_role = 'team_lead' of the parent team (in team_memberships)
 };
 
 -- skill_bundles (versioned bundles of SKILL.md / APM skills)
 INSERT INTO skill_bundles RECORDS {
-  _id: UUID '0193f1a0-1600-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
-  slug: 'rust-best-practices',
-  version: '1.2.0',
-  bundle_s3_key: 'organizations/0193f1a0.../skills/rust-best-practices-1.2.0.tar.zst',
-  bundle_sha256: 'b4c5d6...',
-  bundle_size_bytes: 18432
+    _id: UUID '0193f1a0-1600-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
+    slug: 'rust-best-practices',
+    version: '1.2.0',
+    bundle_s3_key: 'organizations/0193f1a0.../skills/rust-best-practices-1.2.0.tar.zst',
+    bundle_sha256: 'b4c5d6...',
+    bundle_size_bytes: 18432
 };
 
 -- agents (team agent profiles / harnesses; project_id is optional:
 -- NULL = team-wide multi-project profile, UUID = profile bound to a specific project)
 INSERT INTO agents RECORDS {
-  _id: UUID '0193f1a0-3000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
-  project_id: UUID '0193f1a0-2000-7000-8000-000000000001', -- nullable (NULL for a team-wide profile)
-  name: 'agents-core-rust-engineer',
-  profile_version: 3,
-  gitops_source_url: 'https://git.example.com/acme/agent-profiles/agents-core',
-  agent_runtime_kind: 'claude_code_cli', -- claude_code_cli | codex_cli | opencode_cli | pi_cli | antigravity_cli | acp_generic | mock_deterministic
-  model_id: 'claude-sonnet-4-6',
-  sandbox_image: 'registry.local/xfeat-agent-rust:1.100',
-  node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"]}',
-  sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":2,"memory_mb":4096,"disk_mb":10240,"pids_limit":256}}',
-  skill_references: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]',
-  skills_lock_sha256: 'b4c5d6...',
-  default_repositories: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","mode":"rw"}]',
-  capabilities: '{"stacks":["rust","cpp20"],"work_types":["research","implement","review"]}',
-  delegation_policy: 'require_team_approval', -- auto_accept | require_team_approval | team_only
-  allowed_caller_project_ids: '[]', -- mandatory allowlist of calling projects when delegation_policy = 'auto_accept'
-  system_prompt_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
-  is_active: true
+    _id: UUID '0193f1a0-3000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
+    project_id: UUID '0193f1a0-2000-7000-8000-000000000001', -- nullable (NULL for a team-wide profile)
+    name: 'agents-core-rust-engineer',
+    profile_version: 3,
+    gitops_source_url: 'https://git.example.com/acme/agent-profiles/agents-core',
+    agent_runtime_kind: 'claude_code_cli', -- claude_code_cli | codex_cli | opencode_cli | pi_cli | antigravity_cli | acp_generic | mock_deterministic
+    model_id: 'claude-sonnet-4-6',
+    sandbox_image: 'registry.local/xfeat-agent-rust:1.100',
+    node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"]}',
+    sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":2,"memory_mb":4096,"disk_mb":10240,"pids_limit":256}}',
+    skill_references: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]',
+    skills_lock_sha256: 'b4c5d6...',
+    default_repositories: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","mode":"rw"}]',
+    capabilities: '{"stacks":["rust","cpp20"],"work_types":["research","implement","review"]}',
+    delegation_policy: 'require_team_approval', -- auto_accept | require_team_approval | team_only
+    allowed_caller_project_ids: '[]', -- mandatory allowlist of calling projects when delegation_policy = 'auto_accept'
+    system_prompt_sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+    is_active: true
 };
 
 -- runs: status IN ('queued','leased','running','waiting_human','succeeded','failed','cancelled','timed_out')
 INSERT INTO runs RECORDS {
-  _id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
-  task_id: UUID '0193f1a1-1000-7000-8000-000000000001',
-  agent_id: UUID '0193f1a0-3000-7000-8000-000000000001',
-  triggered_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001',
-  assigned_node_id: NULL,
-  selected_sandbox_runtime: NULL, -- fixed by the server at ClaimRun in accordance with required_isolation_tier
-  effective_node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","require_attested_sandbox":true,"allowed_sandbox_runtimes":["kata"],"agent_runtime_kind":"claude_code_cli","required_labels":{},"target_node_id":null,"priority":20}', -- merged and validated selector snapshot (parent_organization -> organization -> project -> agent -> task), carried by the Projector into run_queue
-  execution_mode: 'remote_team', -- remote_team | hybrid_local_node | standalone_local
-  replay_of_run_id: NULL,
-  replay_mode: NULL, -- NULL | frozen_context | fresh_context
-  source_erased: false, -- true if the source artifact/personal data for replay was deleted under GDPR ERASE
-  status: 'queued',
-  fencing_token: 0,
-  snapshot_system_time: NULL, -- fixed from CURRENT_TIMESTAMP of XTDB in the PrepareRunContext phase (before retrieval)
-  snapshot_valid_time: NULL, -- fixed in the same place; used in valid-time retrieval and replay
-  snapshot_tx_id: NULL, -- XTDB snapshot tx_id for the sync_watermarks barrier in the PrepareRunContext phase
-  context_manifest_id: NULL, -- finalized in the PrepareRunContext phase before the agent starts
-  pty_recording_s3_key: NULL,
-  pty_recording_sha256: NULL,
-  pty_recording_size_bytes: NULL,
-  workspace_snapshot_s3_key: NULL, -- full archive of /workspace/rw + transcript on waiting_human pause
-  workspace_snapshot_sha256: NULL,
-  workspace_snapshot_size_bytes: NULL,
-  exit_code: NULL,
-  error_summary: NULL
+    _id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
+    task_id: UUID '0193f1a1-1000-7000-8000-000000000001',
+    agent_id: UUID '0193f1a0-3000-7000-8000-000000000001',
+    triggered_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001',
+    assigned_node_id: NULL,
+    selected_sandbox_runtime: NULL, -- fixed by the server at ClaimRun in accordance with required_isolation_tier
+    effective_node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","require_attested_sandbox":true,"allowed_sandbox_runtimes":["kata"],"agent_runtime_kind":"claude_code_cli","required_labels":{},"target_node_id":null,"priority":20}', -- merged and validated selector snapshot (parent_organization -> organization -> project -> agent -> task), carried by the Projector into run_queue
+    execution_mode: 'remote_team', -- remote_team | hybrid_local_node | standalone_local
+    replay_of_run_id: NULL,
+    replay_mode: NULL, -- NULL | frozen_context | fresh_context
+    source_erased: false, -- true if the source artifact/personal data for replay was deleted under GDPR ERASE
+    status: 'queued',
+    fencing_token: 0,
+    snapshot_system_time: NULL, -- fixed from CURRENT_TIMESTAMP of XTDB in the PrepareRunContext phase (before retrieval)
+    snapshot_valid_time: NULL, -- fixed in the same place; used in valid-time retrieval and replay
+    snapshot_tx_id: NULL, -- XTDB snapshot tx_id for the sync_watermarks barrier in the PrepareRunContext phase
+    context_manifest_id: NULL, -- finalized in the PrepareRunContext phase before the agent starts
+    pty_recording_s3_key: NULL,
+    pty_recording_sha256: NULL,
+    pty_recording_size_bytes: NULL,
+    workspace_snapshot_s3_key: NULL, -- full archive of /workspace/rw + transcript on waiting_human pause
+    workspace_snapshot_sha256: NULL,
+    workspace_snapshot_size_bytes: NULL,
+    exit_code: NULL,
+    error_summary: NULL
 };
 
 -- run_transitions (journal of run transition idempotency in XTDB; guarantees retry of T1 even after T2)
 INSERT INTO run_transitions RECORDS {
-  _id: '0193f1a2-5000-7000-8000-000000000001:0193f1a2-5100-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  transition_id: UUID '0193f1a2-5100-7000-8000-000000000001',
-  from_status: 'leased',
-  to_status: 'running',
-  resulting_fencing_token: 1,
-  response: '{"status":"running","fencing_token":1}'
+    _id: '0193f1a2-5000-7000-8000-000000000001:0193f1a2-5100-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    transition_id: UUID '0193f1a2-5100-7000-8000-000000000001',
+    from_status: 'leased',
+    to_status: 'running',
+    resulting_fencing_token: 1,
+    response: '{"status":"running","fencing_token":1}'
 };
 
 -- context_manifests (immutable RunInputManifest; exactly one manifest per run_id:
 -- _id = run_id (deterministic PK that excludes duplicates); on insert additionally ASSERT NOT EXISTS (SELECT 1 FROM context_manifests WHERE _id = $run_id))
 INSERT INTO context_manifests RECORDS {
-  _id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  assigned_node_id: UUID '0193f1a0-9000-7000-8000-000000000001',
-  snapshot_system_time: TIMESTAMP '2026-12-24T10:00:00.000000Z',
-  snapshot_tx_id: 1024,
-  snapshot_valid_time: TIMESTAMP '2026-12-24T10:00:00.000000Z',
-  task_version: 1,
-  agent_profile_version: 3,
-  skill_bundles_pinned: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0","bundle_s3_key":"organizations/0193f1a0.../skills/rust-best-practices-1.2.0.tar.zst","bundle_sha256":"b4c5d6..."}]', -- explicit pinned S3 keys of all applied skills (including those inherited along the team tree)
-  skills_lock_sha256: 'b4c5d6...',
-  agent_config_snapshot_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../agent_config.json.zst', -- immutable snapshot of the agent configuration for frozen_context replay
-  agent_config_sha256: 'a1b2c3...',
-  required_isolation_tier: 'microvm', -- microvm | userspace_kernel
-  selected_sandbox_runtime: 'kata', -- actual runtime of the selected node (same name as runs.selected_sandbox_runtime): kata | gvisor | libkrun | docker_sandbox | podman_microvm | windows_whp
-  sandbox_attestation_status: 'operator_managed', -- operator_managed | attested | unattested (for personal_local without hardware attestation)
-  effective_sandbox_policy_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../sandbox_policy.yaml.zst', -- immutable snapshot of the resulting SandboxPolicy
-  sandbox_policy_sha256: 'f1e2d3...',
-  workspace_repositories: '[{"repository_id":"0193f1a6-...","slug":"acme/endpoint-protocol","mode":"rw","base_commit_sha":"9f86d081...","branch_repository_token":"acme--endpoint-protocol"},{"repository_id":"0193f1a6-...","slug":"acme/protocol-idl","mode":"ro","base_commit_sha":"3a7bc102...","branch_repository_token":"acme--protocol-idl"}]', -- the branch name is computed as agent/<task_id>/<run_id>/<current_attempt>/<branch_repository_token> using the current run_queue.attempt; the base-commit bundle is recorded by the context_manifest_events(workspace_base_bundle_registered) event
-  sandbox_image_digest: 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
-  memory_references: '[{"memory_id":"...","system_from":"...","valid_from":"...","score":0.91}]',
-  secret_ids_bound: '["0193f1a0-7000-7000-8000-000000000001","0193f1a0-7000-7000-8000-000000000002"]',
-  secret_names_bound: ['GIT_PAT', 'LLM_API_KEY'], -- only IDs and display names of secrets bound to the Egress Proxy / Git gateway; values never enter the sandbox
-  prompt_bundle_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../prompt.json.zst',
-  prompt_bundle_sha256: 'd4e5f6...',
-  prompt_bundle_size_bytes: 42100
+    _id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    assigned_node_id: UUID '0193f1a0-9000-7000-8000-000000000001',
+    snapshot_system_time: TIMESTAMP '2026-12-24T10:00:00.000000Z',
+    snapshot_tx_id: 1024,
+    snapshot_valid_time: TIMESTAMP '2026-12-24T10:00:00.000000Z',
+    task_version: 1,
+    agent_profile_version: 3,
+    skill_bundles_pinned: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0","bundle_s3_key":"organizations/0193f1a0.../skills/rust-best-practices-1.2.0.tar.zst","bundle_sha256":"b4c5d6..."}]', -- explicit pinned S3 keys of all applied skills (including those inherited along the team tree)
+    skills_lock_sha256: 'b4c5d6...',
+    agent_config_snapshot_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../agent_config.json.zst', -- immutable snapshot of the agent configuration for frozen_context replay
+    agent_config_sha256: 'a1b2c3...',
+    required_isolation_tier: 'microvm', -- microvm | userspace_kernel
+    selected_sandbox_runtime: 'kata', -- actual runtime of the selected node (same name as runs.selected_sandbox_runtime): kata | gvisor | libkrun | docker_sandbox | podman_microvm | windows_whp
+    sandbox_attestation_status: 'operator_managed', -- operator_managed | attested | unattested (for personal_local without hardware attestation)
+    effective_sandbox_policy_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../sandbox_policy.yaml.zst', -- immutable snapshot of the resulting SandboxPolicy
+    sandbox_policy_sha256: 'f1e2d3...',
+    workspace_repositories: '[{"repository_id":"0193f1a6-...","slug":"acme/endpoint-protocol","mode":"rw","base_commit_sha":"9f86d081...","branch_repository_token":"acme--endpoint-protocol"},{"repository_id":"0193f1a6-...","slug":"acme/protocol-idl","mode":"ro","base_commit_sha":"3a7bc102...","branch_repository_token":"acme--protocol-idl"}]', -- the branch name is computed as agent/<task_id>/<run_id>/<current_attempt>/<branch_repository_token> using the current run_queue.attempt; the base-commit bundle is recorded by the context_manifest_events(workspace_base_bundle_registered) event
+    sandbox_image_digest: 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
+    memory_references: '[{"memory_id":"...","system_from":"...","valid_from":"...","score":0.91}]',
+    secret_ids_bound: '["0193f1a0-7000-7000-8000-000000000001","0193f1a0-7000-7000-8000-000000000002"]',
+    secret_names_bound: [
+        'GIT_PAT',
+        'LLM_API_KEY'
+    ], -- only IDs and display names of secrets bound to the Egress Proxy / Git gateway; values never enter the sandbox
+    prompt_bundle_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../prompt.json.zst',
+    prompt_bundle_sha256: 'd4e5f6...',
+    prompt_bundle_size_bytes: 42100
 };
 
 -- context_manifest_events (append-only journal of dynamic context extensions: JIT repositories, node change on resume, approvals)
 INSERT INTO context_manifest_events RECORDS {
-  _id: UUID '0193f1a2-6100-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  context_manifest_id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  event_kind: 'jit_repository_attached', -- jit_repository_attached | approval_granted | budget_extended | run_node_reassigned | workspace_base_bundle_registered
-  payload: '{"repository_id":"0193f1a6-...","mode":"ro","commit_sha":"5e6f7a8b...","approval_id":null}'
+    _id: UUID '0193f1a2-6100-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    context_manifest_id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    event_kind: 'jit_repository_attached', -- jit_repository_attached | approval_granted | budget_extended | run_node_reassigned | workspace_base_bundle_registered
+    payload: '{"repository_id":"0193f1a6-...","mode":"ro","commit_sha":"5e6f7a8b...","approval_id":null}'
 };
 
 -- approvals (trusted server-side approval requests; created ONLY by the Control Plane)
 INSERT INTO approvals RECORDS {
-  _id: UUID '0193f1a2-7000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  project_id: UUID '0193f1a0-2000-7000-8000-000000000001', -- project of the launching run
-  target_project_id: UUID '0193f1a0-2000-7000-8000-000000000001', -- target project of the resource (for the approver's RBAC check)
-  run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  approval_kind: 'repository_access_rw', -- repository_access_ro | repository_access_rw | delegation_accept | budget_extension | protected_action
-  target_resource_type: 'repository',
-  target_resource_id: UUID '0193f1a6-1000-7000-8000-000000000001',
-  owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001', -- owner team of the resource/approval
-  escalated_to_team_id: NULL, -- UUID of the parent team during escalation along the teams.parent_team_id tree
-  escalation_level: 0, -- number of escalation steps up the team tree
-  context_sha256: '9a8b7c...',
-  status: 'pending', -- pending | approved | rejected | expired
-  created_at: TIMESTAMP '2026-12-24T12:00:00.000000Z',
-  escalated_at: NULL, -- updated atomically on escalation; deadline = COALESCE(escalated_at, created_at) + approval_escalation_timeout_sec
-  decided_by_organization_member_id: NULL,
-  expires_at: TIMESTAMP '2026-12-25T10:00:00.000000Z'
+    _id: UUID '0193f1a2-7000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    project_id: UUID '0193f1a0-2000-7000-8000-000000000001', -- project of the launching run
+    target_project_id: UUID '0193f1a0-2000-7000-8000-000000000001', -- target project of the resource (for the approver's RBAC check)
+    run_id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    approval_kind: 'repository_access_rw', -- repository_access_ro | repository_access_rw | delegation_accept | budget_extension | protected_action
+    target_resource_type: 'repository',
+    target_resource_id: UUID '0193f1a6-1000-7000-8000-000000000001',
+    owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001', -- owner team of the resource/approval
+    escalated_to_team_id: NULL, -- UUID of the parent team during escalation along the teams.parent_team_id tree
+    escalation_level: 0, -- number of escalation steps up the team tree
+    context_sha256: '9a8b7c...',
+    status: 'pending', -- pending | approved | rejected | expired
+    created_at: TIMESTAMP '2026-12-24T12:00:00.000000Z',
+    escalated_at: NULL, -- updated atomically on escalation; deadline = COALESCE(escalated_at, created_at) + approval_escalation_timeout_sec
+    decided_by_organization_member_id: NULL,
+    expires_at: TIMESTAMP '2026-12-25T10:00:00.000000Z'
 };
 
 -- memory_entries: scope IN ('run','task','project','organization'); kind IN ('fact','decision','procedure','constraint','lesson')
@@ -287,104 +290,104 @@ INSERT INTO approvals RECORDS {
 -- `erased` is a projection-only status in PG projection_memory_entries.status, not an XTDB memory_entries status
 -- acl_visibility IN ('organization_members','project_members','team_scoped','explicit_members')
 INSERT INTO memory_entries RECORDS {
-  _id: UUID '0193f1a3-7000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  project_id: UUID '0193f1a0-2000-7000-8000-000000000001', -- NULL for scope='organization'
-  task_id: NULL, -- mandatory for scope='task' (ACL key)
-  run_id: NULL, -- mandatory for scope='run' (ACL key)
-  scope: 'project',
-  kind: 'constraint',
-  status: 'active',
-  title: 'Ban on unwrap() in network handlers',
-  content: 'All axum handlers must return Result<..., AppError>.', -- Markdown
-  content_sha256: '7c8d9e...',
-  source_run_id: UUID '0193f1a2-5000-7000-8000-000000000001', -- provenance; the ACL filter for scope='run' uses the separate run_id field
-  source_organization_member_id: NULL,
-  confidence: 0.95,
-  acl_visibility: 'project_members',
-  allowed_team_ids: '[]',
-  allowed_organization_member_ids: '[]',
-  _valid_from: TIMESTAMP '2026-12-24T00:00:00Z'
+    _id: UUID '0193f1a3-7000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    project_id: UUID '0193f1a0-2000-7000-8000-000000000001', -- NULL for scope='organization'
+    task_id: NULL, -- mandatory for scope='task' (ACL key)
+    run_id: NULL, -- mandatory for scope='run' (ACL key)
+    scope: 'project',
+    kind: 'constraint',
+    status: 'active',
+    title: 'Ban on unwrap() in network handlers',
+    content: 'All axum handlers must return Result<..., AppError>.', -- Markdown
+    content_sha256: '7c8d9e...',
+    source_run_id: UUID '0193f1a2-5000-7000-8000-000000000001', -- provenance; the ACL filter for scope='run' uses the separate run_id field
+    source_organization_member_id: NULL,
+    confidence: 0.95,
+    acl_visibility: 'project_members',
+    allowed_team_ids: '[]',
+    allowed_organization_member_ids: '[]',
+    _valid_from: TIMESTAMP '2026-12-24T00:00:00Z'
 };
 
 -- repositories (catalog of the organization's repositories)
 INSERT INTO repositories RECORDS {
-  _id: UUID '0193f1a6-1000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  slug: 'acme/endpoint-protocol',
-  git_url: 'https://git.example.com/acme/endpoint-protocol.git',
-  default_branch: 'main',
-  owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
-  description: 'MTProto parsing library for Windows/Linux/macOS agents',
-  tags: ['cpp', 'mtproto', 'shared_lib'],
-  auth_secret_id: UUID '0193f1a0-7000-7000-8000-000000000001', -- reference to secrets.id in PG (instead of an ambiguous name)
-  visibility: 'project_scoped', -- organization_public_ro | project_scoped | team_scoped
-  allowed_project_ids: '["0193f1a0-2000-7000-8000-000000000001"]', -- projects entitled to access the repository
-  access_policy: 'auto_ro' -- auto_ro | auto_rw (only for its own project/team) | approval_ro | approval_rw
+    _id: UUID '0193f1a6-1000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    slug: 'acme/endpoint-protocol',
+    git_url: 'https://git.example.com/acme/endpoint-protocol.git',
+    default_branch: 'main',
+    owner_team_id: UUID '0193f1a0-1500-7000-8000-000000000001',
+    description: 'MTProto parsing library for Windows/Linux/macOS agents',
+    tags: ['cpp', 'mtproto', 'shared_lib'],
+    auth_secret_id: UUID '0193f1a0-7000-7000-8000-000000000001', -- reference to secrets.id in PG (instead of an ambiguous name)
+    visibility: 'project_scoped', -- organization_public_ro | project_scoped | team_scoped
+    allowed_project_ids: '["0193f1a0-2000-7000-8000-000000000001"]', -- projects entitled to access the repository
+    access_policy: 'auto_ro' -- auto_ro | auto_rw (only for its own project/team) | approval_ro | approval_rw
 };
 
 -- repository_dependencies (dependency graph between repositories for ChangeSet merge order)
 INSERT INTO repository_dependencies RECORDS {
-  _id: '0193f1a6-1000-7000-8000-000000000002:0193f1a6-1000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  repository_id: UUID '0193f1a6-1000-7000-8000-000000000002',
-  depends_on_repository_id: UUID '0193f1a6-1000-7000-8000-000000000001',
-  dependency_kind: 'build_time' -- build_time | runtime | contract
+    _id: '0193f1a6-1000-7000-8000-000000000002:0193f1a6-1000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    repository_id: UUID '0193f1a6-1000-7000-8000-000000000002',
+    depends_on_repository_id: UUID '0193f1a6-1000-7000-8000-000000000001',
+    dependency_kind: 'build_time' -- build_time | runtime | contract
 };
 
 -- products (grouping of repositories into products, many-to-many relation)
 INSERT INTO products RECORDS {
-  _id: UUID '0193f1a6-2000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  slug: 'endpoint-agents',
-  display_name: 'Endpoint Agents (Windows / Linux / macOS)',
-  repository_bindings: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","role":"shared_lib"}]',
-  meta_source_url: 'https://git.example.com/acme/meta'
+    _id: UUID '0193f1a6-2000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    slug: 'endpoint-agents',
+    display_name: 'Endpoint Agents (Windows / Linux / macOS)',
+    repository_bindings: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","role":"shared_lib"}]',
+    meta_source_url: 'https://git.example.com/acme/meta'
 };
 
 -- change_sets (unified multi-repository change set; linked to tasks via change_set_tasks;
 -- project RBAC for /v1/change-sets/{change_set_id} is checked against the project_id of the root task + rights to the projects of linked subtasks)
 INSERT INTO change_sets RECORDS {
-  _id: UUID '0193f1a6-3000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
-  root_task_id: UUID '0193f1a1-1000-7000-8000-000000000001',
-  status: 'open', -- open | ready_for_review | partially_merged | merged | closed
-  entries: '[{"repository_id":"0193f1a6-...","branch":"agent/0193f1a1/0193f1a2/0/acme--endpoint-protocol","merge_request_url":"...","merge_order":1,"status":"open"}]'
+    _id: UUID '0193f1a6-3000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    project_id: UUID '0193f1a0-2000-7000-8000-000000000001',
+    root_task_id: UUID '0193f1a1-1000-7000-8000-000000000001',
+    status: 'open', -- open | ready_for_review | partially_merged | merged | closed
+    entries: '[{"repository_id":"0193f1a6-...","branch":"agent/0193f1a1/0193f1a2/0/acme--endpoint-protocol","merge_request_url":"...","merge_order":1,"status":"open"}]'
 };
 
 -- change_set_tasks (many-to-many relation between the shared ChangeSet and delegated subtasks)
 INSERT INTO change_set_tasks RECORDS {
-  _id: '0193f1a6-3000-7000-8000-000000000001:0193f1a1-1000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  change_set_id: UUID '0193f1a6-3000-7000-8000-000000000001',
-  task_id: UUID '0193f1a1-1000-7000-8000-000000000001'
+    _id: '0193f1a6-3000-7000-8000-000000000001:0193f1a1-1000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    change_set_id: UUID '0193f1a6-3000-7000-8000-000000000001',
+    task_id: UUID '0193f1a1-1000-7000-8000-000000000001'
 };
 
 -- domain_events (including A2UI surfaces and user actions) + audit_events
 INSERT INTO domain_events RECORDS {
-  _id: UUID '0193f1a4-8000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  entity_type: 'run',
-  entity_id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  event_type: 'run.queued',
-  actor_type: 'organization_member',
-  actor_id: UUID '0193f1a0-4100-7000-8000-000000000001', -- OrganizationMemberId (not the global users.id)
-  payload: '{"task_id":"0193f1a1-...","priority":20}', -- Projector reads the full runs document from the same XTDB snapshot FOR SYSTEM_TIME AS OF $tx_system_time
-  event_batch_id: UUID '0193f1a4-8100-7000-8000-000000000001' -- same value as xt.txs.user_metadata.event_batch_id; join domain_events._system_from = xt.txs.system_time is unique on XTDB 2.2.1
+    _id: UUID '0193f1a4-8000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    entity_type: 'run',
+    entity_id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    event_type: 'run.queued',
+    actor_type: 'organization_member',
+    actor_id: UUID '0193f1a0-4100-7000-8000-000000000001', -- OrganizationMemberId (not the global users.id)
+    payload: '{"task_id":"0193f1a1-...","priority":20}', -- Projector reads the full runs document from the same XTDB snapshot FOR SYSTEM_TIME AS OF $tx_system_time
+    event_batch_id: UUID '0193f1a4-8100-7000-8000-000000000001' -- same value as xt.txs.user_metadata.event_batch_id; join domain_events._system_from = xt.txs.system_time is unique on XTDB 2.2.1
 };
 
 INSERT INTO audit_events RECORDS {
-  _id: UUID '0193f1a5-9000-7000-8000-000000000001',
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  actor_type: 'organization_member',
-  actor_id: UUID '0193f1a0-4100-7000-8000-000000000001',
-  action: 'run.create',
-  resource_type: 'run',
-  resource_id: UUID '0193f1a2-5000-7000-8000-000000000001',
-  decision: 'allow',
-  client_ip_hmac: 'hmac-sha256:...', -- HMAC-SHA256 with a rotating key (not an unsalted hash, protection against IPv4 enumeration)
-  metadata: '{"role":"organization_member","execution_mode":"remote_team"}' -- strictly typed schema WITHOUT free text or personal data
+    _id: UUID '0193f1a5-9000-7000-8000-000000000001',
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    actor_type: 'organization_member',
+    actor_id: UUID '0193f1a0-4100-7000-8000-000000000001',
+    action: 'run.create',
+    resource_type: 'run',
+    resource_id: UUID '0193f1a2-5000-7000-8000-000000000001',
+    decision: 'allow',
+    client_ip_hmac: 'hmac-sha256:...', -- HMAC-SHA256 with a rotating key (not an unsalted hash, protection against IPv4 enumeration)
+    metadata: '{"role":"organization_member","execution_mode":"remote_team"}' -- strictly typed schema WITHOUT free text or personal data
 };
 -- NOTE: audit_events are written to XTDB strictly append-only WITHOUT a synchronous serialization point (audit_chain_heads
 -- was removed from the hot path of domain transactions to exclude write contention and a flood of ASSERT rollbacks).
@@ -394,9 +397,9 @@ INSERT INTO audit_events RECORDS {
 -- dag_versions (optimistic CAS version counter of dependency graphs in XTDB to protect the DAG from cycles without a PG lock;
 -- rows are created in the same XTDB transaction when a project/organization is created with version = 0)
 INSERT INTO dag_versions RECORDS {
-  _id: 'project:0193f1a0-2000-7000-8000-000000000001', -- project:<project_id> | repositories:<organization_id> | teams:<organization_id>
-  organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
-  version: 0
+    _id: 'project:0193f1a0-2000-7000-8000-000000000001', -- project:<project_id> | repositories:<organization_id> | teams:<organization_id>
+    organization_id: UUID '0193f1a0-0000-7000-8000-000000000001',
+    version: 0
 };
 
 -- ERASE and compaction (verified on XTDB 2.2.1):

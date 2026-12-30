@@ -61,7 +61,8 @@ VALUES (
     true
 )
 ON CONFLICT (id) DO UPDATE
-SET isolation_mode = EXCLUDED.isolation_mode,
+SET
+    isolation_mode = EXCLUDED.isolation_mode,
     log_backend = EXCLUDED.log_backend,
     pgwire_dsn_secret_name = EXCLUDED.pgwire_dsn_secret_name,
     max_databases = EXCLUDED.max_databases,

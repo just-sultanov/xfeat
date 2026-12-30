@@ -93,3 +93,20 @@ pub async fn connect_owner(owner_database_url: &str) -> Result<PgPool, PgError> 
         .connect(owner_database_url)
         .await?)
 }
+
+#[cfg(test)]
+mod tests {
+    const AUTH_MIGRATION: &str = include_str!("../migrations/0003_auth.sql");
+    const REFERENCE_SCHEMA: &str =
+        include_str!("../../../docs/reference/database/postgres-schema.sql");
+
+    #[test]
+    fn plpgsql_variable_conflict_directive_stays_on_its_own_line() {
+        for schema in [AUTH_MIGRATION, REFERENCE_SCHEMA] {
+            assert!(
+                schema.contains("\n#variable_conflict use_column\nDECLARE\n"),
+                "PL/pgSQL #variable_conflict directive must stay on its own line before DECLARE"
+            );
+        }
+    }
+}

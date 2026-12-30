@@ -53,7 +53,7 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'xfeat_owner')
 \gexec
 
 SELECT format('CREATE ROLE %I NOLOGIN NOBYPASSRLS NOSUPERUSER NOCREATEDB NOCREATEROLE', role_name)
-FROM (VALUES ('xfeat_app'), ('xfeat_projector'), ('xfeat_admin')) AS groups(role_name)
+FROM (VALUES ('xfeat_app'), ('xfeat_projector'), ('xfeat_admin')) AS groups (role_name)
 WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name)
 \gexec
 
@@ -95,4 +95,5 @@ DO $$
 BEGIN
     EXECUTE format('ALTER DATABASE %I OWNER TO xfeat_owner', current_database());
     EXECUTE format('ALTER DATABASE %I SET search_path = public, extensions', current_database());
-END $$;
+END
+$$;

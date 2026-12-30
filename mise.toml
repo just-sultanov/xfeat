@@ -28,10 +28,12 @@ cargo-deny = "0.22.3"
 apm = "1.0.1"
 fnox = "1.55.0"
 betterleaks = "2.0.3"
+dprint = "0.67.2"
 hk = "2.19.0"
 "npm:markdownlint-cli2" = "0.25.0"
 "npm:prettier" = "3.10.3"
 shellcheck = "0.12.0"
+"aqua:quarylabs/sqruff" = "0.45.0"
 taplo = "0.10.0"
 typos = "1.53.0"
 
@@ -61,6 +63,18 @@ run = "mise fmt"
 [tasks."mise:lint"]
 description = "Check mise configuration formatting"
 run = "mise fmt --check"
+
+[tasks."dprint:fmt"]
+description = "Format SQL sources"
+run = "git ls-files -z --cached --others --exclude-standard '*.sql' | xargs -0 dprint fmt"
+
+[tasks."dprint:lint"]
+description = "Check SQL formatting"
+run = "git ls-files -z --cached --others --exclude-standard '*.sql' | xargs -0 dprint check"
+
+[tasks."sqruff:lint"]
+description = "Lint SQL"
+run = "git ls-files -z --cached --others --exclude-standard '*.sql' | xargs -0 sqruff lint"
 
 [tasks."taplo:lint"]
 description = "Lint TOML files"
@@ -133,10 +147,11 @@ description = "Run Rust formatting check, Clippy and library unit tests"
 run = ["mise run rust:fmt:check", "mise run rust:clippy", "mise run rust:test"]
 
 [tasks.fmt]
-description = "Format Markdown, JSON, Rust and mise configuration"
+description = "Format Markdown, JSON, SQL, Rust and mise configuration"
 run = [
   "mise run mise:fmt",
   "mise run rust:fmt",
+  "mise run dprint:fmt",
   "git ls-files -z --cached --others --exclude-standard '*.md' '*.json' | xargs -0 prettier --write",
 ]
 
@@ -147,6 +162,8 @@ depends = [
   "hk:validate",
   "mise:lint",
   "apm:audit",
+  "dprint:lint",
+  "sqruff:lint",
   "taplo:lint",
   "prettier:lint",
   "markdownlint:lint",
