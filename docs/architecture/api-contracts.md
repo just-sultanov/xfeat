@@ -35,8 +35,8 @@ xfeat/
 │   └── xfeat-web/                  # Thin Web GPUI client (wasm32-unknown-unknown + WebGPU/WebGL2, COOP/COEP)
 ├── deploy/
 │   ├── docker-compose.dev.yml      # Dev stack: XTDB 2.2.1 + Kafka, PG 19 + pgvector 1.0, SeaweedFS 4.x, Keycloak 26.8.x, Caddy (COOP/COEP)
-│   ├── docker-compose.single-node.yml # Lightweight single profile (VPS / local machine): xfeat-server (local auth), XTDB !Local (without Kafka), PG 19, SeaweedFS, Caddy
-│   └── openbao/                    # Enterprise OpenBao configuration (Transit + Dynamic Secrets)
+│   ├── docker-compose.single-node.yml # [planned, XF-54; not yet present in repository] Lightweight single profile (VPS / local machine): xfeat-server (local auth), XTDB !Local (without Kafka), PG 19, SeaweedFS, Caddy
+│   └── openbao/                    # [planned, XF-55; not yet present in repository] Enterprise OpenBao configuration (Transit + Dynamic Secrets)
 └── tests/                          # Integration tests: concurrency, cross-tenant RLS/XTDB, time-travel, ERASE, SSRF, A2UI security
 ```
 

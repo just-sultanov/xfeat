@@ -49,7 +49,7 @@ To exclude races between the two stores and conflicts between two writers, a **s
   - _Alternatives:_ Garage (AGPL-3.0); MinIO Community (**archived in April 2026**, rejected).
   - _Revision conditions:_ in a corporate contour, any customer S3 can be connected without code changes.
 - **Lightweight single profile (`single-node` for a personal VPS or local machine):**
-  - Uses **the same stack** (`deploy/docker-compose.single-node.yml`): single-node **XTDB 2.2.1** with local log `!Local` (without Kafka) + **PostgreSQL 19 (`pgvector` 1.0)** + **SeaweedFS 4.x** (a single S3 API without a separate FS backend). This preserves 100% identity of the bitemporal model, RLS, `pgvector` and protocol with moderate memory consumption.
+  - Uses **the same stack** (planned `deploy/docker-compose.single-node.yml`, not yet present in the repository, owned by `XF-54`): single-node **XTDB 2.2.1** with local log `!Local` (without Kafka) + **PostgreSQL 19 (`pgvector` 1.0)** + **SeaweedFS 4.x** (a single S3 API without a separate FS backend). The current single-node XTDB shape is exercised through `crates/xfeat-xtdb/tests/fixtures/xtdb-local.yaml`. This preserves 100% identity of the bitemporal model, RLS, `pgvector` and protocol with moderate memory consumption.
 
 ### 4.2 Bitemporal Semantics, `XTDB → PG` Synchronization and Behavior on Failures
 
