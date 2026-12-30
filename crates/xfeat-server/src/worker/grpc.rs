@@ -2401,26 +2401,26 @@ impl WorkerGrpcService {
             });
         }
 
-        let snapshot_time_rows = client
-            .query("SELECT CAST(CURRENT_TIMESTAMP AS VARCHAR) AS xtdb_now", &[])
-            .await
-            .map_err(grpc_error_from_xtdb)?;
-        let snapshot_now_text = snapshot_time_rows
-            .first()
-            .ok_or_else(|| Status::internal("XTDB CURRENT_TIMESTAMP returned no rows"))?
-            .try_get::<_, String>("xtdb_now")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let snapshot_now = parse_xtdb_timestamp(&snapshot_now_text)?;
-        let tx_rows = client
+        // Read the current XTDB clock and the latest xt.txs id in one query so
+        // both values share the same query snapshot and clock (XTDB fixes the
+        // basis at query start).
+        let snapshot_rows = client
             .query(
-                "SELECT COALESCE(MAX(CAST(_id AS BIGINT)), -1) AS tx_id FROM xt.txs",
+                "SELECT CAST(CURRENT_TIMESTAMP AS VARCHAR) AS xtdb_now, \
+                 latest_tx.tx_id AS tx_id \
+                 FROM (SELECT COALESCE(MAX(CAST(_id AS BIGINT)), -1) AS tx_id FROM xt.txs) AS latest_tx",
                 &[],
             )
             .await
             .map_err(grpc_error_from_xtdb)?;
-        let snapshot_tx_id: i64 = tx_rows
+        let snapshot_row = snapshot_rows
             .first()
-            .ok_or_else(|| Status::internal("xt.txs query returned no rows"))?
+            .ok_or_else(|| Status::internal("XTDB snapshot basis query returned no rows"))?;
+        let snapshot_now_text = snapshot_row
+            .try_get::<_, String>("xtdb_now")
+            .map_err(|error| Status::internal(error.to_string()))?;
+        let snapshot_now = parse_xtdb_timestamp(&snapshot_now_text)?;
+        let snapshot_tx_id: i64 = snapshot_row
             .try_get("tx_id")
             .map_err(|error| Status::internal(error.to_string()))?;
         let organization_id = OrganizationId::from_uuid(node.organization_id)
