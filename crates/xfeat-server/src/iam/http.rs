@@ -30,8 +30,8 @@ use crate::auth_context::{
     resolve_project_organization, resolve_run_organization,
 };
 use crate::idempotency::{
-    HttpReply, IdempotentOutcome, TenantIdempotencyStart, begin_tenant_pg_idempotency,
-    finish_tenant_pg_idempotency,
+    HttpReply, IdempotentOutcome, PendingTenantIdempotency, TenantIdempotencyStart,
+    begin_tenant_pg_idempotency, finish_tenant_pg_idempotency,
 };
 use crate::stale_read::{STALE_READ_TIMEOUT_HTTP_STATUS, StaleReadOutcome};
 
@@ -237,6 +237,41 @@ pub(crate) async fn begin_tenant_mutation(
     Ok(MutationStart::Execute { tx, pending })
 }
 
+struct TenantMutation {
+    tx: TenantTx,
+    pending: Option<PendingTenantIdempotency>,
+}
+
+impl TenantMutation {
+    fn connection(&mut self) -> &mut PgConnection {
+        self.tx.connection()
+    }
+
+    async fn finish(mut self, reply: HttpReply) -> Result<Response, AuthError> {
+        finish_tenant_pg_idempotency(&mut self.tx, &self.pending, &reply).await?;
+        self.tx.commit().await?;
+        Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    }
+}
+
+fn validate_display_name(display_name: &str) -> Result<(), AuthError> {
+    if display_name.trim().is_empty() || display_name.chars().count() > 200 {
+        return Err(AuthError::validation(
+            "display_name must be 1..200 characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_email_address(email: &str, field: &str) -> Result<(), AuthError> {
+    if email.is_empty() || email.chars().count() > 320 || !email.contains('@') {
+        return Err(AuthError::validation(format!(
+            "{field} is not a valid address"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) async fn load_context(
     tx: &mut TenantTx,
     user_id: UserId,
@@ -258,7 +293,7 @@ fn require_membership_reader(ctx: &AuthContext) -> Result<(), AuthError> {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub(crate) struct OrganizationView {
     pub(crate) id: Uuid,
     pub(crate) parent_organization_id: Option<Uuid>,
@@ -274,25 +309,10 @@ pub(crate) struct OrganizationView {
     pub(crate) policy: Value,
 }
 
-type OrganizationRow = (
-    Uuid,
-    Option<Uuid>,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i32,
-    String,
-    Value,
-    Value,
-);
-
 pub(crate) async fn fetch_organization_summary(
     connection: &mut PgConnection,
 ) -> Result<OrganizationView, AuthError> {
-    let row: OrganizationRow = sqlx::query_as(
+    let row: OrganizationView = sqlx::query_as(
         "SELECT id, parent_organization_id, slug, display_name, xtdb_isolation_mode, \
          xtdb_cluster_id, xtdb_database_name, provisioning_status, retention_days, \
          active_embedding_model, parent_policy_floor, policy \
@@ -300,20 +320,7 @@ pub(crate) async fn fetch_organization_summary(
     )
     .fetch_one(connection)
     .await?;
-    Ok(OrganizationView {
-        id: row.0,
-        parent_organization_id: row.1,
-        slug: row.2,
-        display_name: row.3,
-        xtdb_isolation_mode: row.4,
-        xtdb_cluster_id: row.5,
-        xtdb_database_name: row.6,
-        provisioning_status: row.7,
-        retention_days: row.8,
-        active_embedding_model: row.9,
-        parent_policy_floor: row.10,
-        policy: row.11,
-    })
+    Ok(row)
 }
 
 #[derive(Debug, Deserialize)]
@@ -329,38 +336,19 @@ struct UpdateOrganizationRequest {
     retention_days: Option<i32>,
 }
 
-pub(crate) async fn update_organization(
-    State(service): State<IamService>,
-    headers: HeaderMap,
-    Path(organization_uuid): Path<Uuid>,
-    body: Bytes,
-) -> Result<Response, AuthError> {
-    let identity = service.auth.authenticate_mutation(&headers).await?;
-    let organization_id = parse_organization_id(organization_uuid)?;
-    let request: UpdateOrganizationRequest = parse_json(&body)?;
-    let (mut tx, pending) = match begin_tenant_mutation(
-        &service,
-        identity.user_id,
-        organization_id,
-        "PATCH",
-        &format!("/v1/organizations/{organization_uuid}"),
-        &headers,
-        &body,
-    )
-    .await?
-    {
-        MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
-    };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
-    ctx.require_organization_admin()?;
-    let current_summary = fetch_organization_summary(tx.connection()).await?;
-    if let Some(display_name) = request.display_name.as_deref()
-        && (display_name.trim().is_empty() || display_name.chars().count() > 200)
-    {
-        return Err(AuthError::validation(
-            "display_name must be 1..200 characters",
-        ));
+struct ValidatedOrganizationUpdate {
+    display_name: Option<String>,
+    retention_days: Option<i32>,
+    policy: Option<Value>,
+}
+
+fn validate_update_organization(
+    ctx: &AuthContext,
+    current_summary: &OrganizationView,
+    request: UpdateOrganizationRequest,
+) -> Result<ValidatedOrganizationUpdate, AuthError> {
+    if let Some(display_name) = request.display_name.as_deref() {
+        validate_display_name(display_name)?;
     }
     if request.retention_days.is_some_and(|days| days <= 0) {
         return Err(AuthError::validation(
@@ -420,21 +408,53 @@ pub(crate) async fn update_organization(
             ));
         }
     }
+    Ok(ValidatedOrganizationUpdate {
+        display_name: request.display_name,
+        retention_days: request.retention_days,
+        policy,
+    })
+}
+
+pub(crate) async fn update_organization(
+    State(service): State<IamService>,
+    headers: HeaderMap,
+    Path(organization_uuid): Path<Uuid>,
+    body: Bytes,
+) -> Result<Response, AuthError> {
+    let identity = service.auth.authenticate_mutation(&headers).await?;
+    let organization_id = parse_organization_id(organization_uuid)?;
+    let request: UpdateOrganizationRequest = parse_json(&body)?;
+    let mut mutation = match begin_tenant_mutation(
+        &service,
+        identity.user_id,
+        organization_id,
+        "PATCH",
+        &format!("/v1/organizations/{organization_uuid}"),
+        &headers,
+        &body,
+    )
+    .await?
+    {
+        MutationStart::Replayed(response) => return Ok(response),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
+    };
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    ctx.require_organization_admin()?;
+    let current_summary = fetch_organization_summary(mutation.connection()).await?;
+    let validated = validate_update_organization(&ctx, &current_summary, request)?;
     sqlx::query("SELECT update_organization_settings($1::TEXT, $2::JSONB, $3::INT)")
-        .bind(request.display_name.as_deref())
-        .bind(policy.as_ref())
-        .bind(request.retention_days)
-        .execute(tx.connection())
+        .bind(validated.display_name.as_deref())
+        .bind(validated.policy.as_ref())
+        .bind(validated.retention_days)
+        .execute(mutation.connection())
         .await
         .map_err(map_db_error)?;
-    let view = fetch_organization_summary(tx.connection()).await?;
+    let view = fetch_organization_summary(mutation.connection()).await?;
     let reply = HttpReply {
         status: 200,
         body: serde_json::to_value(view)?,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 #[derive(Debug, Serialize)]
@@ -519,6 +539,22 @@ async fn fetch_membership_view(
     row.map(membership_view).transpose()
 }
 
+async fn fetch_membership_role(
+    connection: &mut PgConnection,
+    organization_id: OrganizationId,
+    user_id: Uuid,
+) -> Result<Option<String>, AuthError> {
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role FROM organization_memberships \
+         WHERE organization_id = $1::UUID AND user_id = $2::UUID",
+    )
+    .bind(organization_id.as_uuid())
+    .bind(user_id)
+    .fetch_optional(connection)
+    .await?;
+    Ok(role)
+}
+
 async fn lock_organization_owners(
     connection: &mut PgConnection,
     organization_id: OrganizationId,
@@ -589,7 +625,7 @@ async fn create_organization_membership(
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let organization_id = parse_organization_id(organization_uuid)?;
     let request: CreateMembershipRequest = parse_json(&body)?;
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -601,19 +637,13 @@ async fn create_organization_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
-    let existing_role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM organization_memberships \
-         WHERE organization_id = $1::UUID AND user_id = $2::UUID",
-    )
-    .bind(organization_id.as_uuid())
-    .bind(request.user_id)
-    .fetch_optional(tx.connection())
-    .await?;
-    if let Some(existing_role) = existing_role {
-        let _ = existing_role;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    if fetch_membership_role(mutation.connection(), organization_id, request.user_id)
+        .await?
+        .is_some()
+    {
         return Err(AuthError::conflict(
             "MEMBERSHIP_ALREADY_EXISTS",
             "the user is already a member of this organization",
@@ -631,7 +661,7 @@ async fn create_organization_membership(
     )
     .bind(organization_id.as_uuid())
     .bind(request.user_id)
-    .fetch_one(tx.connection())
+    .fetch_one(mutation.connection())
     .await?;
     if !profile_exists {
         let email = request
@@ -659,7 +689,7 @@ async fn create_organization_membership(
         .bind(email)
         .bind(display_name)
         .bind(&salt)
-        .execute(tx.connection())
+        .execute(mutation.connection())
         .await
         .map_err(map_db_error)?;
     }
@@ -670,7 +700,7 @@ async fn create_organization_membership(
     .bind(organization_id.as_uuid())
     .bind(request.user_id)
     .bind(request.role.as_str())
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_db_error)?;
     for assignment in &request.project_roles {
@@ -683,20 +713,18 @@ async fn create_organization_membership(
         .bind(request.user_id)
         .bind(assignment.project_id)
         .bind(assignment.project_role.as_str())
-        .execute(tx.connection())
+        .execute(mutation.connection())
         .await
         .map_err(map_db_error)?;
     }
-    let view = fetch_membership_view(tx.connection(), organization_id, request.user_id)
+    let view = fetch_membership_view(mutation.connection(), organization_id, request.user_id)
         .await?
         .ok_or_else(|| AuthError::internal("created membership disappeared"))?;
     let reply = HttpReply {
         status: 201,
         body: serde_json::to_value(view)?,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 async fn update_organization_membership(
@@ -708,7 +736,7 @@ async fn update_organization_membership(
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let organization_id = parse_organization_id(organization_uuid)?;
     let request: UpdateMembershipRequest = parse_json(&body)?;
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -720,24 +748,18 @@ async fn update_organization_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
-    lock_organization_owners(tx.connection(), organization_id).await?;
-    let existing_role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM organization_memberships \
-         WHERE organization_id = $1::UUID AND user_id = $2::UUID",
-    )
-    .bind(organization_id.as_uuid())
-    .bind(user_uuid)
-    .fetch_optional(tx.connection())
-    .await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    lock_organization_owners(mutation.connection(), organization_id).await?;
+    let existing_role =
+        fetch_membership_role(mutation.connection(), organization_id, user_uuid).await?;
     let Some(existing_role) = existing_role.as_deref().and_then(OrganizationRole::parse) else {
         return Err(AuthError::not_found("membership not found"));
     };
     ctx.require_can_manage_membership_role(Some(existing_role), request.role)?;
     if existing_role.is_owner() && !request.role.is_owner() {
-        let owners = organization_owner_count(tx.connection(), organization_id).await?;
+        let owners = organization_owner_count(mutation.connection(), organization_id).await?;
         if owners <= 1 {
             return Err(AuthError::conflict(
                 "LAST_ORGANIZATION_OWNER",
@@ -752,19 +774,17 @@ async fn update_organization_membership(
     .bind(organization_id.as_uuid())
     .bind(user_uuid)
     .bind(request.role.as_str())
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_db_error)?;
-    let view = fetch_membership_view(tx.connection(), organization_id, user_uuid)
+    let view = fetch_membership_view(mutation.connection(), organization_id, user_uuid)
         .await?
         .ok_or_else(|| AuthError::internal("updated membership disappeared"))?;
     let reply = HttpReply {
         status: 200,
         body: serde_json::to_value(view)?,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 async fn delete_organization_membership(
@@ -774,7 +794,7 @@ async fn delete_organization_membership(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let organization_id = parse_organization_id(organization_uuid)?;
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -786,24 +806,18 @@ async fn delete_organization_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
-    lock_organization_owners(tx.connection(), organization_id).await?;
-    let existing_role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM organization_memberships \
-         WHERE organization_id = $1::UUID AND user_id = $2::UUID",
-    )
-    .bind(organization_id.as_uuid())
-    .bind(user_uuid)
-    .fetch_optional(tx.connection())
-    .await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
+    lock_organization_owners(mutation.connection(), organization_id).await?;
+    let existing_role =
+        fetch_membership_role(mutation.connection(), organization_id, user_uuid).await?;
     let Some(existing_role) = existing_role.as_deref().and_then(OrganizationRole::parse) else {
         return Err(AuthError::not_found("membership not found"));
     };
     ctx.require_can_manage_membership_role(Some(existing_role), existing_role)?;
     if existing_role.is_owner() {
-        let owners = organization_owner_count(tx.connection(), organization_id).await?;
+        let owners = organization_owner_count(mutation.connection(), organization_id).await?;
         if owners <= 1 {
             return Err(AuthError::conflict(
                 "LAST_ORGANIZATION_OWNER",
@@ -816,16 +830,14 @@ async fn delete_organization_membership(
     )
     .bind(organization_id.as_uuid())
     .bind(user_uuid)
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_db_error)?;
     let reply = HttpReply {
         status: 204,
         body: Value::Null,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 #[derive(Debug, Serialize)]
@@ -921,7 +933,7 @@ async fn create_project_membership(
         return Err(AuthError::not_found("project not found"));
     };
     let request: UpsertProjectMembershipRequest = parse_json(&body)?;
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -933,19 +945,14 @@ async fn create_project_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
     ctx.require_can_manage_project(project_id)?;
-    let membership_role: Option<String> = sqlx::query_scalar(
-        "SELECT role FROM organization_memberships \
-         WHERE organization_id = $1::UUID AND user_id = $2::UUID",
-    )
-    .bind(organization_id.as_uuid())
-    .bind(request.user_id)
-    .fetch_optional(tx.connection())
-    .await?;
-    if membership_role.is_none() {
+    if fetch_membership_role(mutation.connection(), organization_id, request.user_id)
+        .await?
+        .is_none()
+    {
         return Err(AuthError::validation(
             "target user is not a member of this organization",
         ));
@@ -957,7 +964,7 @@ async fn create_project_membership(
     .bind(organization_id.as_uuid())
     .bind(request.user_id)
     .bind(project_id)
-    .fetch_optional(tx.connection())
+    .fetch_optional(mutation.connection())
     .await?;
     sqlx::query(
         "INSERT INTO organization_membership_projects \
@@ -970,7 +977,7 @@ async fn create_project_membership(
     .bind(request.user_id)
     .bind(project_id)
     .bind(request.project_role.as_str())
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_db_error)?;
     let created_at: DateTime<Utc> = sqlx::query_scalar(
@@ -980,7 +987,7 @@ async fn create_project_membership(
     .bind(organization_id.as_uuid())
     .bind(request.user_id)
     .bind(project_id)
-    .fetch_one(tx.connection())
+    .fetch_one(mutation.connection())
     .await?;
     let reply = HttpReply {
         status: if existing.is_some() { 200 } else { 201 },
@@ -991,9 +998,7 @@ async fn create_project_membership(
             created_at,
         })?,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 async fn update_project_membership(
@@ -1019,7 +1024,7 @@ async fn update_project_membership(
             "request user_id must match the path user_id",
         ));
     }
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1031,9 +1036,9 @@ async fn update_project_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
     ctx.require_can_manage_project(project_id)?;
     let updated = sqlx::query(
         "UPDATE organization_membership_projects SET project_role = $4 \
@@ -1043,7 +1048,7 @@ async fn update_project_membership(
     .bind(user_uuid)
     .bind(project_id)
     .bind(request.project_role.as_str())
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_db_error)?;
     if updated.rows_affected() == 0 {
@@ -1056,7 +1061,7 @@ async fn update_project_membership(
     .bind(organization_id.as_uuid())
     .bind(user_uuid)
     .bind(project_id)
-    .fetch_one(tx.connection())
+    .fetch_one(mutation.connection())
     .await?;
     let reply = HttpReply {
         status: 200,
@@ -1067,9 +1072,7 @@ async fn update_project_membership(
             created_at,
         })?,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 async fn delete_project_membership(
@@ -1088,7 +1091,7 @@ async fn delete_project_membership(
     else {
         return Err(AuthError::not_found("project not found"));
     };
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1100,9 +1103,9 @@ async fn delete_project_membership(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
     ctx.require_can_manage_project(project_id)?;
     let deleted = sqlx::query(
         "DELETE FROM organization_membership_projects \
@@ -1111,7 +1114,7 @@ async fn delete_project_membership(
     .bind(organization_id.as_uuid())
     .bind(user_uuid)
     .bind(project_id)
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_db_error)?;
     if deleted.rows_affected() == 0 {
@@ -1121,9 +1124,7 @@ async fn delete_project_membership(
         status: 204,
         body: Value::Null,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1229,7 +1230,7 @@ async fn update_my_profile(
         query.organization_id.or(request.organization_id),
     )
     .await?;
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1241,27 +1242,21 @@ async fn update_my_profile(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
     ctx.require_not_auditor()?;
     if request.display_name.is_none() && request.email.is_none() {
         return Err(AuthError::validation(
             "at least one of display_name or email is required",
         ));
     }
-    if let Some(display_name) = request.display_name.as_deref()
-        && (display_name.trim().is_empty() || display_name.chars().count() > 200)
-    {
-        return Err(AuthError::validation(
-            "display_name must be 1..200 characters",
-        ));
+    if let Some(display_name) = request.display_name.as_deref() {
+        validate_display_name(display_name)?;
     }
     if let Some(email) = request.email.as_deref() {
         let email = email.trim();
-        if email.is_empty() || email.chars().count() > 320 || !email.contains('@') {
-            return Err(AuthError::validation("email is not a valid address"));
-        }
+        validate_email_address(email, "email")?;
     }
     let row: (Uuid, String, String) = sqlx::query_as(
         "UPDATE organization_user_profiles \
@@ -1273,7 +1268,7 @@ async fn update_my_profile(
     .bind(identity.user_id.as_uuid())
     .bind(request.display_name.as_deref().map(str::trim))
     .bind(request.email.as_deref().map(str::trim))
-    .fetch_one(tx.connection())
+    .fetch_one(mutation.connection())
     .await
     .map_err(map_db_error)?;
     let reply = HttpReply {
@@ -1286,9 +1281,7 @@ async fn update_my_profile(
             display_name: row.2,
         })?,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1406,7 +1399,7 @@ async fn create_agent_grant(
     }
     let organization_id =
         resolve_projects_organization(&service, identity.user_id, &request.project_ids).await?;
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1418,9 +1411,9 @@ async fn create_agent_grant(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
     for project_id in &request.project_ids {
         ctx.require_can_manage_project(*project_id)?;
     }
@@ -1431,7 +1424,7 @@ async fn create_agent_grant(
         )
         .bind(organization_id.as_uuid())
         .bind(secret_id)
-        .fetch_optional(tx.connection())
+        .fetch_optional(mutation.connection())
         .await?;
         let Some(secret_project) = secret_project else {
             return Err(AuthError::validation(
@@ -1469,7 +1462,7 @@ async fn create_agent_grant(
     .bind(&request.allowed_secret_ids)
     .bind(identity.user_id.as_uuid())
     .bind(request.expires_at)
-    .fetch_one(tx.connection())
+    .fetch_one(mutation.connection())
     .await
     .map_err(map_db_error)?;
     let view = agent_grant_view(row);
@@ -1477,9 +1470,7 @@ async fn create_agent_grant(
         status: 201,
         body: serde_json::to_value(view)?,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 async fn query_agent_grants_for_context(
@@ -1596,7 +1587,7 @@ async fn delete_agent_grant(
     else {
         return Err(AuthError::not_found("agent grant not found"));
     };
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1608,9 +1599,9 @@ async fn delete_agent_grant(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
     ctx.require_not_auditor()?;
     let project_ids: Option<Vec<Uuid>> = sqlx::query_scalar(
         "SELECT project_ids FROM agent_grants \
@@ -1618,7 +1609,7 @@ async fn delete_agent_grant(
     )
     .bind(organization_id.as_uuid())
     .bind(grant_id)
-    .fetch_optional(tx.connection())
+    .fetch_optional(mutation.connection())
     .await?;
     let Some(project_ids) = project_ids else {
         return Err(AuthError::not_found("agent grant not found"));
@@ -1632,16 +1623,14 @@ async fn delete_agent_grant(
     )
     .bind(organization_id.as_uuid())
     .bind(grant_id)
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_db_error)?;
     let reply = HttpReply {
         status: 204,
         body: Value::Null,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -1713,11 +1702,7 @@ pub(crate) async fn create_invitation(
     let organization_id = parse_organization_id(organization_uuid)?;
     let request: CreateInvitationRequest = parse_json(&body)?;
     let email = request.invited_email.trim().to_ascii_lowercase();
-    if email.is_empty() || email.chars().count() > 320 || !email.contains('@') {
-        return Err(AuthError::validation(
-            "invited_email is not a valid address",
-        ));
-    }
+    validate_email_address(&email, "invited_email")?;
     let initial_project_roles =
         validate_initial_project_roles(request.role, request.initial_project_roles)?;
     let expires_at = request
@@ -1726,7 +1711,7 @@ pub(crate) async fn create_invitation(
     if expires_at <= Utc::now() {
         return Err(AuthError::validation("expires_at must be in the future"));
     }
-    let (mut tx, pending) = match begin_tenant_mutation(
+    let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,
         organization_id,
@@ -1738,9 +1723,9 @@ pub(crate) async fn create_invitation(
     .await?
     {
         MutationStart::Replayed(response) => return Ok(response),
-        MutationStart::Execute { tx, pending } => (tx, pending),
+        MutationStart::Execute { tx, pending } => TenantMutation { tx, pending },
     };
-    let ctx = load_context(&mut tx, identity.user_id, organization_id).await?;
+    let ctx = load_context(&mut mutation.tx, identity.user_id, organization_id).await?;
     ctx.require_can_invite(request.role)?;
     let token = random_hex_token()?;
     let token_sha256 = sha256_hex(token.as_bytes());
@@ -1759,7 +1744,7 @@ pub(crate) async fn create_invitation(
     .bind(&token_sha256)
     .bind(identity.user_id.as_uuid())
     .bind(expires_at)
-    .execute(tx.connection())
+    .execute(mutation.connection())
     .await
     .map_err(map_db_error)?;
     let reply = HttpReply {
@@ -1774,12 +1759,10 @@ pub(crate) async fn create_invitation(
             expires_at,
         })?,
     };
-    finish_tenant_pg_idempotency(&mut tx, &pending, &reply).await?;
-    tx.commit().await?;
-    Ok(reply_response(IdempotentOutcome::Executed(reply)))
+    mutation.finish(reply).await
 }
 
-fn header_u64_to_i64(headers: &HeaderMap, name: &str) -> Result<Option<i64>, AuthError> {
+fn header_i64(headers: &HeaderMap, name: &str) -> Result<Option<i64>, AuthError> {
     let Some(value) = headers.get(name) else {
         return Ok(None);
     };
@@ -1865,6 +1848,14 @@ async fn resolve_middleware_organization(
     Ok(None)
 }
 
+fn insert_watermark_tx_id_header(response: &mut Response, watermark_tx_id: i64) {
+    response.headers_mut().insert(
+        HeaderName::from_static("x-watermark-tx-id"),
+        HeaderValue::from_str(&watermark_tx_id.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("0")),
+    );
+}
+
 pub(crate) async fn min_tx_id_middleware(
     State(service): State<IamService>,
     request: Request,
@@ -1873,7 +1864,7 @@ pub(crate) async fn min_tx_id_middleware(
     let headers = request.headers().clone();
     let path = request.uri().path().to_string();
     let query = request.uri().query().map(str::to_string);
-    let Some(min_tx_id) = (match header_u64_to_i64(&headers, X_MIN_TX_ID_HEADER) {
+    let Some(min_tx_id) = (match header_i64(&headers, X_MIN_TX_ID_HEADER) {
         Ok(value) => value,
         Err(error) => return error.into_response(),
     }) else {
@@ -1914,11 +1905,7 @@ pub(crate) async fn min_tx_id_middleware(
     match outcome {
         StaleReadOutcome::Fresh { watermark_tx_id } => {
             let mut response = next.run(request).await;
-            response.headers_mut().insert(
-                HeaderName::from_static("x-watermark-tx-id"),
-                HeaderValue::from_str(&watermark_tx_id.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
-            );
+            insert_watermark_tx_id_header(&mut response, watermark_tx_id);
             response
         }
         StaleReadOutcome::StaleAllowed { watermark_tx_id } => {
@@ -1927,11 +1914,7 @@ pub(crate) async fn min_tx_id_middleware(
                 HeaderName::from_static("x-stale-read"),
                 HeaderValue::from_static("true"),
             );
-            response.headers_mut().insert(
-                HeaderName::from_static("x-watermark-tx-id"),
-                HeaderValue::from_str(&watermark_tx_id.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
-            );
+            insert_watermark_tx_id_header(&mut response, watermark_tx_id);
             response
         }
         StaleReadOutcome::StaleTimeout { watermark_tx_id } => {
@@ -1945,11 +1928,7 @@ pub(crate) async fn min_tx_id_middleware(
                 header::RETRY_AFTER,
                 HeaderValue::from_static(crate::stale_read::STALE_READ_RETRY_AFTER_SECONDS),
             );
-            response.headers_mut().insert(
-                HeaderName::from_static("x-watermark-tx-id"),
-                HeaderValue::from_str(&watermark_tx_id.to_string())
-                    .unwrap_or_else(|_| HeaderValue::from_static("0")),
-            );
+            insert_watermark_tx_id_header(&mut response, watermark_tx_id);
             response
         }
     }
@@ -1963,4 +1942,331 @@ pub const fn header_names() -> [&'static str; 4] {
         X_MIN_TX_ID_HEADER,
         X_ALLOW_STALE_READ_HEADER,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_auth_error<T>(result: Result<T, AuthError>, status: u16, code: &str, message: &str) {
+        match result {
+            Err(error) => {
+                assert_eq!(error.status(), status);
+                assert_eq!(error.code(), code);
+                assert_eq!(error.message(), message);
+            }
+            Ok(_) => panic!("expected error {code}"),
+        }
+    }
+
+    fn test_auth_context(
+        organization_role: OrganizationRole,
+        allow_self_approval: bool,
+    ) -> AuthContext {
+        AuthContext {
+            user_id: UserId::generate(),
+            organization_id: OrganizationId::generate(),
+            organization_member_id: xfeat_core::OrganizationMemberId::generate(),
+            organization_role,
+            project_roles: std::collections::BTreeMap::new(),
+            allow_self_approval,
+        }
+    }
+
+    fn test_organization_summary(parent_policy_floor: Value) -> OrganizationView {
+        OrganizationView {
+            id: Uuid::now_v7(),
+            parent_organization_id: None,
+            slug: "acme".to_string(),
+            display_name: "Acme".to_string(),
+            xtdb_isolation_mode: "shared".to_string(),
+            xtdb_cluster_id: String::new(),
+            xtdb_database_name: String::new(),
+            provisioning_status: "ready".to_string(),
+            retention_days: 30,
+            active_embedding_model: String::new(),
+            parent_policy_floor,
+            policy: json!({}),
+        }
+    }
+
+    fn test_update_request() -> UpdateOrganizationRequest {
+        UpdateOrganizationRequest {
+            display_name: None,
+            policy: None,
+            internal_egress_allowlist: None,
+            retention_days: None,
+        }
+    }
+
+    #[test]
+    fn display_name_accepts_non_blank_values_up_to_200_characters() {
+        assert!(validate_display_name("Acme").is_ok());
+        let maximum = "a".repeat(200);
+        assert!(validate_display_name(&maximum).is_ok());
+    }
+
+    #[test]
+    fn display_name_rejects_blank_and_overlong_values() {
+        assert_auth_error(
+            validate_display_name("   "),
+            422,
+            "VALIDATION_FAILED",
+            "display_name must be 1..200 characters",
+        );
+        let overlong = "a".repeat(201);
+        assert_auth_error(
+            validate_display_name(&overlong),
+            422,
+            "VALIDATION_FAILED",
+            "display_name must be 1..200 characters",
+        );
+    }
+
+    #[test]
+    fn display_name_counts_characters_not_bytes() {
+        let multibyte_maximum = "é".repeat(200);
+        assert!(validate_display_name(&multibyte_maximum).is_ok());
+        let multibyte_overlong = "é".repeat(201);
+        assert_auth_error(
+            validate_display_name(&multibyte_overlong),
+            422,
+            "VALIDATION_FAILED",
+            "display_name must be 1..200 characters",
+        );
+    }
+
+    #[test]
+    fn email_validation_formats_field_specific_message() {
+        assert!(validate_email_address("user@example.com", "email").is_ok());
+        match validate_email_address("missing-at-sign", "invited_email") {
+            Err(error) => {
+                assert_eq!(error.message(), "invited_email is not a valid address");
+            }
+            Ok(()) => panic!("address without @ should be rejected"),
+        }
+        let maximum = format!("{}@example.com", "a".repeat(308));
+        assert_eq!(maximum.chars().count(), 320);
+        assert!(validate_email_address(&maximum, "email").is_ok());
+        let overlong = format!("{}@example.com", "a".repeat(309));
+        assert_auth_error(
+            validate_email_address(&overlong, "email"),
+            422,
+            "VALIDATION_FAILED",
+            "email is not a valid address",
+        );
+    }
+
+    #[test]
+    fn update_organization_validation_rejects_display_name_before_other_errors() {
+        let context = test_auth_context(OrganizationRole::OrganizationAdmin, false);
+        let summary = test_organization_summary(json!({}));
+        let blank_request = UpdateOrganizationRequest {
+            display_name: Some("   ".to_string()),
+            retention_days: Some(0),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(&context, &summary, blank_request),
+            422,
+            "VALIDATION_FAILED",
+            "display_name must be 1..200 characters",
+        );
+        let overlong_request = UpdateOrganizationRequest {
+            display_name: Some("a".repeat(201)),
+            policy: Some(json!([])),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(&context, &summary, overlong_request),
+            422,
+            "VALIDATION_FAILED",
+            "display_name must be 1..200 characters",
+        );
+    }
+
+    #[test]
+    fn update_organization_validation_rejects_non_positive_retention_before_policy_errors() {
+        let context = test_auth_context(OrganizationRole::OrganizationAdmin, false);
+        let summary = test_organization_summary(json!({}));
+        let zero_request = UpdateOrganizationRequest {
+            retention_days: Some(0),
+            policy: Some(json!([])),
+            internal_egress_allowlist: Some(json!({})),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(&context, &summary, zero_request),
+            422,
+            "VALIDATION_FAILED",
+            "retention_days must be greater than 0",
+        );
+        let negative_request = UpdateOrganizationRequest {
+            retention_days: Some(-5),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(&context, &summary, negative_request),
+            422,
+            "VALIDATION_FAILED",
+            "retention_days must be greater than 0",
+        );
+    }
+
+    #[test]
+    fn update_organization_validation_rejects_invalid_policy_shape_in_order() {
+        let context = test_auth_context(OrganizationRole::OrganizationAdmin, false);
+        let summary = test_organization_summary(json!({}));
+        let non_object_policy_request = UpdateOrganizationRequest {
+            policy: Some(json!([])),
+            internal_egress_allowlist: Some(json!({})),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(&context, &summary, non_object_policy_request),
+            422,
+            "VALIDATION_FAILED",
+            "policy must be a JSON object",
+        );
+        let invalid_allowlist_before_sandbox_request = UpdateOrganizationRequest {
+            policy: Some(json!({"sandbox_policy": {"version": 99}})),
+            internal_egress_allowlist: Some(json!({})),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(
+                &context,
+                &summary,
+                invalid_allowlist_before_sandbox_request,
+            ),
+            422,
+            "VALIDATION_FAILED",
+            "internal_egress_allowlist must be a JSON array",
+        );
+    }
+
+    #[test]
+    fn update_organization_validation_rejects_sandbox_policy_weakening_before_allow_self_approval()
+    {
+        let context = test_auth_context(OrganizationRole::OrganizationAdmin, false);
+        let summary = test_organization_summary(json!({
+            "version": 1,
+            "isolation": {"required_isolation_tier": "microvm"}
+        }));
+        let request = UpdateOrganizationRequest {
+            policy: Some(json!({
+                "sandbox_policy": {
+                    "version": 1,
+                    "isolation": {"required_isolation_tier": "userspace_kernel"}
+                },
+                "allow_self_approval": true
+            })),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(&context, &summary, request),
+            422,
+            "SANDBOX_POLICY_WEAKENING",
+            "child policy weakens parent restriction: isolation.required_isolation_tier",
+        );
+    }
+
+    #[test]
+    fn update_organization_validation_restricts_allow_self_approval_changes_to_owners() {
+        let admin_context = test_auth_context(OrganizationRole::OrganizationAdmin, false);
+        let summary = test_organization_summary(json!({}));
+        let request = UpdateOrganizationRequest {
+            policy: Some(json!({"allow_self_approval": true})),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(&admin_context, &summary, request),
+            403,
+            "ALLOW_SELF_APPROVAL_OWNER_ONLY",
+            "only organization_owner may change allow_self_approval",
+        );
+        let non_boolean_request = UpdateOrganizationRequest {
+            policy: Some(json!({"allow_self_approval": "yes"})),
+            ..test_update_request()
+        };
+        assert_auth_error(
+            validate_update_organization(&admin_context, &summary, non_boolean_request),
+            422,
+            "VALIDATION_FAILED",
+            "policy.allow_self_approval must be a boolean",
+        );
+        let unchanged_request = UpdateOrganizationRequest {
+            policy: Some(json!({"allow_self_approval": true})),
+            ..test_update_request()
+        };
+        let unchanged_context = test_auth_context(OrganizationRole::OrganizationAdmin, true);
+        assert!(
+            validate_update_organization(&unchanged_context, &summary, unchanged_request).is_ok()
+        );
+    }
+
+    #[test]
+    fn update_organization_validation_allows_owner_allow_self_approval_change() {
+        let owner_context = test_auth_context(OrganizationRole::OrganizationOwner, false);
+        let summary = test_organization_summary(json!({}));
+        let request = UpdateOrganizationRequest {
+            policy: Some(json!({"allow_self_approval": true})),
+            ..test_update_request()
+        };
+        match validate_update_organization(&owner_context, &summary, request) {
+            Ok(validated) => {
+                assert!(validated.display_name.is_none());
+                assert!(validated.retention_days.is_none());
+                let Some(policy) = validated.policy else {
+                    panic!("validated policy should be present");
+                };
+                assert_eq!(
+                    policy.get("allow_self_approval").and_then(Value::as_bool),
+                    Some(true)
+                );
+            }
+            Err(error) => panic!("owner update should validate: {error}"),
+        }
+    }
+
+    #[test]
+    fn header_i64_trims_and_validates_integer_header() {
+        let mut headers = HeaderMap::new();
+        assert!(match header_i64(&headers, X_MIN_TX_ID_HEADER) {
+            Ok(value) => value.is_none(),
+            Err(_) => false,
+        });
+        headers.insert(
+            HeaderName::from_static("x-min-tx-id"),
+            HeaderValue::from_static(" 42 "),
+        );
+        match header_i64(&headers, X_MIN_TX_ID_HEADER) {
+            Ok(Some(parsed)) => assert_eq!(parsed, 42),
+            Ok(None) => panic!("header should be present"),
+            Err(_) => panic!("header should parse"),
+        }
+        headers.insert(
+            HeaderName::from_static("x-min-tx-id"),
+            HeaderValue::from_static("not-a-number"),
+        );
+        match header_i64(&headers, X_MIN_TX_ID_HEADER) {
+            Err(error) => {
+                assert_eq!(error.message(), "X-Min-Tx-Id must be an integer");
+            }
+            Ok(_) => panic!("non-integer header should be rejected"),
+        }
+    }
+
+    #[test]
+    fn watermark_header_inserts_decimal_value() {
+        let mut response = StatusCode::OK.into_response();
+        insert_watermark_tx_id_header(&mut response, 123);
+        let Some(value) = response.headers().get("x-watermark-tx-id") else {
+            panic!("watermark header should be inserted");
+        };
+        match value.to_str() {
+            Ok(rendered) => assert_eq!(rendered, "123"),
+            Err(_) => panic!("watermark header should be valid ASCII"),
+        }
+    }
 }
