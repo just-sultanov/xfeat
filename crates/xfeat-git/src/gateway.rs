@@ -10,9 +10,9 @@
 //! hook so integration tests exercise actual `git push` commands.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,136 @@ pub struct GatewayConfig {
     pub change_set_state: ChangeSetState,
     pub fencing_token: String,
     pub peer_identity: PeerIdentity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigKey {
+    Version,
+    OrganizationId,
+    RepositoryId,
+    RunId,
+    ExpectedRefname,
+    BaseOid,
+    ExpectedUpstreamOid,
+    UpstreamPath,
+    RequireSignedCommits,
+    ChangeSetId,
+    ChangeSetState,
+    FencingToken,
+    PeerIdentity,
+    BotPublicKeyBlob,
+    Author,
+    Committer,
+}
+
+impl ConfigKey {
+    fn parse(key: &str) -> Option<Self> {
+        match key {
+            "version" => Some(Self::Version),
+            "organization_id" => Some(Self::OrganizationId),
+            "repository_id" => Some(Self::RepositoryId),
+            "run_id" => Some(Self::RunId),
+            "expected_refname" => Some(Self::ExpectedRefname),
+            "base_oid" => Some(Self::BaseOid),
+            "expected_upstream_oid" => Some(Self::ExpectedUpstreamOid),
+            "upstream_path" => Some(Self::UpstreamPath),
+            "require_signed_commits" => Some(Self::RequireSignedCommits),
+            "change_set_id" => Some(Self::ChangeSetId),
+            "change_set_state" => Some(Self::ChangeSetState),
+            "fencing_token" => Some(Self::FencingToken),
+            "peer_identity" => Some(Self::PeerIdentity),
+            "bot_public_key_blob" => Some(Self::BotPublicKeyBlob),
+            "author" => Some(Self::Author),
+            "committer" => Some(Self::Committer),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::OrganizationId => "organization_id",
+            Self::RepositoryId => "repository_id",
+            Self::RunId => "run_id",
+            Self::ExpectedRefname => "expected_refname",
+            Self::BaseOid => "base_oid",
+            Self::ExpectedUpstreamOid => "expected_upstream_oid",
+            Self::UpstreamPath => "upstream_path",
+            Self::RequireSignedCommits => "require_signed_commits",
+            Self::ChangeSetId => "change_set_id",
+            Self::ChangeSetState => "change_set_state",
+            Self::FencingToken => "fencing_token",
+            Self::PeerIdentity => "peer_identity",
+            Self::BotPublicKeyBlob => "bot_public_key_blob",
+            Self::Author => "author",
+            Self::Committer => "committer",
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConfigFields {
+    version: Option<String>,
+    organization_id: Option<String>,
+    repository_id: Option<String>,
+    run_id: Option<String>,
+    expected_refname: Option<String>,
+    base_oid: Option<String>,
+    expected_upstream_oid: Option<String>,
+    upstream_path: Option<String>,
+    require_signed_commits: Option<bool>,
+    change_set_id: Option<String>,
+    change_set_state: Option<ChangeSetState>,
+    fencing_token: Option<String>,
+    peer_identity: Option<PeerIdentity>,
+    bot_public_key_blob: Option<Vec<u8>>,
+    allowed_authors: Vec<CommitIdentity>,
+    allowed_committers: Vec<CommitIdentity>,
+}
+
+impl ConfigFields {
+    fn apply(&mut self, key: ConfigKey, value: &str) -> Result<(), GitError> {
+        match key {
+            ConfigKey::Version => self.version = Some(value.to_string()),
+            ConfigKey::OrganizationId => self.organization_id = Some(value.to_string()),
+            ConfigKey::RepositoryId => self.repository_id = Some(value.to_string()),
+            ConfigKey::RunId => self.run_id = Some(value.to_string()),
+            ConfigKey::ExpectedRefname => self.expected_refname = Some(value.to_string()),
+            ConfigKey::BaseOid => self.base_oid = Some(value.to_string()),
+            ConfigKey::ExpectedUpstreamOid => {
+                self.expected_upstream_oid = Some(value.to_string());
+            }
+            ConfigKey::UpstreamPath => self.upstream_path = Some(value.to_string()),
+            ConfigKey::RequireSignedCommits => {
+                self.require_signed_commits = Some(match value {
+                    "true" => true,
+                    "false" => false,
+                    _ => {
+                        return Err(GitError::InvalidConfig(
+                            "invalid require_signed_commits".to_string(),
+                        ));
+                    }
+                });
+            }
+            ConfigKey::ChangeSetId => self.change_set_id = Some(value.to_string()),
+            ConfigKey::ChangeSetState => {
+                self.change_set_state = Some(parse_change_set_state(value)?);
+            }
+            ConfigKey::FencingToken => self.fencing_token = Some(value.to_string()),
+            ConfigKey::PeerIdentity => {
+                self.peer_identity = Some(parse_peer_identity(value)?);
+            }
+            ConfigKey::BotPublicKeyBlob => {
+                self.bot_public_key_blob = Some(
+                    base64_decode(value)
+                        .map_err(|error| GitError::InvalidConfig(error.to_string()))?,
+                );
+            }
+            ConfigKey::Author => self.allowed_authors.push(parse_identity_value(value)?),
+            ConfigKey::Committer => self.allowed_committers.push(parse_identity_value(value)?),
+        }
+        Ok(())
+    }
 }
 
 impl GatewayConfig {
@@ -113,177 +243,158 @@ impl GatewayConfig {
     }
 
     pub fn to_text(&self) -> String {
-        let change_set_state = match self.change_set_state {
-            ChangeSetState::Open => "open",
-            ChangeSetState::Closed => "closed",
-            ChangeSetState::Superseded => "superseded",
-        };
-        let peer_identity = match &self.peer_identity {
-            PeerIdentity::VsockGuestCid(cid) => format!("vsock:{cid}"),
-            PeerIdentity::UnixGatewayUid(uid) => format!("unix-uid:{uid}"),
-            PeerIdentity::IsolatedGatewayToken(token) => format!("token:{token}"),
-        };
-        let mut output = String::new();
         let fields = [
-            ("version", "1".to_string()),
-            ("organization_id", self.organization_id.clone()),
-            ("repository_id", self.repository_id.clone()),
-            ("run_id", self.run_id.clone()),
-            ("expected_refname", self.expected_refname.clone()),
-            ("base_oid", self.base_oid.clone()),
-            ("expected_upstream_oid", self.expected_upstream_oid.clone()),
-            ("upstream_path", self.upstream_path.clone()),
+            (ConfigKey::Version, "1".to_string()),
+            (ConfigKey::OrganizationId, self.organization_id.clone()),
+            (ConfigKey::RepositoryId, self.repository_id.clone()),
+            (ConfigKey::RunId, self.run_id.clone()),
+            (ConfigKey::ExpectedRefname, self.expected_refname.clone()),
+            (ConfigKey::BaseOid, self.base_oid.clone()),
             (
-                "require_signed_commits",
+                ConfigKey::ExpectedUpstreamOid,
+                self.expected_upstream_oid.clone(),
+            ),
+            (ConfigKey::UpstreamPath, self.upstream_path.clone()),
+            (
+                ConfigKey::RequireSignedCommits,
                 if self.require_signed_commits {
                     "true".to_string()
                 } else {
                     "false".to_string()
                 },
             ),
-            ("change_set_id", self.change_set_id.clone()),
-            ("change_set_state", change_set_state.to_string()),
-            ("fencing_token", self.fencing_token.clone()),
-            ("peer_identity", peer_identity),
+            (ConfigKey::ChangeSetId, self.change_set_id.clone()),
             (
-                "bot_public_key_blob",
+                ConfigKey::ChangeSetState,
+                format_change_set_state(self.change_set_state).to_string(),
+            ),
+            (ConfigKey::FencingToken, self.fencing_token.clone()),
+            (
+                ConfigKey::PeerIdentity,
+                format_peer_identity(&self.peer_identity),
+            ),
+            (
+                ConfigKey::BotPublicKeyBlob,
                 base64_encode(&self.bot_public_key_blob),
             ),
         ];
+        let mut output = String::new();
         for (key, value) in fields {
-            output.push_str(&format!("{key}={value}\n"));
+            output.push_str(key.name());
+            output.push('=');
+            output.push_str(&value);
+            output.push('\n');
         }
         for author in &self.allowed_authors {
-            output.push_str(&format!("author={}|{}\n", author.name, author.email));
+            output.push_str(ConfigKey::Author.name());
+            output.push('=');
+            output.push_str(&author.name);
+            output.push('|');
+            output.push_str(&author.email);
+            output.push('\n');
         }
         for committer in &self.allowed_committers {
-            output.push_str(&format!(
-                "committer={}|{}\n",
-                committer.name, committer.email
-            ));
+            output.push_str(ConfigKey::Committer.name());
+            output.push('=');
+            output.push_str(&committer.name);
+            output.push('|');
+            output.push_str(&committer.email);
+            output.push('\n');
         }
         output
     }
 
     pub fn from_text(text: &str) -> Result<Self, GitError> {
-        let mut version = None;
-        let mut organization_id = None;
-        let mut repository_id = None;
-        let mut run_id = None;
-        let mut expected_refname = None;
-        let mut base_oid = None;
-        let mut expected_upstream_oid = None;
-        let mut upstream_path = None;
-        let mut require_signed_commits = None;
-        let mut change_set_id = None;
-        let mut change_set_state = None;
-        let mut fencing_token = None;
-        let mut peer_identity = None;
-        let mut bot_public_key_blob = None;
-        let mut allowed_authors = Vec::new();
-        let mut allowed_committers = Vec::new();
+        let mut fields = ConfigFields::default();
         for line in text.lines() {
             if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (key, value) = line
+            let (key_text, value) = line
                 .split_once('=')
                 .ok_or_else(|| GitError::InvalidConfig(format!("missing '=' in line: {line}")))?;
-            match key {
-                "version" => version = Some(value.to_string()),
-                "organization_id" => organization_id = Some(value.to_string()),
-                "repository_id" => repository_id = Some(value.to_string()),
-                "run_id" => run_id = Some(value.to_string()),
-                "expected_refname" => expected_refname = Some(value.to_string()),
-                "base_oid" => base_oid = Some(value.to_string()),
-                "expected_upstream_oid" => expected_upstream_oid = Some(value.to_string()),
-                "upstream_path" => upstream_path = Some(value.to_string()),
-                "require_signed_commits" => {
-                    require_signed_commits = Some(match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(GitError::InvalidConfig(
-                                "invalid require_signed_commits".to_string(),
-                            ));
-                        }
-                    });
-                }
-                "change_set_id" => change_set_id = Some(value.to_string()),
-                "change_set_state" => {
-                    change_set_state = Some(match value {
-                        "open" => ChangeSetState::Open,
-                        "closed" => ChangeSetState::Closed,
-                        "superseded" => ChangeSetState::Superseded,
-                        _ => {
-                            return Err(GitError::InvalidConfig(
-                                "invalid change_set_state".to_string(),
-                            ));
-                        }
-                    });
-                }
-                "fencing_token" => fencing_token = Some(value.to_string()),
-                "peer_identity" => {
-                    peer_identity = Some(if let Some(cid) = value.strip_prefix("vsock:") {
-                        let parsed = cid.parse::<u32>().map_err(|_| {
-                            GitError::InvalidConfig("invalid vsock peer CID".to_string())
-                        })?;
-                        PeerIdentity::VsockGuestCid(parsed)
-                    } else if let Some(uid) = value.strip_prefix("unix-uid:") {
-                        let parsed = uid.parse::<u32>().map_err(|_| {
-                            GitError::InvalidConfig("invalid unix peer UID".to_string())
-                        })?;
-                        PeerIdentity::UnixGatewayUid(parsed)
-                    } else if let Some(token) = value.strip_prefix("token:") {
-                        if token.is_empty() {
-                            return Err(GitError::InvalidConfig("empty gateway token".to_string()));
-                        }
-                        PeerIdentity::IsolatedGatewayToken(token.to_string())
-                    } else {
-                        return Err(GitError::InvalidConfig(
-                            "invalid peer_identity encoding".to_string(),
-                        ));
-                    });
-                }
-                "bot_public_key_blob" => {
-                    bot_public_key_blob = Some(
-                        base64_decode(value)
-                            .map_err(|error| GitError::InvalidConfig(error.to_string()))?,
-                    );
-                }
-                "author" => allowed_authors.push(parse_identity_value(value)?),
-                "committer" => allowed_committers.push(parse_identity_value(value)?),
-                other => {
-                    return Err(GitError::InvalidConfig(format!(
-                        "unknown config key: {other}"
-                    )));
-                }
-            }
+            let key = ConfigKey::parse(key_text).ok_or_else(|| {
+                GitError::InvalidConfig(format!("unknown config key: {key_text}"))
+            })?;
+            fields.apply(key, value)?;
         }
-        if version.as_deref() != Some("1") {
+        if fields.version.as_deref() != Some("1") {
             return Err(GitError::InvalidConfig(
                 "unsupported config version".to_string(),
             ));
         }
         let config = Self {
-            organization_id: required(organization_id, "organization_id")?,
-            repository_id: required(repository_id, "repository_id")?,
-            run_id: required(run_id, "run_id")?,
-            expected_refname: required(expected_refname, "expected_refname")?,
-            base_oid: required(base_oid, "base_oid")?,
-            expected_upstream_oid: required(expected_upstream_oid, "expected_upstream_oid")?,
-            upstream_path: required(upstream_path, "upstream_path")?,
-            allowed_authors,
-            allowed_committers,
-            bot_public_key_blob: required(bot_public_key_blob, "bot_public_key_blob")?,
-            require_signed_commits: required(require_signed_commits, "require_signed_commits")?,
-            change_set_id: required(change_set_id, "change_set_id")?,
-            change_set_state: required(change_set_state, "change_set_state")?,
-            fencing_token: required(fencing_token, "fencing_token")?,
-            peer_identity: required(peer_identity, "peer_identity")?,
+            organization_id: required(fields.organization_id, "organization_id")?,
+            repository_id: required(fields.repository_id, "repository_id")?,
+            run_id: required(fields.run_id, "run_id")?,
+            expected_refname: required(fields.expected_refname, "expected_refname")?,
+            base_oid: required(fields.base_oid, "base_oid")?,
+            expected_upstream_oid: required(fields.expected_upstream_oid, "expected_upstream_oid")?,
+            upstream_path: required(fields.upstream_path, "upstream_path")?,
+            allowed_authors: fields.allowed_authors,
+            allowed_committers: fields.allowed_committers,
+            bot_public_key_blob: required(fields.bot_public_key_blob, "bot_public_key_blob")?,
+            require_signed_commits: required(
+                fields.require_signed_commits,
+                "require_signed_commits",
+            )?,
+            change_set_id: required(fields.change_set_id, "change_set_id")?,
+            change_set_state: required(fields.change_set_state, "change_set_state")?,
+            fencing_token: required(fields.fencing_token, "fencing_token")?,
+            peer_identity: required(fields.peer_identity, "peer_identity")?,
         };
         config.validate()?;
         Ok(config)
+    }
+}
+
+fn parse_change_set_state(value: &str) -> Result<ChangeSetState, GitError> {
+    match value {
+        "open" => Ok(ChangeSetState::Open),
+        "closed" => Ok(ChangeSetState::Closed),
+        "superseded" => Ok(ChangeSetState::Superseded),
+        _ => Err(GitError::InvalidConfig(
+            "invalid change_set_state".to_string(),
+        )),
+    }
+}
+
+fn format_change_set_state(state: ChangeSetState) -> &'static str {
+    match state {
+        ChangeSetState::Open => "open",
+        ChangeSetState::Closed => "closed",
+        ChangeSetState::Superseded => "superseded",
+    }
+}
+
+fn parse_peer_identity(value: &str) -> Result<PeerIdentity, GitError> {
+    if let Some(guest_cid) = value.strip_prefix("vsock:") {
+        let parsed = guest_cid
+            .parse::<u32>()
+            .map_err(|_| GitError::InvalidConfig("invalid vsock peer CID".to_string()))?;
+        Ok(PeerIdentity::VsockGuestCid(parsed))
+    } else if let Some(gateway_uid) = value.strip_prefix("unix-uid:") {
+        let parsed = gateway_uid
+            .parse::<u32>()
+            .map_err(|_| GitError::InvalidConfig("invalid unix peer UID".to_string()))?;
+        Ok(PeerIdentity::UnixGatewayUid(parsed))
+    } else if let Some(token) = value.strip_prefix("token:") {
+        if token.is_empty() {
+            return Err(GitError::InvalidConfig("empty gateway token".to_string()));
+        }
+        Ok(PeerIdentity::IsolatedGatewayToken(token.to_string()))
+    } else {
+        Err(GitError::InvalidConfig(
+            "invalid peer_identity encoding".to_string(),
+        ))
+    }
+}
+
+fn format_peer_identity(peer_identity: &PeerIdentity) -> String {
+    match peer_identity {
+        PeerIdentity::VsockGuestCid(guest_cid) => format!("vsock:{guest_cid}"),
+        PeerIdentity::UnixGatewayUid(gateway_uid) => format!("unix-uid:{gateway_uid}"),
+        PeerIdentity::IsolatedGatewayToken(token) => format!("token:{token}"),
     }
 }
 
@@ -329,11 +440,8 @@ pub fn parse_ref_update_line(line: &str) -> Result<RefUpdate, GitError> {
     })
 }
 
-/// Validates a push update without touching refs. Performs fast-forward checks with Git.
-pub fn validate_push_update(
-    repository: &Path,
+fn validate_publication_preconditions(
     config: &GatewayConfig,
-    update: &RefUpdate,
     push_options: &[String],
 ) -> Result<(), GitError> {
     config.validate()?;
@@ -345,6 +453,25 @@ pub fn validate_push_update(
     if !push_options.is_empty() {
         return Err(GitError::PushOptionsRejected);
     }
+    Ok(())
+}
+
+fn update_base<'a>(config: &'a GatewayConfig, update: &'a RefUpdate) -> &'a str {
+    if update.old_oid == ZERO_OID {
+        config.base_oid.as_str()
+    } else {
+        update.old_oid.as_str()
+    }
+}
+
+/// Validates a push update without touching refs. Performs fast-forward checks with Git.
+pub fn validate_push_update(
+    repository: &Path,
+    config: &GatewayConfig,
+    update: &RefUpdate,
+    push_options: &[String],
+) -> Result<(), GitError> {
+    validate_publication_preconditions(config, push_options)?;
     if is_forbidden_namespace(&update.refname) || !is_strict_refname(&update.refname) {
         return Err(GitError::ProtectedRef(update.refname.clone()));
     }
@@ -363,11 +490,7 @@ pub fn validate_push_update(
     if update.old_oid == update.new_oid {
         return Err(GitError::NonFastForward("empty update".to_string()));
     }
-    let base = if update.old_oid == ZERO_OID {
-        config.base_oid.as_str()
-    } else {
-        update.old_oid.as_str()
-    };
+    let base = update_base(config, update);
     if !run_git_ok(
         repository,
         &["merge-base", "--is-ancestor", base, &update.new_oid],
@@ -391,11 +514,7 @@ pub fn validate_pushed_commits(
     config: &GatewayConfig,
     update: &RefUpdate,
 ) -> Result<Vec<String>, GitError> {
-    let base = if update.old_oid == ZERO_OID {
-        config.base_oid.as_str()
-    } else {
-        update.old_oid.as_str()
-    };
+    let base = update_base(config, update);
     let range = format!("{base}..{}", update.new_oid);
     let output = run_git(repository, &["rev-list", "--reverse", &range])?;
     let mut oids = Vec::new();
@@ -430,6 +549,24 @@ pub struct GatewayCommit {
     pub signature_binary: Option<Vec<u8>>,
 }
 
+fn collect_folded_lines(
+    first_line: &str,
+    header_lines: &[&str],
+    start_index: usize,
+) -> (Vec<String>, usize) {
+    let mut lines = vec![first_line.to_string()];
+    let mut index = start_index + 1;
+    while let Some(line) = header_lines.get(index) {
+        if let Some(continuation) = line.strip_prefix(' ') {
+            lines.push(continuation.to_string());
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    (lines, index)
+}
+
 /// Parses a raw commit object and extracts its `gpgsig` SSH signature if present.
 pub fn parse_gateway_commit(raw: &[u8]) -> Result<GatewayCommit, GitError> {
     let split = raw
@@ -455,13 +592,9 @@ pub fn parse_gateway_commit(raw: &[u8]) -> Result<GatewayCommit, GitError> {
                     "duplicate gpgsig".to_string(),
                 ));
             }
-            let mut lines = vec![value.to_string()];
-            index += 1;
-            while index < header_lines.len() && header_lines[index].starts_with(' ') {
-                lines.push(header_lines[index][1..].to_string());
-                index += 1;
-            }
+            let (lines, next_index) = collect_folded_lines(value, &header_lines, index);
             signature_lines = Some(lines);
+            index = next_index;
             continue;
         }
         if line.starts_with(' ') {
@@ -606,15 +739,7 @@ pub fn run_pre_receive_hook(
     update_lines: &[String],
     push_options: &[String],
 ) -> Result<PushOutcome, GitError> {
-    config.validate()?;
-    if config.change_set_state != ChangeSetState::Open {
-        return Err(GitError::ProtectedRef(
-            "ChangeSet is not open for publication".to_string(),
-        ));
-    }
-    if !push_options.is_empty() {
-        return Err(GitError::PushOptionsRejected);
-    }
+    validate_publication_preconditions(config, push_options)?;
     if update_lines.len() != 1 {
         return Err(GitError::ProtectedRef(
             "exactly one expected branch update is allowed".to_string(),
@@ -690,27 +815,38 @@ impl Drop for PushLock {
     }
 }
 
-/// Reads `pre-receive` lines and push options from a hook's stdin/environment and runs the gateway.
-pub fn run_pre_receive_hook_from_env(config_path: &Path) -> Result<PushOutcome, GitError> {
-    let config_text = fs::read_to_string(config_path)?;
-    let config = GatewayConfig::from_text(&config_text)?;
-    let mut stdin = String::new();
-    std::io::stdin().read_to_string(&mut stdin)?;
-    let update_lines: Vec<String> = stdin
+fn read_update_lines(mut reader: impl Read) -> Result<Vec<String>, GitError> {
+    let mut input = String::new();
+    reader.read_to_string(&mut input)?;
+    Ok(input
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(str::to_string)
-        .collect();
-    let push_option_count = std::env::var("GIT_PUSH_OPTION_COUNT")
-        .ok()
+        .collect())
+}
+
+fn parse_push_options(count: Option<&str>, lookup: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let push_option_count = count
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
     let mut push_options = Vec::new();
     for index in 0..push_option_count {
-        if let Ok(value) = std::env::var(format!("GIT_PUSH_OPTION_{index}")) {
+        if let Some(value) = lookup(&format!("GIT_PUSH_OPTION_{index}")) {
             push_options.push(value);
         }
     }
+    push_options
+}
+
+/// Reads `pre-receive` lines and push options from a hook's stdin/environment and runs the gateway.
+pub fn run_pre_receive_hook_from_env(config_path: &Path) -> Result<PushOutcome, GitError> {
+    let config_text = fs::read_to_string(config_path)?;
+    let config = GatewayConfig::from_text(&config_text)?;
+    let update_lines = read_update_lines(std::io::stdin().lock())?;
+    let push_option_count = std::env::var("GIT_PUSH_OPTION_COUNT").ok();
+    let push_options = parse_push_options(push_option_count.as_deref(), |name| {
+        std::env::var(name).ok()
+    });
     let repository = std::env::current_dir()?;
     let outcome = run_pre_receive_hook(&repository, &config, &update_lines, &push_options)?;
     let mut stdout = std::io::stdout();
@@ -724,7 +860,7 @@ pub fn run_pre_receive_hook_from_env(config_path: &Path) -> Result<PushOutcome, 
     Ok(outcome)
 }
 
-fn run_git(repository: &Path, args: &[&str]) -> Result<String, GitError> {
+fn git_output(repository: &Path, args: &[&str]) -> Result<Output, GitError> {
     let output = Command::new("git")
         .arg("-c")
         .arg("core.hooksPath=/dev/null")
@@ -733,42 +869,33 @@ fn run_git(repository: &Path, args: &[&str]) -> Result<String, GitError> {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
-    if !output.status.success() {
-        return Err(GitError::GitCommandFailed {
-            program: format!("git {}", args.join(" ")),
-            message: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
+    Ok(output)
+}
+
+fn ensure_git_succeeded(args: &[&str], output: &Output) -> Result<(), GitError> {
+    if output.status.success() {
+        return Ok(());
     }
+    Err(GitError::GitCommandFailed {
+        program: format!("git {}", args.join(" ")),
+        message: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
+fn run_git(repository: &Path, args: &[&str]) -> Result<String, GitError> {
+    let output = git_output(repository, args)?;
+    ensure_git_succeeded(args, &output)?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn run_git_bytes(repository: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
-    let output = Command::new("git")
-        .arg("-c")
-        .arg("core.hooksPath=/dev/null")
-        .args(args)
-        .current_dir(repository)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
-    if !output.status.success() {
-        return Err(GitError::GitCommandFailed {
-            program: format!("git {}", args.join(" ")),
-            message: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
+    let output = git_output(repository, args)?;
+    ensure_git_succeeded(args, &output)?;
     Ok(output.stdout)
 }
 
 fn run_git_ok(repository: &Path, args: &[&str]) -> Result<bool, GitError> {
-    let output = Command::new("git")
-        .arg("-c")
-        .arg("core.hooksPath=/dev/null")
-        .args(args)
-        .current_dir(repository)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+    let output = git_output(repository, args)?;
     Ok(output.status.success())
 }
 
@@ -794,9 +921,12 @@ pub fn resolve_config_path(args: &[String]) -> PathBuf {
 mod tests {
     use super::{
         GATEWAY_CONFIG_FILE, GatewayConfig, RefUpdate, ZERO_OID, parse_gateway_commit,
-        parse_ref_update_line, run_pre_receive_hook, validate_push_update,
+        parse_push_options, parse_ref_update_line, read_update_lines, run_pre_receive_hook,
+        validate_push_update,
     };
     use crate::GitError;
+    use std::cell::RefCell;
+    use std::io::Cursor;
     use xfeat_secrets::{
         BotSigningKey, ChangeSetState, CommitIdentity, PeerIdentity, TransportPeer,
     };
@@ -824,6 +954,75 @@ mod tests {
             peer_identity: PeerIdentity::VsockGuestCid(42),
         })
     }
+
+    fn identity(name: &str, email: &str) -> Result<CommitIdentity, GitError> {
+        CommitIdentity::new(name, email).map_err(|error| GitError::InvalidConfig(error.to_string()))
+    }
+
+    fn codec_config(
+        change_set_state: ChangeSetState,
+        peer_identity: PeerIdentity,
+    ) -> Result<GatewayConfig, GitError> {
+        Ok(GatewayConfig {
+            organization_id: "organization-xf7".to_string(),
+            repository_id: "repository-xf7".to_string(),
+            run_id: "run-xf7".to_string(),
+            expected_refname: "refs/heads/agent/task-xf7/run-xf7/1/repository".to_string(),
+            base_oid: "1111111111111111111111111111111111111111".to_string(),
+            expected_upstream_oid: ZERO_OID.to_string(),
+            upstream_path: "/tmp/upstream.git".to_string(),
+            allowed_authors: vec![
+                identity("Alice", "alice@xfeat.invalid")?,
+                identity("Bob", "bob@xfeat.invalid")?,
+            ],
+            allowed_committers: vec![
+                identity("Carol", "carol@xfeat.invalid")?,
+                identity("Dave", "dave@xfeat.invalid")?,
+            ],
+            bot_public_key_blob: b"keyblob".to_vec(),
+            require_signed_commits: false,
+            change_set_id: "change_set-xf7".to_string(),
+            change_set_state,
+            fencing_token: "fence-7".to_string(),
+            peer_identity,
+        })
+    }
+
+    fn expected_codec_text(peer_line: &str, change_set_state: &str) -> String {
+        format!(
+            "version=1\n\
+             organization_id=organization-xf7\n\
+             repository_id=repository-xf7\n\
+             run_id=run-xf7\n\
+             expected_refname=refs/heads/agent/task-xf7/run-xf7/1/repository\n\
+             base_oid=1111111111111111111111111111111111111111\n\
+             expected_upstream_oid=0000000000000000000000000000000000000000\n\
+             upstream_path=/tmp/upstream.git\n\
+             require_signed_commits=false\n\
+             change_set_id=change_set-xf7\n\
+             change_set_state={change_set_state}\n\
+             fencing_token=fence-7\n\
+             peer_identity={peer_line}\n\
+             bot_public_key_blob=a2V5YmxvYg==\n\
+             author=Alice|alice@xfeat.invalid\n\
+             author=Bob|bob@xfeat.invalid\n\
+             committer=Carol|carol@xfeat.invalid\n\
+             committer=Dave|dave@xfeat.invalid\n"
+        )
+    }
+
+    fn text_without_line(text: &str, key: &str) -> String {
+        let prefix = format!("{key}=");
+        text.lines()
+            .filter(|line| !line.starts_with(&prefix))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    const TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    const PARENT_OID_ONE: &str = "1111111111111111111111111111111111111111";
+    const PARENT_OID_TWO: &str = "2222222222222222222222222222222222222222";
+    const IDENTITY_LINE: &str = "XFeat Bot <bot@xfeat.invalid> 1700000000 +0000";
 
     #[test]
     fn config_round_trip_and_peer_binding() -> Result<(), GitError> {
@@ -946,5 +1145,646 @@ mod tests {
             Err(GitError::ProtectedRef(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn config_to_text_exact_bytes_all_peer_variants() -> Result<(), GitError> {
+        let vsock = codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?;
+        assert_eq!(vsock.to_text(), expected_codec_text("vsock:42", "open"));
+        let unix = codec_config(ChangeSetState::Closed, PeerIdentity::UnixGatewayUid(1000))?;
+        assert_eq!(
+            unix.to_text(),
+            expected_codec_text("unix-uid:1000", "closed")
+        );
+        let token = codec_config(
+            ChangeSetState::Superseded,
+            PeerIdentity::IsolatedGatewayToken("gateway-secret".to_string()),
+        )?;
+        assert_eq!(
+            token.to_text(),
+            expected_codec_text("token:gateway-secret", "superseded")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn config_codec_round_trips_all_peer_variants() -> Result<(), GitError> {
+        let variants = [
+            codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?,
+            codec_config(ChangeSetState::Closed, PeerIdentity::UnixGatewayUid(1000))?,
+            codec_config(
+                ChangeSetState::Superseded,
+                PeerIdentity::IsolatedGatewayToken("gateway-secret".to_string()),
+            )?,
+        ];
+        for variant in variants {
+            let text = variant.to_text();
+            assert_eq!(GatewayConfig::from_text(&text)?, variant);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn config_from_text_ignores_comments_and_blank_lines() -> Result<(), GitError> {
+        let config = codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?;
+        let text = format!("# gateway config\n\n   \n{}", config.to_text());
+        assert_eq!(GatewayConfig::from_text(&text)?, config);
+        Ok(())
+    }
+
+    #[test]
+    fn config_from_text_last_scalar_wins_and_identities_append_in_order() -> Result<(), GitError> {
+        let config = codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?;
+        let mut text = config.to_text();
+        text.push_str("fencing_token=fence-8\n");
+        text.push_str("require_signed_commits=true\n");
+        text.push_str("author=Extra|extra@xfeat.invalid\n");
+        text.push_str("committer=Extra|extra@xfeat.invalid\n");
+        let parsed = GatewayConfig::from_text(&text)?;
+        assert_eq!(parsed.fencing_token, "fence-8");
+        assert!(parsed.require_signed_commits);
+        assert_eq!(parsed.allowed_authors.len(), 3);
+        assert_eq!(
+            parsed
+                .allowed_authors
+                .last()
+                .map(|identity| identity.name.as_str()),
+            Some("Extra")
+        );
+        assert_eq!(parsed.allowed_committers.len(), 3);
+        assert_eq!(
+            parsed
+                .allowed_committers
+                .last()
+                .map(|identity| identity.name.as_str()),
+            Some("Extra")
+        );
+        let early_version = format!("version=2\n{}", config.to_text());
+        assert_eq!(GatewayConfig::from_text(&early_version)?, config);
+        Ok(())
+    }
+
+    #[test]
+    fn config_from_text_reports_exact_parse_errors() -> Result<(), GitError> {
+        let config = codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?;
+        let valid = config.to_text();
+        assert_eq!(
+            GatewayConfig::from_text("version\n"),
+            Err(GitError::InvalidConfig(
+                "missing '=' in line: version".to_string()
+            ))
+        );
+        let invalid_lines = [
+            (
+                "require_signed_commits=maybe",
+                "invalid require_signed_commits",
+            ),
+            ("change_set_state=archived", "invalid change_set_state"),
+            ("peer_identity=vsock:not-a-number", "invalid vsock peer CID"),
+            (
+                "peer_identity=unix-uid:not-a-number",
+                "invalid unix peer UID",
+            ),
+            ("peer_identity=token:", "empty gateway token"),
+            ("peer_identity=bogus", "invalid peer_identity encoding"),
+            ("mystery=value", "unknown config key: mystery"),
+            ("author=NoPipe", "identity must be name|email"),
+            (
+                "bot_public_key_blob=notbase64!!!",
+                "invalid signing request: invalid base64 character",
+            ),
+        ];
+        for (line, message) in invalid_lines {
+            let text = format!("{valid}{line}\n");
+            assert_eq!(
+                GatewayConfig::from_text(&text),
+                Err(GitError::InvalidConfig(message.to_string()))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn config_from_text_checks_unknown_key_and_version_before_required_fields()
+    -> Result<(), GitError> {
+        assert_eq!(
+            GatewayConfig::from_text("version=2\n"),
+            Err(GitError::InvalidConfig(
+                "unsupported config version".to_string()
+            ))
+        );
+        assert_eq!(
+            GatewayConfig::from_text("organization_id=organization-xf7\n"),
+            Err(GitError::InvalidConfig(
+                "unsupported config version".to_string()
+            ))
+        );
+        assert_eq!(
+            GatewayConfig::from_text("mystery=value\nversion=2\n"),
+            Err(GitError::InvalidConfig(
+                "unknown config key: mystery".to_string()
+            ))
+        );
+        assert_eq!(
+            GatewayConfig::from_text("version=1\n"),
+            Err(GitError::InvalidConfig(
+                "missing config key: organization_id".to_string()
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn config_from_text_reports_missing_required_keys() -> Result<(), GitError> {
+        let config = codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?;
+        let valid = config.to_text();
+        for key in [
+            "organization_id",
+            "repository_id",
+            "run_id",
+            "expected_refname",
+            "base_oid",
+            "expected_upstream_oid",
+            "upstream_path",
+            "bot_public_key_blob",
+            "require_signed_commits",
+            "change_set_id",
+            "change_set_state",
+            "fencing_token",
+            "peer_identity",
+        ] {
+            let text = text_without_line(&valid, key);
+            assert_eq!(
+                GatewayConfig::from_text(&text),
+                Err(GitError::InvalidConfig(format!(
+                    "missing config key: {key}"
+                )))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn config_from_text_runs_validation_after_required_fields() -> Result<(), GitError> {
+        let config = codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?;
+        let valid = config.to_text();
+        let empty_organization = valid.replacen(
+            "organization_id=organization-xf7\n",
+            "organization_id=\n",
+            1,
+        );
+        assert_eq!(
+            GatewayConfig::from_text(&empty_organization),
+            Err(GitError::InvalidConfig(
+                "empty organization/repository/run/change_set/fencing field".to_string()
+            ))
+        );
+        let invalid_refname = format!(
+            "{}expected_refname=refs/tags/v1\n",
+            text_without_line(&valid, "expected_refname")
+        );
+        assert_eq!(
+            GatewayConfig::from_text(&invalid_refname),
+            Err(GitError::InvalidConfig(
+                "invalid expected refname: refs/tags/v1".to_string()
+            ))
+        );
+        let invalid_base = format!(
+            "{}base_oid=not-an-oid\n",
+            text_without_line(&valid, "base_oid")
+        );
+        assert_eq!(
+            GatewayConfig::from_text(&invalid_base),
+            Err(GitError::InvalidConfig("invalid base OID".to_string()))
+        );
+        let invalid_upstream = format!(
+            "{}expected_upstream_oid=not-an-oid\n",
+            text_without_line(&valid, "expected_upstream_oid")
+        );
+        assert_eq!(
+            GatewayConfig::from_text(&invalid_upstream),
+            Err(GitError::InvalidConfig(
+                "invalid expected upstream OID".to_string()
+            ))
+        );
+        let empty_upstream = format!(
+            "{}upstream_path=\n",
+            text_without_line(&valid, "upstream_path")
+        );
+        assert_eq!(
+            GatewayConfig::from_text(&empty_upstream),
+            Err(GitError::InvalidConfig("empty upstream path".to_string()))
+        );
+        let no_authors = text_without_line(&valid, "author");
+        assert_eq!(
+            GatewayConfig::from_text(&no_authors),
+            Err(GitError::InvalidConfig(
+                "empty identity allowlist".to_string()
+            ))
+        );
+        Ok(())
+    }
+
+    fn commit_raw(header_lines: &[String], body: &str) -> String {
+        format!("{}\n\n{body}", header_lines.join("\n"))
+    }
+
+    fn basic_commit_headers() -> Vec<String> {
+        vec![
+            format!("tree {TREE_OID}"),
+            format!("author {IDENTITY_LINE}"),
+            format!("committer {IDENTITY_LINE}"),
+        ]
+    }
+
+    #[test]
+    fn commit_parser_unsigned_preserves_fields_and_body() -> Result<(), GitError> {
+        let raw = commit_raw(
+            &[
+                format!("tree {TREE_OID}"),
+                format!("parent {PARENT_OID_ONE}"),
+                format!("parent {PARENT_OID_TWO}"),
+                format!("author {IDENTITY_LINE}"),
+                format!("committer {IDENTITY_LINE}"),
+            ],
+            "body line\n\nwith trailing\n\n",
+        );
+        let parsed = parse_gateway_commit(raw.as_bytes())?;
+        assert_eq!(parsed.tree, TREE_OID);
+        assert_eq!(
+            parsed.parents,
+            vec![PARENT_OID_ONE.to_string(), PARENT_OID_TWO.to_string()]
+        );
+        assert_eq!(parsed.author.name, "XFeat Bot");
+        assert_eq!(parsed.author.email, "bot@xfeat.invalid");
+        assert_eq!(parsed.committer, parsed.author);
+        assert_eq!(parsed.unsigned_payload, raw.as_bytes());
+        assert_eq!(parsed.signature_binary, None);
+        Ok(())
+    }
+
+    #[test]
+    fn commit_parser_preserves_unknown_and_continuation_headers() -> Result<(), GitError> {
+        let raw = commit_raw(
+            &[
+                format!("tree {TREE_OID}"),
+                "x-custom value".to_string(),
+                "  indented continuation  ".to_string(),
+                format!("author {IDENTITY_LINE}"),
+                "x-second".to_string(),
+                " continuation".to_string(),
+                format!("committer {IDENTITY_LINE}"),
+            ],
+            "\nleading blank\n\n",
+        );
+        let parsed = parse_gateway_commit(raw.as_bytes())?;
+        assert_eq!(parsed.unsigned_payload, raw.as_bytes());
+        assert_eq!(parsed.tree, TREE_OID);
+        assert_eq!(parsed.author.name, "XFeat Bot");
+        assert_eq!(parsed.committer.email, "bot@xfeat.invalid");
+        assert_eq!(parsed.signature_binary, None);
+        Ok(())
+    }
+
+    #[test]
+    fn commit_parser_folds_gpgsig_continuations_and_excludes_them_from_payload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
+        let unsigned = format!(
+            "tree {TREE_OID}\nauthor {IDENTITY_LINE}\nx-custom value\ncommitter {IDENTITY_LINE}\n\nsigned message\n"
+        );
+        let signed = key.sign_git_payload(unsigned.as_bytes());
+        let armor_lines = signed.armor.trim_end().lines().collect::<Vec<_>>();
+        let mut header_lines = vec![format!("tree {TREE_OID}")];
+        for (line_index, armor_line) in armor_lines.iter().enumerate() {
+            if line_index == 0 {
+                header_lines.push(format!("gpgsig {armor_line}"));
+            } else if line_index % 2 == 0 {
+                header_lines.push(format!("  {armor_line}"));
+            } else {
+                header_lines.push(format!(" {armor_line}"));
+            }
+        }
+        header_lines.push(format!("author {IDENTITY_LINE}"));
+        header_lines.push("x-custom value".to_string());
+        header_lines.push(format!("committer {IDENTITY_LINE}"));
+        let raw = commit_raw(&header_lines, "signed message\n");
+        let parsed = parse_gateway_commit(raw.as_bytes())?;
+        assert_eq!(parsed.unsigned_payload, unsigned.as_bytes());
+        assert_eq!(parsed.signature_binary.as_ref(), Some(&signed.binary));
+        Ok(())
+    }
+
+    #[test]
+    fn commit_parser_rejects_duplicates() {
+        let mut duplicate_gpgsig = basic_commit_headers();
+        duplicate_gpgsig.insert(1, "gpgsig one".to_string());
+        duplicate_gpgsig.insert(2, "gpgsig two".to_string());
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&duplicate_gpgsig, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "duplicate gpgsig".to_string()
+            ))
+        );
+        let duplicate_tree = vec![
+            format!("tree {TREE_OID}"),
+            format!("tree {TREE_OID}"),
+            format!("author {IDENTITY_LINE}"),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&duplicate_tree, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "invalid tree header".to_string()
+            ))
+        );
+        let duplicate_author = vec![
+            format!("tree {TREE_OID}"),
+            format!("author {IDENTITY_LINE}"),
+            "author malformed".to_string(),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&duplicate_author, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "duplicate author".to_string()
+            ))
+        );
+        let duplicate_committer = vec![
+            format!("tree {TREE_OID}"),
+            format!("author {IDENTITY_LINE}"),
+            format!("committer {IDENTITY_LINE}"),
+            "committer malformed".to_string(),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&duplicate_committer, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "duplicate committer".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn commit_parser_rejects_invalid_tree_parent_and_identities() {
+        let invalid_tree = vec![
+            "tree not-an-oid".to_string(),
+            format!("author {IDENTITY_LINE}"),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&invalid_tree, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "invalid tree header".to_string()
+            ))
+        );
+        let uppercase_tree = vec![
+            format!("tree {}", TREE_OID.to_uppercase()),
+            format!("author {IDENTITY_LINE}"),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&uppercase_tree, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "invalid tree header".to_string()
+            ))
+        );
+        let invalid_parent = vec![
+            format!("tree {TREE_OID}"),
+            "parent not-an-oid".to_string(),
+            format!("author {IDENTITY_LINE}"),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&invalid_parent, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "invalid parent header".to_string()
+            ))
+        );
+        let malformed_author = vec![
+            format!("tree {TREE_OID}"),
+            "author no angle brackets 1700 +0000".to_string(),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&malformed_author, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "malformed identity".to_string()
+            ))
+        );
+        let malformed_committer = vec![
+            format!("tree {TREE_OID}"),
+            format!("author {IDENTITY_LINE}"),
+            "committer no angle brackets 1700 +0000".to_string(),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&malformed_committer, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "malformed identity".to_string()
+            ))
+        );
+        let empty_author_name = vec![
+            format!("tree {TREE_OID}"),
+            "author  <bot@xfeat.invalid> 1700 +0000".to_string(),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&empty_author_name, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "invalid signing policy: invalid identity name".to_string()
+            ))
+        );
+        let empty_committer_email = vec![
+            format!("tree {TREE_OID}"),
+            format!("author {IDENTITY_LINE}"),
+            "committer XFeat Bot <> 1700 +0000".to_string(),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&empty_committer_email, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "invalid signing policy: invalid identity email".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn commit_parser_reports_missing_headers_and_separator_in_order() {
+        assert_eq!(
+            parse_gateway_commit(format!("tree {TREE_OID}\nauthor {IDENTITY_LINE}").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "missing header separator".to_string()
+            ))
+        );
+        let missing_tree = vec![
+            format!("author {IDENTITY_LINE}"),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&missing_tree, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected("missing tree".to_string()))
+        );
+        let missing_author = vec![
+            format!("tree {TREE_OID}"),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&missing_author, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "missing author".to_string()
+            ))
+        );
+        let missing_committer = vec![
+            format!("tree {TREE_OID}"),
+            format!("author {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&missing_committer, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "missing committer".to_string()
+            ))
+        );
+        let malformed_before_missing = vec![
+            "author malformed".to_string(),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&malformed_before_missing, "body\n").as_bytes()),
+            Err(GitError::CommitIdentityRejected(
+                "malformed identity".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn commit_parser_rejects_non_utf8_header() {
+        let raw = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor \xff\n\nbody";
+        assert_eq!(
+            parse_gateway_commit(raw),
+            Err(GitError::CommitIdentityRejected(
+                "non-UTF-8 header".to_string()
+            ))
+        );
+        let no_separator = b"tree \xff\nbody";
+        assert_eq!(
+            parse_gateway_commit(no_separator),
+            Err(GitError::CommitIdentityRejected(
+                "missing header separator".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn commit_parser_maps_malformed_armor_to_signature_invalid() {
+        let mut malformed = vec![
+            format!("tree {TREE_OID}"),
+            "gpgsig not-an-armor".to_string(),
+            format!("author {IDENTITY_LINE}"),
+            format!("committer {IDENTITY_LINE}"),
+        ];
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&malformed, "body\n").as_bytes()),
+            Err(GitError::SignatureInvalid(
+                "SSHSIG signature verification failed".to_string()
+            ))
+        );
+        malformed[1] = "gpgsig -----BEGIN SSH SIGNATURE-----".to_string();
+        malformed.insert(2, " !!!!".to_string());
+        malformed.insert(3, " -----END SSH SIGNATURE-----".to_string());
+        assert_eq!(
+            parse_gateway_commit(commit_raw(&malformed, "body\n").as_bytes()),
+            Err(GitError::SignatureInvalid(
+                "invalid signing request: invalid base64 character".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn publication_preconditions_precede_ref_and_hook_checks() -> Result<(), GitError> {
+        let mut config = config()?;
+        config.change_set_state = ChangeSetState::Closed;
+        let temp = tempfile::tempdir()?;
+        let update = RefUpdate {
+            old_oid: ZERO_OID.to_string(),
+            new_oid: "2222222222222222222222222222222222222222".to_string(),
+            refname: "refs/heads/main".to_string(),
+        };
+        assert_eq!(
+            validate_push_update(temp.path(), &config, &update, &["ci.skip".to_string()]),
+            Err(GitError::ProtectedRef(
+                "ChangeSet is not open for publication".to_string()
+            ))
+        );
+        assert_eq!(
+            run_pre_receive_hook(temp.path(), &config, &[], &["ci.skip".to_string()]),
+            Err(GitError::ProtectedRef(
+                "ChangeSet is not open for publication".to_string()
+            ))
+        );
+        config.change_set_state = ChangeSetState::Open;
+        assert_eq!(
+            validate_push_update(temp.path(), &config, &update, &["ci.skip".to_string()]),
+            Err(GitError::PushOptionsRejected)
+        );
+        assert_eq!(
+            run_pre_receive_hook(temp.path(), &config, &[], &["ci.skip".to_string()]),
+            Err(GitError::PushOptionsRejected)
+        );
+        assert_eq!(
+            run_pre_receive_hook(temp.path(), &config, &[], &[]),
+            Err(GitError::ProtectedRef(
+                "exactly one expected branch update is allowed".to_string()
+            ))
+        );
+        config.organization_id.clear();
+        config.change_set_state = ChangeSetState::Closed;
+        assert_eq!(
+            validate_push_update(temp.path(), &config, &update, &["ci.skip".to_string()]),
+            Err(GitError::InvalidConfig(
+                "empty organization/repository/run/change_set/fencing field".to_string()
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hook_input_reader_splits_lines_and_skips_blank_lines() -> Result<(), GitError> {
+        let input: &[u8] = b"line one\r\n\n   \nline two\nline three";
+        let lines = read_update_lines(Cursor::new(input))?;
+        assert_eq!(lines, vec!["line one", "line two", "line three"]);
+        let blank: &[u8] = b"\n  \n\t\r\n";
+        let empty = read_update_lines(Cursor::new(blank))?;
+        assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn push_options_parser_uses_count_and_exact_indexed_names() {
+        fn lookup(name: &str) -> Option<String> {
+            match name {
+                "GIT_PUSH_OPTION_0" => Some("first".to_string()),
+                "GIT_PUSH_OPTION_2" => Some("third".to_string()),
+                _ => None,
+            }
+        }
+        assert!(parse_push_options(None, lookup).is_empty());
+        assert!(parse_push_options(Some("not-a-number"), lookup).is_empty());
+        assert!(parse_push_options(Some("-1"), lookup).is_empty());
+        assert!(parse_push_options(Some("0"), lookup).is_empty());
+        assert_eq!(
+            parse_push_options(Some("3"), lookup),
+            vec!["first".to_string(), "third".to_string()]
+        );
+        let requested = RefCell::new(Vec::new());
+        let recording_lookup = |name: &str| {
+            requested.borrow_mut().push(name.to_string());
+            None
+        };
+        assert!(parse_push_options(Some("2"), recording_lookup).is_empty());
+        assert_eq!(
+            requested.into_inner(),
+            vec![
+                "GIT_PUSH_OPTION_0".to_string(),
+                "GIT_PUSH_OPTION_1".to_string()
+            ]
+        );
     }
 }
