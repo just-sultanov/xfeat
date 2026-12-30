@@ -29,6 +29,7 @@ use xfeat_proto::{
 
 use super::IamService;
 use crate::auth::crypto::{random_bytes, random_hex_token, sha256_hex};
+use crate::auth::invitation::{insert_initial_project_role, parse_initial_project_role_entries};
 use crate::auth::{AuthError, AuthService, auth_router};
 use crate::auth_context::{
     AuthContext, OrganizationRole, ProjectRole, list_user_organizations, parse_organization_id,
@@ -571,16 +572,13 @@ async fn create_organization_membership(
     .await
     .map_err(map_db_error)?;
     for assignment in &request.project_roles {
-        sqlx::query(
-            "INSERT INTO organization_membership_projects \
-             (organization_id, user_id, project_id, project_role) \
-             VALUES ($1::UUID, $2::UUID, $3::UUID, $4)",
+        insert_initial_project_role(
+            mutation.connection(),
+            organization_id.as_uuid(),
+            request.user_id,
+            assignment.project_id,
+            assignment.project_role.as_str(),
         )
-        .bind(organization_id.as_uuid())
-        .bind(request.user_id)
-        .bind(assignment.project_id)
-        .bind(assignment.project_role.as_str())
-        .execute(mutation.connection())
         .await
         .map_err(map_db_error)?;
     }
@@ -1517,27 +1515,7 @@ fn validate_initial_project_roles(
             "organization_auditor role cannot be invited with project roles",
         ));
     }
-    for entry in entries {
-        let project_id = entry
-            .get("project_id")
-            .and_then(Value::as_str)
-            .and_then(|value| Uuid::parse_str(value).ok())
-            .ok_or_else(|| {
-                AuthError::validation("initial_project_roles contains an invalid project_id")
-            })?;
-        let _ = project_id;
-        let project_role = entry
-            .get("project_role")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                AuthError::validation("initial_project_roles contains an invalid project_role")
-            })?;
-        if ProjectRole::parse(project_role).is_none() {
-            return Err(AuthError::validation(
-                "initial_project_roles contains an invalid project_role",
-            ));
-        }
-    }
+    let _ = parse_initial_project_role_entries(entries)?;
     Ok(value)
 }
 

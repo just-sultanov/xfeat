@@ -49,6 +49,13 @@ impl AuthError {
         Self::unauthenticated("INVALID_TOKEN", "invalid or expired authentication token")
     }
 
+    pub(crate) fn invalid_invitation_token() -> Self {
+        Self::unauthenticated(
+            "INVALID_INVITATION_TOKEN",
+            "invalid or expired invitation token",
+        )
+    }
+
     pub fn invalid_session() -> Self {
         Self::unauthenticated("UNAUTHENTICATED", "a valid BFF session is required")
     }

@@ -20,7 +20,11 @@ use super::{
     parse_organization_uuid, validate_display_name, validate_slug,
 };
 use crate::auth::AuthError;
-use crate::auth::crypto::{random_bytes, sha256_hex};
+use crate::auth::crypto::random_bytes;
+use crate::auth::invitation::{
+    insert_initial_project_role, lock_pending_invitation, parse_initial_project_role_entries,
+    resolve_invitation_token,
+};
 use crate::auth_context::list_user_organizations;
 use crate::domain::xtdb_schema::organization_database_initialization_sql;
 use crate::http_support::load_context;
@@ -36,15 +40,6 @@ struct ChildOrganizationRow {
     display_name: String,
     provisioning_status: String,
     parent_policy_floor: Value,
-}
-
-#[derive(sqlx::FromRow)]
-struct InvitationAcceptanceRow {
-    invited_email: String,
-    role: String,
-    initial_project_roles: Value,
-    accepted_at: Option<DateTime<Utc>>,
-    expires_at: DateTime<Utc>,
 }
 
 fn email_local_part(email: &str) -> Option<&str> {
@@ -1081,13 +1076,6 @@ struct InvitationRow {
     created_at: DateTime<Utc>,
 }
 
-fn invalid_or_expired_invitation_token() -> AuthError {
-    AuthError::unauthenticated(
-        "INVALID_INVITATION_TOKEN",
-        "invalid or expired invitation token",
-    )
-}
-
 fn parse_invitation_role(raw: &str) -> Result<crate::auth_context::OrganizationRole, AuthError> {
     crate::auth_context::OrganizationRole::parse(raw)
         .ok_or_else(|| AuthError::internal(format!("unexpected invitation role '{raw}'")))
@@ -1243,24 +1231,15 @@ fn initial_project_roles_for_acceptance(
     let entries = value
         .as_array()
         .ok_or_else(|| AuthError::internal("stored initial_project_roles is not an array"))?;
-    let mut roles = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let project_id = entry
-            .get("project_id")
-            .and_then(Value::as_str)
-            .and_then(|value| Uuid::parse_str(value).ok())
-            .ok_or_else(|| {
-                AuthError::validation("initial_project_roles contains an invalid project_id")
-            })?;
-        let project_role = entry
-            .get("project_role")
-            .and_then(Value::as_str)
-            .and_then(crate::auth_context::ProjectRole::parse)
+    let parsed = parse_initial_project_role_entries(entries)?;
+    let mut roles = Vec::with_capacity(parsed.len());
+    for entry in parsed {
+        let project_role = crate::auth_context::ProjectRole::parse(&entry.project_role)
             .ok_or_else(|| {
                 AuthError::validation("initial_project_roles contains an invalid project_role")
             })?;
         roles.push(AcceptedProjectRoleView {
-            project_id,
+            project_id: entry.project_id,
             project_role,
         });
     }
@@ -1277,17 +1256,15 @@ pub(super) async fn accept_invitation(
     if token.is_empty() {
         return Err(AuthError::validation("invitation token must not be empty"));
     }
-    let token_hash = sha256_hex(token.as_bytes());
-    let resolved: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT organization_id, invitation_id FROM resolve_invitation_token_organization($1::TEXT)",
-    )
-    .bind(&token_hash)
-    .fetch_optional(service.pools.app())
-    .await
-    .map_err(map_sql_error)?;
-    let Some((organization_uuid, invitation_id)) = resolved else {
-        return Err(invalid_or_expired_invitation_token());
+    let Some(resolved) = resolve_invitation_token(service.pools.app(), token)
+        .await
+        .map_err(map_sql_error)?
+    else {
+        return Err(AuthError::invalid_invitation_token());
     };
+    let token_hash = resolved.token_sha256;
+    let organization_uuid = resolved.organization_uuid;
+    let invitation_id = resolved.invitation_uuid;
     let organization_id = parse_organization_uuid(organization_uuid)?;
     let mut tx = service
         .pools
@@ -1319,30 +1296,19 @@ pub(super) async fn accept_invitation(
             return Ok(bootstrap_replay_response(reply, true));
         }
     };
-    let invitation_row: Option<InvitationAcceptanceRow> = sqlx::query_as(
-        "SELECT invited_email, role, initial_project_roles, accepted_at, expires_at \
-             FROM organization_invitations \
-             WHERE id = $1::UUID AND token_sha256 = $2 AND organization_id = $3::UUID \
-             FOR UPDATE",
+    let Some(invitation_row) = lock_pending_invitation(
+        tx.connection(),
+        invitation_id,
+        &token_hash,
+        organization_uuid,
     )
-    .bind(invitation_id)
-    .bind(&token_hash)
-    .bind(organization_uuid)
-    .fetch_optional(tx.connection())
-    .await?;
-    let Some(InvitationAcceptanceRow {
-        invited_email,
-        role,
-        initial_project_roles,
-        accepted_at,
-        expires_at,
-    }) = invitation_row
+    .await?
     else {
-        return Err(invalid_or_expired_invitation_token());
+        return Err(AuthError::invalid_invitation_token());
     };
-    if accepted_at.is_some() || expires_at <= Utc::now() {
-        return Err(invalid_or_expired_invitation_token());
-    }
+    let invited_email = invitation_row.invited_email;
+    let role = invitation_row.role;
+    let initial_project_roles = invitation_row.initial_project_roles;
     if identity.mode == crate::AuthMode::Oidc {
         let Some(email) = identity.email.as_deref() else {
             return Err(AuthError::forbidden(
@@ -1442,16 +1408,13 @@ pub(super) async fn accept_invitation(
     .await
     .map_err(map_sql_error)?;
     for assignment in &project_roles {
-        sqlx::query(
-            "INSERT INTO organization_membership_projects \
-             (organization_id, user_id, project_id, project_role) \
-             VALUES ($1::UUID, $2::UUID, $3::UUID, $4)",
+        insert_initial_project_role(
+            tx.connection(),
+            organization_uuid,
+            identity.user_id.as_uuid(),
+            assignment.project_id,
+            assignment.project_role.as_str(),
         )
-        .bind(organization_uuid)
-        .bind(identity.user_id.as_uuid())
-        .bind(assignment.project_id)
-        .bind(assignment.project_role.as_str())
-        .execute(tx.connection())
         .await
         .map_err(map_sql_error)?;
     }
@@ -1615,7 +1578,7 @@ mod tests {
 
     #[test]
     fn invalid_or_expired_invitation_token_has_expected_envelope() {
-        let error = invalid_or_expired_invitation_token();
+        let error = AuthError::invalid_invitation_token();
         assert_eq!(error.status(), 401);
         assert_eq!(error.code(), "INVALID_INVITATION_TOKEN");
         assert_eq!(error.message(), "invalid or expired invitation token");
