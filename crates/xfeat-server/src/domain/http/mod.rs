@@ -303,14 +303,14 @@ pub(super) fn row_text(row: &tokio_postgres::Row, column: &str) -> Result<String
     read_column(row, column)
 }
 
-pub(super) fn row_opt_text(
+pub(super) fn row_optional_text(
     row: &tokio_postgres::Row,
     column: &str,
 ) -> Result<Option<String>, AuthError> {
     read_column(row, column)
 }
 
-pub(super) fn row_opt_string_array(
+pub(super) fn row_optional_string_array(
     row: &tokio_postgres::Row,
     column: &str,
 ) -> Result<Option<Vec<String>>, AuthError> {
@@ -391,7 +391,7 @@ pub(super) fn policy_floor(
     parse_sandbox_policy(parent_policy_floor, "parent_policy_floor")
 }
 
-pub(super) fn map_policy_error(error: xfeat_core::AppError) -> AuthError {
+pub(super) fn map_app_error(error: xfeat_core::AppError) -> AuthError {
     AuthError::new(
         error.http_status(),
         error.code().to_string(),
@@ -399,7 +399,9 @@ pub(super) fn map_policy_error(error: xfeat_core::AppError) -> AuthError {
     )
 }
 
-pub(super) fn idempotency_ttl_chrono(service: &IamService) -> Result<chrono::Duration, AuthError> {
+pub(super) fn idempotency_ttl_duration(
+    service: &IamService,
+) -> Result<chrono::Duration, AuthError> {
     chrono::Duration::from_std(if service.idempotency_ttl.is_zero() {
         DEFAULT_IDEMPOTENCY_TTL
     } else {
@@ -481,7 +483,7 @@ pub(super) async fn execute_domain_mutation_http_attempt(
     let key = idempotency_key_header(mutation.headers)?;
     if let Some(key) = key.as_deref() {
         validate_idempotency_key(key)?;
-        let expires_at = Utc::now() + idempotency_ttl_chrono(mutation.service)?;
+        let expires_at = Utc::now() + idempotency_ttl_duration(mutation.service)?;
         let request = build_domain_idempotency_request(
             format!("member:{}", mutation.actor_organization_member_id),
             mutation.method,

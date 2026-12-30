@@ -20,11 +20,11 @@ use super::{
     DomainMutation, DomainMutationHttpOutcome, RecordTable, audit_ip_hmac,
     execute_domain_mutation_http, execute_domain_mutation_http_attempt,
     find_record_organization_in_table, load_context_snapshot, load_organization_snapshot,
-    map_policy_error, map_sql_error, map_xtdb_error, optional_uuid_literal,
+    map_app_error, map_sql_error, map_xtdb_error, optional_uuid_literal,
     organization_sandbox_policy, parse_bool_text, parse_json_body, parse_json_text,
     parse_optional_i64_text, parse_optional_uuid_text, parse_sandbox_policy, parse_uuid_text,
-    policy_floor, resolve_single_organization, row_opt_text, row_text, sql_literal, uuid_literal,
-    validate_display_name, validate_slug, xtdb_client_for,
+    policy_floor, resolve_single_organization, row_optional_text, row_text, sql_literal,
+    uuid_literal, validate_display_name, validate_slug, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::AuthContext;
@@ -139,8 +139,8 @@ fn resolve_effective_floor(
 ) -> Result<SandboxPolicy, AuthError> {
     let base = floor
         .merge_floor(organization_policy)
-        .map_err(map_policy_error)?;
-    base.merge_floor(project_policy).map_err(map_policy_error)
+        .map_err(map_app_error)?;
+    base.merge_floor(project_policy).map_err(map_app_error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -609,14 +609,14 @@ const TEAM_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
 
 fn team_from_row(row: &tokio_postgres::Row) -> Result<TeamView, AuthError> {
     let timeout = parse_optional_i64_text(
-        row_opt_text(row, "approval_escalation_timeout_sec")?,
+        row_optional_text(row, "approval_escalation_timeout_sec")?,
         "approval_escalation_timeout_sec",
     )?;
     Ok(TeamView {
         id: parse_uuid_text(&row_text(row, "id")?, "team id")?,
         organization_id: parse_uuid_text(&row_text(row, "organization_id")?, "organization_id")?,
         parent_team_id: parse_optional_uuid_text(
-            row_opt_text(row, "parent_team_id")?,
+            row_optional_text(row, "parent_team_id")?,
             "parent_team_id",
         )?,
         slug: row_text(row, "slug")?,
@@ -721,7 +721,7 @@ pub(super) async fn team_hierarchy_map(
     for row in rows {
         let id = parse_uuid_text(&row_text(&row, "id")?, "team id")?;
         let parent =
-            parse_optional_uuid_text(row_opt_text(&row, "parent_team_id")?, "parent_team_id")?;
+            parse_optional_uuid_text(row_optional_text(&row, "parent_team_id")?, "parent_team_id")?;
         map.insert(id, parent);
     }
     Ok(map)

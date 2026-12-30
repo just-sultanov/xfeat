@@ -121,11 +121,11 @@ impl SessionSnapshot {
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
     }
 
-    pub fn transcript_jsonl(&self) -> Option<&str> {
+    pub fn transcript(&self) -> Option<&str> {
         self.session_text(TRANSCRIPT_FILENAME)
     }
 
-    pub fn acp_state_json(&self) -> Option<&str> {
+    pub fn acp_state(&self) -> Option<&str> {
         self.session_text(ACP_STATE_FILENAME)
     }
 }

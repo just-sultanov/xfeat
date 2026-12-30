@@ -30,8 +30,8 @@ use super::provider::{AuthMethod, AuthProvider, AuthenticatedIdentity};
 use super::rate_limit::{AuthRateLimiter, RateLimitPolicy};
 use super::session::{
     BffSessionRecord, RotatedSessionUpdate, SessionMaterial, delete_bff_session,
-    extract_bearer_token, fetch_active_bff_session, insert_bff_session, parse_cookie,
-    parse_session_token, rotate_bff_session, validate_csrf_origin, validate_csrf_token,
+    extract_bearer_token, fetch_active_bff_session, hash_session_token, insert_bff_session,
+    parse_cookie, rotate_bff_session, validate_csrf_origin, validate_csrf_token,
 };
 use super::ws_ticket::{IssuedWsTicket, WsTicketStore};
 
@@ -432,7 +432,7 @@ impl AuthService {
     ) -> Result<(BffSessionRecord, String), AuthError> {
         let session_token = parse_cookie(headers, &self.config.session.cookie_name)?
             .ok_or_else(AuthError::invalid_session)?;
-        let session_id_sha256 = parse_session_token(&session_token);
+        let session_id_sha256 = hash_session_token(&session_token);
         let session = fetch_active_bff_session(self.pools.app(), &session_id_sha256)
             .await?
             .ok_or_else(AuthError::invalid_session)?;

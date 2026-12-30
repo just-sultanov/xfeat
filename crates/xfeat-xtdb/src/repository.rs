@@ -413,7 +413,7 @@ pub async fn execute_domain_mutation(
                     .await?;
             match replay {
                 Replay::Missing => Err(XtdbError::AssertConflict(xtdb_error_message(&error))),
-                Replay::Mismatch => Ok(DomainMutationOutcome::IdempotencyKeyMismatch),
+                Replay::RequestHashMismatch => Ok(DomainMutationOutcome::IdempotencyKeyMismatch),
                 Replay::Replayed {
                     status: response_status,
                     response_body,
@@ -730,7 +730,7 @@ struct StoredIdempotency {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Replay {
     Missing,
-    Mismatch,
+    RequestHashMismatch,
     Replayed { status: i32, response_body: String },
 }
 
@@ -742,7 +742,7 @@ const IDEMPOTENCY_LOOKUP_SQL: &str = "SELECT CAST(request_hash AS VARCHAR) AS re
 fn classify_replay(stored: Option<StoredIdempotency>, expected_request_hash: &str) -> Replay {
     match stored {
         None => Replay::Missing,
-        Some(stored) if stored.request_hash != expected_request_hash => Replay::Mismatch,
+        Some(stored) if stored.request_hash != expected_request_hash => Replay::RequestHashMismatch,
         Some(stored) => Replay::Replayed {
             status: stored.response_status,
             response_body: stored.response_body,
@@ -790,7 +790,7 @@ async fn lookup_mutation_replay(
     };
     let request_hash = first_string(&row, "request_hash")?;
     if request_hash != expected_request_hash {
-        return Ok(Replay::Mismatch);
+        return Ok(Replay::RequestHashMismatch);
     }
     let response_status = row.try_get::<_, i64>("response_status")? as i32;
     let response_body = first_string(&row, "response_body")?;
@@ -970,7 +970,7 @@ fn dag_convergence_error(attempts: u32, error: &tokio_postgres::Error) -> XtdbEr
 fn dag_replay_outcome(replay: Replay) -> Option<DagCasOutcome> {
     match replay {
         Replay::Missing => None,
-        Replay::Mismatch => Some(DagCasOutcome::IdempotencyKeyMismatch),
+        Replay::RequestHashMismatch => Some(DagCasOutcome::IdempotencyKeyMismatch),
         Replay::Replayed {
             status,
             response_body,
@@ -1543,7 +1543,7 @@ mod tests {
         };
         assert_eq!(
             classify_replay(Some(mismatched), expected_request_hash),
-            Replay::Mismatch
+            Replay::RequestHashMismatch
         );
         let matching = StoredIdempotency {
             request_hash: expected_request_hash.to_string(),
@@ -1563,7 +1563,7 @@ mod tests {
     fn dag_replay_outcome_maps_missing_mismatch_and_replayed() {
         assert_eq!(dag_replay_outcome(Replay::Missing), None);
         assert_eq!(
-            dag_replay_outcome(Replay::Mismatch),
+            dag_replay_outcome(Replay::RequestHashMismatch),
             Some(DagCasOutcome::IdempotencyKeyMismatch)
         );
         let replayed = Replay::Replayed {

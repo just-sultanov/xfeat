@@ -307,7 +307,7 @@ pub async fn delete_bff_session(pool: &PgPool, session_id_sha256: &str) -> Resul
     Ok(())
 }
 
-pub fn parse_session_token(token: &str) -> String {
+pub fn hash_session_token(token: &str) -> String {
     sha256_hex(token.as_bytes())
 }
 

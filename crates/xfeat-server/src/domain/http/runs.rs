@@ -19,10 +19,10 @@ use super::projects::fetch_project;
 use super::{
     DomainMutation, RecordTable, audit_ip_hmac, execute_domain_mutation_http,
     find_record_organization_in_table, json_response, load_context_snapshot,
-    load_organization_snapshot, map_policy_error, map_xtdb_error, optional_uuid_literal,
+    load_organization_snapshot, map_app_error, map_xtdb_error, optional_uuid_literal,
     organization_sandbox_policy, parse_bool_text, parse_json_body, parse_json_or_null,
     parse_json_text, parse_optional_i64_text, parse_optional_uuid_text, parse_sandbox_policy,
-    parse_uuid_text, policy_floor, row_i64, row_opt_string_array, row_opt_text, row_text,
+    parse_uuid_text, policy_floor, row_i64, row_optional_string_array, row_optional_text, row_text,
     sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
@@ -91,16 +91,16 @@ const RUN_COLUMNS: &str = "CAST(_id AS VARCHAR) AS id, \
 
 fn run_from_row(row: &tokio_postgres::Row) -> Result<RunView, AuthError> {
     let snapshot_tx_id =
-        parse_optional_i64_text(row_opt_text(row, "snapshot_tx_id")?, "snapshot_tx_id")?;
+        parse_optional_i64_text(row_optional_text(row, "snapshot_tx_id")?, "snapshot_tx_id")?;
     let pty_recording_size_bytes = parse_optional_i64_text(
-        row_opt_text(row, "pty_recording_size_bytes")?,
+        row_optional_text(row, "pty_recording_size_bytes")?,
         "pty_recording_size_bytes",
     )?;
     let workspace_snapshot_size_bytes = parse_optional_i64_text(
-        row_opt_text(row, "workspace_snapshot_size_bytes")?,
+        row_optional_text(row, "workspace_snapshot_size_bytes")?,
         "workspace_snapshot_size_bytes",
     )?;
-    let exit_code = parse_optional_i64_text(row_opt_text(row, "exit_code")?, "exit_code")?
+    let exit_code = parse_optional_i64_text(row_optional_text(row, "exit_code")?, "exit_code")?
         .map(|value| {
             i32::try_from(value).map_err(|_| AuthError::internal("run exit_code overflow"))
         })
@@ -116,38 +116,38 @@ fn run_from_row(row: &tokio_postgres::Row) -> Result<RunView, AuthError> {
             "triggered_by_organization_member_id",
         )?,
         assigned_node_id: parse_optional_uuid_text(
-            row_opt_text(row, "assigned_node_id")?,
+            row_optional_text(row, "assigned_node_id")?,
             "assigned_node_id",
         )?,
-        selected_sandbox_runtime: row_opt_text(row, "selected_sandbox_runtime")?,
+        selected_sandbox_runtime: row_optional_text(row, "selected_sandbox_runtime")?,
         effective_node_selector: parse_json_text(
             &row_text(row, "effective_node_selector")?,
             "effective_node_selector",
         )?,
         execution_mode: row_text(row, "execution_mode")?,
         replay_of_run_id: parse_optional_uuid_text(
-            row_opt_text(row, "replay_of_run_id")?,
+            row_optional_text(row, "replay_of_run_id")?,
             "replay_of_run_id",
         )?,
-        replay_mode: row_opt_text(row, "replay_mode")?,
+        replay_mode: row_optional_text(row, "replay_mode")?,
         source_erased: parse_bool_text(&row_text(row, "source_erased")?, "source_erased")?,
         status: row_text(row, "status")?,
         fencing_token: row_i64(row, "fencing_token")?,
-        snapshot_system_time: row_opt_text(row, "snapshot_system_time")?,
-        snapshot_valid_time: row_opt_text(row, "snapshot_valid_time")?,
+        snapshot_system_time: row_optional_text(row, "snapshot_system_time")?,
+        snapshot_valid_time: row_optional_text(row, "snapshot_valid_time")?,
         snapshot_tx_id,
         context_manifest_id: parse_optional_uuid_text(
-            row_opt_text(row, "context_manifest_id")?,
+            row_optional_text(row, "context_manifest_id")?,
             "context_manifest_id",
         )?,
-        pty_recording_s3_key: row_opt_text(row, "pty_recording_s3_key")?,
-        pty_recording_sha256: row_opt_text(row, "pty_recording_sha256")?,
+        pty_recording_s3_key: row_optional_text(row, "pty_recording_s3_key")?,
+        pty_recording_sha256: row_optional_text(row, "pty_recording_sha256")?,
         pty_recording_size_bytes,
-        workspace_snapshot_s3_key: row_opt_text(row, "workspace_snapshot_s3_key")?,
-        workspace_snapshot_sha256: row_opt_text(row, "workspace_snapshot_sha256")?,
+        workspace_snapshot_s3_key: row_optional_text(row, "workspace_snapshot_s3_key")?,
+        workspace_snapshot_sha256: row_optional_text(row, "workspace_snapshot_sha256")?,
         workspace_snapshot_size_bytes,
         exit_code,
-        error_summary: row_opt_text(row, "error_summary")?,
+        error_summary: row_optional_text(row, "error_summary")?,
     })
 }
 
@@ -262,7 +262,7 @@ pub(super) async fn create_task_run(
     let agent_kind: xfeat_core::AgentRuntimeKind = agent
         .agent_runtime_kind
         .parse()
-        .map_err(|error: xfeat_core::AppError| map_policy_error(error))?;
+        .map_err(|error: xfeat_core::AppError| map_app_error(error))?;
     agent_layer.agent_runtime_kind = Some(agent_kind);
     let mut task_layer: NodeSelector = serde_json::from_value(task.node_selector.clone())
         .map_err(|error| AuthError::validation(format!("invalid task node_selector: {error}")))?;
@@ -276,7 +276,7 @@ pub(super) async fn create_task_run(
         agent_layer,
         task_layer,
     ])
-    .map_err(map_policy_error)?;
+    .map_err(map_app_error)?;
     let effective_selector = serde_json::to_value(&effective)?;
     let run_id = Uuid::now_v7();
     let view = RunView {
@@ -932,9 +932,9 @@ pub(super) async fn get_run_manifest(
         ));
     };
     let snapshot_tx_id =
-        parse_optional_i64_text(row_opt_text(row, "snapshot_tx_id")?, "snapshot_tx_id")?;
+        parse_optional_i64_text(row_optional_text(row, "snapshot_tx_id")?, "snapshot_tx_id")?;
     let prompt_bundle_size_bytes = parse_optional_i64_text(
-        row_opt_text(row, "prompt_bundle_size_bytes")?,
+        row_optional_text(row, "prompt_bundle_size_bytes")?,
         "prompt_bundle_size_bytes",
     )?;
     let manifest = ContextManifestView {
@@ -942,42 +942,42 @@ pub(super) async fn get_run_manifest(
         organization_id: parse_uuid_text(&row_text(row, "organization_id")?, "organization_id")?,
         run_id: parse_uuid_text(&row_text(row, "run_id")?, "run_id")?,
         assigned_node_id: parse_optional_uuid_text(
-            row_opt_text(row, "assigned_node_id")?,
+            row_optional_text(row, "assigned_node_id")?,
             "assigned_node_id",
         )?,
-        snapshot_system_time: row_opt_text(row, "snapshot_system_time")?,
-        snapshot_valid_time: row_opt_text(row, "snapshot_valid_time")?,
+        snapshot_system_time: row_optional_text(row, "snapshot_system_time")?,
+        snapshot_valid_time: row_optional_text(row, "snapshot_valid_time")?,
         snapshot_tx_id,
         task_version: row_i64(row, "task_version")?,
         agent_profile_version: row_i64(row, "agent_profile_version")?,
         skill_bundles_pinned: parse_json_or_null(
-            row_opt_text(row, "skill_bundles_pinned")?,
+            row_optional_text(row, "skill_bundles_pinned")?,
             "skill_bundles_pinned",
         )?,
-        skills_lock_sha256: row_opt_text(row, "skills_lock_sha256")?,
-        agent_config_snapshot_s3_key: row_opt_text(row, "agent_config_snapshot_s3_key")?,
-        agent_config_sha256: row_opt_text(row, "agent_config_sha256")?,
+        skills_lock_sha256: row_optional_text(row, "skills_lock_sha256")?,
+        agent_config_snapshot_s3_key: row_optional_text(row, "agent_config_snapshot_s3_key")?,
+        agent_config_sha256: row_optional_text(row, "agent_config_sha256")?,
         required_isolation_tier: row_text(row, "required_isolation_tier")?,
         selected_sandbox_runtime: row_text(row, "selected_sandbox_runtime")?,
         sandbox_attestation_status: row_text(row, "sandbox_attestation_status")?,
-        effective_sandbox_policy_s3_key: row_opt_text(row, "effective_sandbox_policy_s3_key")?,
-        sandbox_policy_sha256: row_opt_text(row, "sandbox_policy_sha256")?,
+        effective_sandbox_policy_s3_key: row_optional_text(row, "effective_sandbox_policy_s3_key")?,
+        sandbox_policy_sha256: row_optional_text(row, "sandbox_policy_sha256")?,
         workspace_repositories: parse_json_or_null(
-            row_opt_text(row, "workspace_repositories")?,
+            row_optional_text(row, "workspace_repositories")?,
             "workspace_repositories",
         )?,
-        sandbox_image_digest: row_opt_text(row, "sandbox_image_digest")?,
+        sandbox_image_digest: row_optional_text(row, "sandbox_image_digest")?,
         memory_references: parse_json_or_null(
-            row_opt_text(row, "memory_references")?,
+            row_optional_text(row, "memory_references")?,
             "memory_references",
         )?,
         secret_ids_bound: parse_json_or_null(
-            row_opt_text(row, "secret_ids_bound")?,
+            row_optional_text(row, "secret_ids_bound")?,
             "secret_ids_bound",
         )?,
-        secret_names_bound: row_opt_string_array(row, "secret_names_bound")?,
-        prompt_bundle_s3_key: row_opt_text(row, "prompt_bundle_s3_key")?,
-        prompt_bundle_sha256: row_opt_text(row, "prompt_bundle_sha256")?,
+        secret_names_bound: row_optional_string_array(row, "secret_names_bound")?,
+        prompt_bundle_s3_key: row_optional_text(row, "prompt_bundle_s3_key")?,
+        prompt_bundle_sha256: row_optional_text(row, "prompt_bundle_sha256")?,
         prompt_bundle_size_bytes,
     };
     Ok((StatusCode::OK, Json(manifest)).into_response())
@@ -1088,17 +1088,20 @@ pub(super) async fn list_audit_events(
                     "organization_id",
                 )?,
                 actor_type: row_text(&row, "actor_type")?,
-                actor_id: parse_optional_uuid_text(row_opt_text(&row, "actor_id")?, "actor_id")?,
+                actor_id: parse_optional_uuid_text(
+                    row_optional_text(&row, "actor_id")?,
+                    "actor_id",
+                )?,
                 action: row_text(&row, "action")?,
                 resource_type: row_text(&row, "resource_type")?,
                 resource_id: parse_optional_uuid_text(
-                    row_opt_text(&row, "resource_id")?,
+                    row_optional_text(&row, "resource_id")?,
                     "resource_id",
                 )?,
                 decision: row_text(&row, "decision")?,
                 client_ip_hmac: row_text(&row, "client_ip_hmac")?,
-                metadata: parse_json_or_null(row_opt_text(&row, "metadata")?, "metadata")?,
-                recorded_system_from: row_opt_text(&row, "recorded_system_from")?,
+                metadata: parse_json_or_null(row_optional_text(&row, "metadata")?, "metadata")?,
+                recorded_system_from: row_optional_text(&row, "recorded_system_from")?,
             });
         }
     }

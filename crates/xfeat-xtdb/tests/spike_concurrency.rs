@@ -109,7 +109,7 @@ fn error_text(error: &tokio_postgres::Error) -> String {
     error.to_string()
 }
 
-fn is_assert_conflict(error: &tokio_postgres::Error) -> bool {
+fn is_assert_failed(error: &tokio_postgres::Error) -> bool {
     error_code(error).as_deref() == Some("xtdb/assert-failed")
 }
 
@@ -368,7 +368,7 @@ fn percentile_ms(samples: &mut [f64], percentile: f64) -> f64 {
 #[derive(Debug)]
 enum AttemptResult {
     Committed,
-    AssertConflict,
+    AssertionFailed,
     Unexpected(String),
 }
 
@@ -425,7 +425,7 @@ async fn run_idempotent_request(
 
     let attempt = match client.batch_execute(&sql).await {
         Ok(()) => AttemptResult::Committed,
-        Err(error) if is_assert_conflict(&error) => AttemptResult::AssertConflict,
+        Err(error) if is_assert_failed(&error) => AttemptResult::AssertionFailed,
         Err(error) => AttemptResult::Unexpected(error_text(&error)),
     };
 
@@ -458,7 +458,7 @@ async fn run_idempotent_request(
                 response_body,
             })
         }
-        AttemptResult::AssertConflict => {
+        AttemptResult::AssertionFailed => {
             if stored_hash == request.request_hash {
                 // Saved response is replayed (HTTP 200-style replay).
                 Ok(IdempotencyOutcome::Replayed {
@@ -536,7 +536,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
 
     let mut total_created = 0_usize;
     let mut total_replayed = 0_usize;
-    let mut total_conflict409 = 0_usize;
+    let mut total_idempotency_key_mismatch = 0_usize;
 
     for round in 0..IDEMPOTENCY_ROUNDS {
         let key = format!("sha256:xf3-same-{round}");
@@ -688,7 +688,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
         assert_eq!(conflicts, IDEMPOTENCY_CLIENTS / 2);
         total_created += 1;
         total_replayed += replayed;
-        total_conflict409 += conflicts;
+        total_idempotency_key_mismatch += conflicts;
     }
 
     // Expired key: all 10 clients pass ASSERT on the expired row concurrently;
@@ -891,7 +891,7 @@ async fn concurrent_idempotency_records_is_deterministic() -> TestResult {
     );
 
     eprintln!(
-        "idempotency_records concurrent: rounds={IDEMPOTENCY_ROUNDS} same_hash + {IDEMPOTENCY_ROUNDS} mixed_hash, clients={IDEMPOTENCY_CLIENTS}, created={total_created}, replayed={total_replayed}, conflict_409={total_conflict409}, deterministic=100%"
+        "idempotency_records concurrent: rounds={IDEMPOTENCY_ROUNDS} same_hash + {IDEMPOTENCY_ROUNDS} mixed_hash, clients={IDEMPOTENCY_CLIENTS}, created={total_created}, replayed={total_replayed}, idempotency_key_mismatch={total_idempotency_key_mismatch}, deterministic=100%"
     );
 
     cleanup_database(&admin, &database_name, &prefix).await?;
@@ -1053,7 +1053,7 @@ async fn commit_edge_with_cas(
     );
     match client.batch_execute(&sql).await {
         Ok(()) => Ok(()),
-        Err(error) if is_assert_conflict(&error) => Err(EdgeError::Conflict),
+        Err(error) if is_assert_failed(&error) => Err(EdgeError::Conflict),
         Err(error) => Err(EdgeError::Unexpected(error_text(&error))),
     }
 }

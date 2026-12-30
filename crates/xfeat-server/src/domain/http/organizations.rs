@@ -910,7 +910,7 @@ fn validate_policy_floor_not_weakened(
 ) -> Result<(), AuthError> {
     current
         .merge_floor(proposed)
-        .map_err(super::map_policy_error)?;
+        .map_err(super::map_app_error)?;
     Ok(())
 }
 
