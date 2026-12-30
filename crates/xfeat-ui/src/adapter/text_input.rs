@@ -131,25 +131,31 @@ impl SpikeTextInput {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, ctx: &mut Context<Self>) {
-        if self.selected_range.is_empty() {
-            let prev = self.previous_boundary(self.cursor_offset());
-            if self.cursor_offset() == prev {
-                window.play_system_bell();
-                return;
-            }
-            self.select_to(prev, window, ctx);
-        }
-        self.replace_text_in_range(None, "", window, ctx);
+        self.delete_adjacent_grapheme(true, window, ctx);
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, ctx: &mut Context<Self>) {
+        self.delete_adjacent_grapheme(false, window, ctx);
+    }
+
+    fn delete_adjacent_grapheme(
+        &mut self,
+        towards_start: bool,
+        window: &mut Window,
+        ctx: &mut Context<Self>,
+    ) {
         if self.selected_range.is_empty() {
-            let next = self.next_boundary(self.cursor_offset());
-            if self.cursor_offset() == next {
+            let offset = self.cursor_offset();
+            let adjacent = if towards_start {
+                self.previous_boundary(offset)
+            } else {
+                self.next_boundary(offset)
+            };
+            if offset == adjacent {
                 window.play_system_bell();
                 return;
             }
-            self.select_to(next, window, ctx);
+            self.select_to(adjacent, window, ctx);
         }
         self.replace_text_in_range(None, "", window, ctx);
     }
@@ -190,19 +196,23 @@ impl SpikeTextInput {
         }
     }
 
+    fn selected_text(&self) -> Option<String> {
+        if self.selected_range.is_empty() {
+            None
+        } else {
+            Some(self.content[self.selected_range.clone()].to_string())
+        }
+    }
+
     fn copy(&mut self, _: &Copy, _window: &mut Window, ctx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            ctx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+        if let Some(text) = self.selected_text() {
+            ctx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, ctx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
-            ctx.write_to_clipboard(ClipboardItem::new_string(
-                self.content[self.selected_range.clone()].to_string(),
-            ));
+        if let Some(text) = self.selected_text() {
+            ctx.write_to_clipboard(ClipboardItem::new_string(text));
             self.replace_text_in_range(None, "", window, ctx);
         }
     }
@@ -254,29 +264,11 @@ impl SpikeTextInput {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
+        offset_from_utf16_in(&self.content, offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
-        let mut utf16_offset = 0;
-        let mut utf8_count = 0;
-        for ch in self.content.chars() {
-            if utf8_count >= offset {
-                break;
-            }
-            utf8_count += ch.len_utf8();
-            utf16_offset += ch.len_utf16();
-        }
-        utf16_offset
+        offset_to_utf16_in(&self.content, offset)
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -310,6 +302,31 @@ impl SpikeTextInput {
         self.last_layout = None;
         self.last_bounds = None;
         self.is_selecting = false;
+        self.change_count = self.change_count.wrapping_add(1);
+        window.notify_text_input_changed(&self.focus_handle);
+        ctx.notify();
+    }
+
+    fn resolve_replacement_range(&self, range_utf16: Option<Range<usize>>) -> Range<usize> {
+        range_utf16
+            .as_ref()
+            .map(|range_utf16| self.range_from_utf16(range_utf16))
+            .or(self.marked_range.clone())
+            .unwrap_or(self.selected_range.clone())
+    }
+
+    fn apply_replacement(
+        &mut self,
+        updated_content: String,
+        selected_range: Range<usize>,
+        marked_range: Option<Range<usize>>,
+        window: &Window,
+        ctx: &mut Context<Self>,
+    ) {
+        self.content = updated_content.into();
+        self.selected_range = selected_range;
+        self.selection_reversed = false;
+        self.marked_range = marked_range;
         self.change_count = self.change_count.wrapping_add(1);
         window.notify_text_input_changed(&self.focus_handle);
         ctx.notify();
@@ -384,21 +401,10 @@ impl EntityInputHandler for SpikeTextInput {
         window: &mut Window,
         ctx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
-        self.selected_range = range.start + new_text.len()..range.start + new_text.len();
-        self.selection_reversed = false;
-        self.marked_range.take();
-        self.change_count = self.change_count.wrapping_add(1);
-        window.notify_text_input_changed(&self.focus_handle);
-        ctx.notify();
+        let range = self.resolve_replacement_range(range_utf16);
+        let updated_content = replace_range_content(&self.content, &range, new_text);
+        let cursor = range.start + new_text.len();
+        self.apply_replacement(updated_content, cursor..cursor, None, window, ctx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -409,34 +415,20 @@ impl EntityInputHandler for SpikeTextInput {
         window: &mut Window,
         ctx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
-        if !new_text.is_empty() {
-            self.marked_range = Some(range.start..range.start + new_text.len());
+        let range = self.resolve_replacement_range(range_utf16);
+        let updated_content = replace_range_content(&self.content, &range, new_text);
+        let selected_range = selected_range_after_replacement(
+            &updated_content,
+            range.start,
+            new_text,
+            new_selected_range_utf16,
+        );
+        let marked_range = if new_text.is_empty() {
+            None
         } else {
-            self.marked_range = None;
-        }
-        let insertion_start_utf16 = self.offset_to_utf16(range.start);
-        let inserted_length_utf16 = new_text.encode_utf16().count();
-        self.selected_range = new_selected_range_utf16
-            .map(|selected| {
-                self.range_from_utf16(
-                    &(insertion_start_utf16 + selected.start.min(inserted_length_utf16)
-                        ..insertion_start_utf16 + selected.end.min(inserted_length_utf16)),
-                )
-            })
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
-        self.selection_reversed = false;
-        self.change_count = self.change_count.wrapping_add(1);
-        window.notify_text_input_changed(&self.focus_handle);
-        ctx.notify();
+            Some(range.start..range.start + new_text.len())
+        };
+        self.apply_replacement(updated_content, selected_range, marked_range, window, ctx);
     }
 
     fn bounds_for_range(
@@ -733,5 +725,75 @@ impl Focusable for SpikeTextInput {
 impl SpikeTextInput {
     pub(crate) fn reset_from_parent(&mut self, window: &mut Window, ctx: &mut Context<Self>) {
         self.reset(window, ctx);
+    }
+}
+
+fn offset_from_utf16_in(content: &str, offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in content.chars() {
+        if utf16_count >= offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
+}
+
+fn offset_to_utf16_in(content: &str, offset: usize) -> usize {
+    let mut utf16_offset = 0;
+    let mut utf8_count = 0;
+    for ch in content.chars() {
+        if utf8_count >= offset {
+            break;
+        }
+        utf8_count += ch.len_utf8();
+        utf16_offset += ch.len_utf16();
+    }
+    utf16_offset
+}
+
+fn range_from_utf16_in(content: &str, range_utf16: &Range<usize>) -> Range<usize> {
+    offset_from_utf16_in(content, range_utf16.start)..offset_from_utf16_in(content, range_utf16.end)
+}
+
+fn replace_range_content(content: &str, range: &Range<usize>, new_text: &str) -> String {
+    content[0..range.start].to_owned() + new_text + &content[range.end..]
+}
+
+fn selected_range_after_replacement(
+    updated_content: &str,
+    range_start: usize,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) -> Range<usize> {
+    let insertion_start_utf16 = offset_to_utf16_in(updated_content, range_start);
+    let inserted_length_utf16 = new_text.encode_utf16().count();
+    new_selected_range_utf16
+        .map(|selected| {
+            range_from_utf16_in(
+                updated_content,
+                &(insertion_start_utf16 + selected.start.min(inserted_length_utf16)
+                    ..insertion_start_utf16 + selected.end.min(inserted_length_utf16)),
+            )
+        })
+        .unwrap_or_else(|| range_start + new_text.len()..range_start + new_text.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{range_from_utf16_in, replace_range_content, selected_range_after_replacement};
+
+    #[test]
+    fn replacement_selection_maps_utf16_against_updated_content() {
+        let content = "A🙂Z";
+        let range = range_from_utf16_in(content, &(1..3));
+        assert_eq!(range, 1..5);
+        let updated = replace_range_content(content, &range, "é🙂");
+        assert_eq!(updated, "Aé🙂Z");
+        let selected = selected_range_after_replacement(&updated, range.start, "é🙂", Some(1..3));
+        assert_eq!(selected, 3..7);
+        assert_eq!(&updated[selected], "🙂");
     }
 }
