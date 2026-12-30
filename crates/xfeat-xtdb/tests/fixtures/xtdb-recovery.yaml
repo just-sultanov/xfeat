@@ -7,8 +7,13 @@ healthz:
 indexer:
   rowsPerBlock: 2
   flushDuration: PT1S
+# XTDB 2.2.1: keep memoryCache smaller than diskCache so a held memory
+# entry cannot pin a disk-cache file past its maxSizeBytes limit.
 diskCache:
   path: /var/lib/xtdb/cache
+  maxSizeBytes: 1073741824
+memoryCache:
+  maxSizeBytes: 536870912
 log: !Local
   path: /var/lib/xtdb/primary/log
 storage: !Local
