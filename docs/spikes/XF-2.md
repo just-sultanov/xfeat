@@ -75,7 +75,7 @@ column created_at: type=timestamptz oid=1184
 column tags: type=_text oid=1009
 column allowed_project_ids: type=json oid=114
 column numbers: type=_int8 oid=1016
-column payload_json: type=text oid=25
+column payload: type=text oid=25
 column meta_text: type=text oid=25
 binary DateTime<Utc> TIMESTAMPTZ parameter accepted: false
 test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out
@@ -112,16 +112,16 @@ test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out
 
 Observed pgwire types and tokio-postgres mappings:
 
-| XTDB value               | pgwire type (OID)                  | Rust mapping                                       | Notes                                                                                                                  |
-| ------------------------ | ---------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| `UUID`                   | `uuid` (2950)                      | `uuid::Uuid`                                       | parameter must be text with `$1::UUID`; binary `Uuid` is rejected (`WrongType { postgres: Text, rust: "uuid::Uuid" }`) |
-| `TIMESTAMPTZ`            | `timestamptz` (1184)               | `chrono::DateTime<Utc>`                            | parameter must be text with `$1::TIMESTAMPTZ`; binary `DateTime<Utc>` rejected                                         |
-| `BIGINT`                 | `int8` (20)                        | `i64`                                              | parameter must be text with `$1::BIGINT`; binary `i64` rejected                                                        |
-| `VARCHAR[]`              | `_text` (1009)                     | `Vec<String>`                                      | works directly (`tags`)                                                                                                |
-| `BIGINT[]`               | `_int8` (1016)                     | `Vec<i64>`                                         | works directly (`numbers`)                                                                                             |
-| UUID array               | `json` (114)                       | `serde_json::Value`                                | not a native `uuid[]`; not used for JSON contracts                                                                     |
-| JSON payload             | no `JSON` type                     | `VARCHAR` -> `String`, then `serde_json::from_str` | `CAST(... AS JSON)` is a parse error; `*_json` fields stay JSON strings                                                |
-| native `RECORD`/`OBJECT` | cast to `VARCHAR` is EDN-like text | `String`                                           | `CAST(meta AS VARCHAR)` returned `{"owner" "team-a", "levels" [1 2]}`, not JSON; keep JSON in `*_json`                 |
+| XTDB value               | pgwire type (OID)                  | Rust mapping                                       | Notes                                                                                                                            |
+| ------------------------ | ---------------------------------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `UUID`                   | `uuid` (2950)                      | `uuid::Uuid`                                       | parameter must be text with `$1::UUID`; binary `Uuid` is rejected (`WrongType { postgres: Text, rust: "uuid::Uuid" }`)           |
+| `TIMESTAMPTZ`            | `timestamptz` (1184)               | `chrono::DateTime<Utc>`                            | parameter must be text with `$1::TIMESTAMPTZ`; binary `DateTime<Utc>` rejected                                                   |
+| `BIGINT`                 | `int8` (20)                        | `i64`                                              | parameter must be text with `$1::BIGINT`; binary `i64` rejected                                                                  |
+| `VARCHAR[]`              | `_text` (1009)                     | `Vec<String>`                                      | works directly (`tags`)                                                                                                          |
+| `BIGINT[]`               | `_int8` (1016)                     | `Vec<i64>`                                         | works directly (`numbers`)                                                                                                       |
+| UUID array               | `json` (114)                       | `serde_json::Value`                                | not a native `uuid[]`; not used for JSON contracts                                                                               |
+| JSON payload             | no `JSON` type                     | `VARCHAR` -> `String`, then `serde_json::from_str` | `CAST(... AS JSON)` is a parse error; JSON-encoded fields such as `payload` stay `VARCHAR` strings                               |
+| native `RECORD`/`OBJECT` | cast to `VARCHAR` is EDN-like text | `String`                                           | `CAST(meta AS VARCHAR)` returned `{"owner" "team-a", "levels" [1 2]}`, not JSON; keep JSON in `VARCHAR` fields such as `payload` |
 
 - `INSERT INTO ... RECORDS { ... }` with UUID, timestamp, bigint, string/numeric arrays and nested records works.
 - `FOR SYSTEM_TIME AS OF $1::TIMESTAMPTZ FOR VALID_TIME AS OF $1::TIMESTAMPTZ WHERE _id = $2::UUID` works with text parameters; `_system_from` maps to `DateTime<Utc>`; querying before insertion returns zero rows.

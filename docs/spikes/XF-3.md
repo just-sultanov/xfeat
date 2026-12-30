@@ -73,9 +73,9 @@ Result (`spike-run.log`):
 idempotency_records concurrent: rounds=10 same_hash + 10 mixed_hash, clients=10, created=22, replayed=148, conflict_409=50, deterministic=100%
 ```
 
-- 10 same-hash rounds: exactly 1 commit and 9 `xtdb/assert-failed` conflicts per round; all 9 losers read the single winning record and replay the winner's `response_body_json`/`response_status` (each client proposed a distinct candidate body, so the replay proves the stored winner response was read, not a local copy).
+- 10 same-hash rounds: exactly 1 commit and 9 `xtdb/assert-failed` conflicts per round; all 9 losers read the single winning record and replay the winner's `response_body`/`response_status` (each client proposed a distinct candidate body, so the replay proves the stored winner response was read, not a local copy).
 - 10 mixed-hash rounds (5 clients hash A, 5 hash B): exactly 1 commit and 9 conflicts; the 4 losers sharing the winner's `request_hash` replay the saved response, and the 5 losers with the other hash return simulated `409 Conflict` without returning a body. Counts are deterministic (4 replays + 5 conflicts 409), independent of which hash group wins.
-- 2 expired-key rounds: a pre-existing expired row allows concurrent overwrite; exactly 1 commit and 9 conflicts, and the old `response_body_json` is replaced.
+- 2 expired-key rounds: a pre-existing expired row allows concurrent overwrite; exactly 1 commit and 9 conflicts, and the old `response_body` is replaced.
 - All rounds assert `xt.txs`/PK-level row count: exactly one `idempotency_records` row per key. Failed `ASSERT` transactions are recorded in `xt.txs` with `committed = false` and the assertion message in `error`; pgwire exposes the conflict as SQLSTATE `EP0004` with detail JSON `"code":"xtdb/assert-failed"` and the custom assertion message.
 
 `ERASE` on `idempotency_records` was also verified in the same test: after `ERASE FROM idempotency_records WHERE _id = ...`, the record is absent from current state, `FOR ALL VALID_TIME FOR ALL SYSTEM_TIME` and `FOR SYSTEM_TIME AS OF <timestamp before ERASE>` (0 rows); re-inserting the same key with `ASSERT NOT EXISTS` succeeds, history contains only the recreated version, and the old erased body is not resurrected.

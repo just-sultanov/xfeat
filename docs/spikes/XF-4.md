@@ -59,7 +59,7 @@ Key output excerpts are below and the run is reproducible with `mise run xtdb:sp
 
 ### 1. `X-Tx-Id` and `user_metadata` correlation (`x_tx_id_correlation_and_system_time_uniqueness_under_concurrency`)
 
-A fresh `organization_<uuid>` database starts `xt.txs._id` at `0` (the first transaction in the test is the DDL batch).
+A fresh `organization_<uuid_with_underscores>` database starts `xt.txs._id` at `0` (the first transaction in the test is the DDL batch).
 
 - A mutation opened with `BEGIN READ WRITE WITH (METADATA = { xfeat_request_id: '...', event_batch_id: '...' })` stores the metadata map in `xt.txs.user_metadata`; after `COMMIT`, the transaction `_id` is read from `xt.txs` by the unique request correlation. In the clean run: `request_metadata_tx_id=1`.
 - `SHOW AWAIT_TOKEN` returns an opaque base64 token (recorded only as `await_token_obtained=true` in the log; the ephemeral value is not committed). A separate connection opened with `BEGIN READ ONLY WITH (AWAIT_TOKEN = '<token>')` observes the committed entity. The token is usable as a read-visibility barrier, but it is not itself the numeric `X-Tx-Id`; the numeric ID is obtained from the correlated `xt.txs` row.
@@ -93,7 +93,7 @@ The test uses `tx_batch_limit = 4` and commits, in order:
 
 1. a normal transaction with 2 `domain_events`;
 2. a transaction with **12** `domain_events` (greater than `tx_batch_limit`) and an entity update;
-3. a transaction with a simulated poison event (`payload_json = {"simulate_poison":true}`);
+3. a transaction with a simulated poison event (`payload = {"simulate_poison":true}`);
 4. a normal transaction with 1 event;
 5. an aborted transaction (`ASSERT 1 = 0`), terminal `committed = false`, no events;
 6. an `ERASE FROM projector_entities` transaction with no `domain_events` (entity absent from `FOR ALL SYSTEM_TIME FOR ALL VALID_TIME`);
