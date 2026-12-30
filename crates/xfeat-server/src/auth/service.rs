@@ -39,6 +39,21 @@ type ProviderBundle = (
     Option<Arc<OidcAuthProvider>>,
 );
 
+struct EncryptedRefreshToken {
+    ciphertext: Vec<u8>,
+    nonce: Vec<u8>,
+    key_version: i32,
+}
+
+#[derive(sqlx::FromRow)]
+struct InvitationRow {
+    invited_email: String,
+    role: String,
+    initial_project_roles: Value,
+    accepted_at: Option<DateTime<Utc>>,
+    expires_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SessionResponse {
     pub user_id: UserId,
@@ -264,6 +279,68 @@ impl AuthService {
         }
     }
 
+    fn require_local(&self) -> Result<&LocalAuthProvider, AuthError> {
+        self.local
+            .as_ref()
+            .map(Arc::as_ref)
+            .ok_or_else(|| AuthError::internal("local provider missing"))
+    }
+
+    fn session_identity(&self, session: BffSessionRecord) -> AuthenticatedIdentity {
+        AuthenticatedIdentity {
+            user_id: session.user_id,
+            mode: self.config.mode,
+            method: AuthMethod::BffSession,
+            email: session.user_email,
+        }
+    }
+
+    async fn mutation_user_id(&self, headers: &HeaderMap) -> Result<UserId, AuthError> {
+        if extract_bearer_token(headers)?.is_some() {
+            Ok(self.authenticate_bearer(headers).await?.user_id)
+        } else {
+            let (session, _) = self.authenticate_cookie_mutation(headers).await?;
+            Ok(session.user_id)
+        }
+    }
+
+    fn encrypt_refresh_token(
+        &self,
+        token: &str,
+        session_id_sha256: &str,
+    ) -> Result<EncryptedRefreshToken, AuthError> {
+        let (ciphertext, nonce) = self
+            .refresh_cipher
+            .encrypt(token.as_bytes(), session_id_sha256)?;
+        Ok(EncryptedRefreshToken {
+            ciphertext,
+            nonce,
+            key_version: REFRESH_TOKEN_KEY_VERSION,
+        })
+    }
+
+    fn decrypt_refresh_token(
+        &self,
+        session: &BffSessionRecord,
+    ) -> Result<Option<String>, AuthError> {
+        match (
+            &session.refresh_token_encrypted,
+            &session.refresh_token_nonce,
+        ) {
+            (Some(ciphertext), Some(nonce)) => {
+                let plaintext =
+                    self.refresh_cipher
+                        .decrypt(ciphertext, nonce, &session.session_id_sha256)?;
+                Ok(Some(
+                    String::from_utf8(plaintext)
+                        .map_err(|error| AuthError::internal(error.to_string()))?,
+                ))
+            }
+            (None, None) => Ok(None),
+            _ => Err(AuthError::internal("inconsistent refresh token ciphertext")),
+        }
+    }
+
     fn session_ttl(&self) -> Duration {
         if self.config.session.ttl.is_zero() {
             BFF_SESSION_TTL_FALLBACK
@@ -313,20 +390,16 @@ impl AuthService {
     ) -> Result<SessionMaterial, AuthError> {
         let material = SessionMaterial::generate()?;
         let encrypted_refresh_token = match refresh_token.filter(|token| !token.is_empty()) {
-            Some(token) => {
-                let (ciphertext, nonce) = self
-                    .refresh_cipher
-                    .encrypt(token.as_bytes(), &material.session_id_sha256)?;
-                Some((ciphertext, nonce, REFRESH_TOKEN_KEY_VERSION))
-            }
+            Some(token) => Some(self.encrypt_refresh_token(token, &material.session_id_sha256)?),
             None => None,
         };
-        let encrypted_references =
-            encrypted_refresh_token
-                .as_ref()
-                .map(|(ciphertext, nonce, version)| {
-                    (ciphertext.as_slice(), nonce.as_slice(), *version)
-                });
+        let encrypted_references = encrypted_refresh_token.as_ref().map(|encrypted| {
+            (
+                encrypted.ciphertext.as_slice(),
+                encrypted.nonce.as_slice(),
+                encrypted.key_version,
+            )
+        });
         insert_bff_session(
             connection,
             user_id,
@@ -398,12 +471,7 @@ impl AuthService {
             return self.authenticate_bearer(headers).await;
         }
         let (session, _) = self.authenticate_cookie_session(headers).await?;
-        Ok(AuthenticatedIdentity {
-            user_id: session.user_id,
-            mode: self.config.mode,
-            method: AuthMethod::BffSession,
-            email: session.user_email.clone(),
-        })
+        Ok(self.session_identity(session))
     }
 
     /// Authenticates a mutating REST request. Bearer callers (OIDC JWTs and
@@ -417,12 +485,7 @@ impl AuthService {
             return self.authenticate_bearer(headers).await;
         }
         let (session, _) = self.authenticate_cookie_mutation(headers).await?;
-        Ok(AuthenticatedIdentity {
-            user_id: session.user_id,
-            mode: self.config.mode,
-            method: AuthMethod::BffSession,
-            email: session.user_email.clone(),
-        })
+        Ok(self.session_identity(session))
     }
 
     /// POST /v1/auth/local/bootstrap (auth_mode = local only).
@@ -436,10 +499,7 @@ impl AuthService {
         self.require_mode(AuthMode::Local)?;
         self.check_ip(ip)?;
         self.check_login_backoff(login)?;
-        let local = self
-            .local
-            .as_ref()
-            .ok_or_else(|| AuthError::internal("local provider missing"))?;
+        let local = self.require_local()?;
         if token.trim().is_empty() || normalize_login(login).is_empty() || password.is_empty() {
             return Err(AuthError::validation(
                 "token, login and password must not be empty",
@@ -509,10 +569,7 @@ impl AuthService {
         self.require_mode(AuthMode::Local)?;
         self.check_ip(ip)?;
         self.check_login_backoff(login)?;
-        let local = self
-            .local
-            .as_ref()
-            .ok_or_else(|| AuthError::internal("local provider missing"))?;
+        let local = self.require_local()?;
         let user_id = local.verify_credentials(login, password).await?;
         let Some(user_id) = user_id else {
             self.record_login_failure(login);
@@ -534,10 +591,7 @@ impl AuthService {
     ) -> Result<LocalAcceptInvitationResult, AuthError> {
         self.require_mode(AuthMode::Local)?;
         self.check_ip(ip)?;
-        let local = self
-            .local
-            .as_ref()
-            .ok_or_else(|| AuthError::internal("local provider missing"))?;
+        let local = self.require_local()?;
         if invitation_token.trim().is_empty() || password.is_empty() {
             return Err(AuthError::validation(
                 "invitation token and password must not be empty",
@@ -551,10 +605,7 @@ impl AuthService {
         .fetch_optional(self.pools.app())
         .await?;
         let Some((organization_uuid, invitation_uuid)) = resolved else {
-            return Err(AuthError::unauthenticated(
-                "INVALID_INVITATION_TOKEN",
-                "invalid or expired invitation token",
-            ));
+            return Err(AuthError::invalid_invitation_token());
         };
         let organization_id = OrganizationId::from_uuid(organization_uuid)
             .map_err(|error| AuthError::internal(error.to_string()))?;
@@ -590,33 +641,31 @@ impl AuthService {
                 return Ok(LocalAcceptInvitationResult::Replayed(reply));
             }
         };
-        let invitation_row =
-            sqlx::query_as::<_, (String, String, Value, Option<DateTime<Utc>>, DateTime<Utc>)>(
-                "SELECT invited_email, role, initial_project_roles, accepted_at, expires_at \
+        let invitation_row = sqlx::query_as::<_, InvitationRow>(
+            "SELECT invited_email, role, initial_project_roles, accepted_at, expires_at \
              FROM organization_invitations \
              WHERE id = $1::UUID AND token_sha256 = $2 AND organization_id = $3::UUID \
              FOR UPDATE",
-            )
-            .bind(invitation_uuid)
-            .bind(&token_hash)
-            .bind(organization_uuid)
-            .fetch_optional(tx.connection())
-            .await;
-        let Some((invited_email, role, initial_projects, accepted_at, expires_at_invitation)) =
-            invitation_row?
+        )
+        .bind(invitation_uuid)
+        .bind(&token_hash)
+        .bind(organization_uuid)
+        .fetch_optional(tx.connection())
+        .await?;
+        let Some(InvitationRow {
+            invited_email,
+            role,
+            initial_project_roles: initial_projects,
+            accepted_at,
+            expires_at: expires_at_invitation,
+        }) = invitation_row
         else {
             let _ = tx.rollback().await;
-            return Err(AuthError::unauthenticated(
-                "INVALID_INVITATION_TOKEN",
-                "invalid or expired invitation token",
-            ));
+            return Err(AuthError::invalid_invitation_token());
         };
         if accepted_at.is_some() || expires_at_invitation <= Utc::now() {
             let _ = tx.rollback().await;
-            return Err(AuthError::unauthenticated(
-                "INVALID_INVITATION_TOKEN",
-                "invalid or expired invitation token",
-            ));
+            return Err(AuthError::invalid_invitation_token());
         }
         let created_user: Result<Uuid, sqlx::Error> = sqlx::query_scalar(
             "SELECT create_local_user_for_invitation($1::TEXT, $2::UUID, $3::TEXT, $4::TEXT)",
@@ -630,10 +679,7 @@ impl AuthService {
         if let Err(error) = created_user {
             let _ = tx.rollback().await;
             if is_sqlstate_denied(&error) {
-                return Err(AuthError::unauthenticated(
-                    "INVALID_INVITATION_TOKEN",
-                    "invalid or expired invitation token",
-                ));
+                return Err(AuthError::invalid_invitation_token());
             }
             if error
                 .as_database_error()
@@ -687,47 +733,17 @@ impl AuthService {
         .bind(&role)
         .execute(tx.connection())
         .await?;
-        if role != "organization_auditor" {
-            let projects = initial_projects.as_array().cloned().unwrap_or_default();
-            for entry in projects {
-                let Some(project_id) = entry
-                    .get("project_id")
-                    .and_then(Value::as_str)
-                    .and_then(|value| Uuid::parse_str(value).ok())
-                else {
-                    let _ = tx.rollback().await;
-                    return Err(AuthError::validation(
-                        "initial_project_roles contains an invalid project_id",
-                    ));
-                };
-                let Some(project_role) =
-                    entry
-                        .get("project_role")
-                        .and_then(Value::as_str)
-                        .filter(|value| {
-                            matches!(
-                                *value,
-                                "project_admin" | "project_member" | "project_viewer"
-                            )
-                        })
-                else {
-                    let _ = tx.rollback().await;
-                    return Err(AuthError::validation(
-                        "initial_project_roles contains an invalid project_role",
-                    ));
-                };
-                sqlx::query(
-                    "INSERT INTO organization_membership_projects \
-                     (organization_id, user_id, project_id, project_role) \
-                     VALUES ($1::UUID, $2::UUID, $3::UUID, $4)",
-                )
-                .bind(organization_uuid)
-                .bind(user_id.as_uuid())
-                .bind(project_id)
-                .bind(project_role)
-                .execute(tx.connection())
-                .await?;
-            }
+        if role != "organization_auditor"
+            && let Err(error) = Self::insert_initial_project_roles(
+                tx.connection(),
+                organization_uuid,
+                user_id,
+                &initial_projects,
+            )
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(error);
         }
         let material = self
             .insert_session_on_connection(
@@ -766,10 +782,7 @@ impl AuthService {
         self.require_mode(AuthMode::Local)?;
         self.check_ip(ip)?;
         let (session, _) = self.authenticate_cookie_mutation(headers).await?;
-        let local = self
-            .local
-            .as_ref()
-            .ok_or_else(|| AuthError::internal("local provider missing"))?;
+        let local = self.require_local()?;
         if current_password.is_empty() || new_password.is_empty() {
             return Err(AuthError::validation(
                 "current_password and new_password must not be empty",
@@ -845,22 +858,7 @@ impl AuthService {
     /// local sessions have `refresh_token_encrypted IS NULL` and only rotate.
     pub async fn refresh_session(&self, headers: &HeaderMap) -> Result<RefreshResponse, AuthError> {
         let (session, _) = self.authenticate_cookie_mutation(headers).await?;
-        let old_refresh_token = match (
-            &session.refresh_token_encrypted,
-            &session.refresh_token_nonce,
-        ) {
-            (Some(ciphertext), Some(nonce)) => {
-                let plaintext =
-                    self.refresh_cipher
-                        .decrypt(ciphertext, nonce, &session.session_id_sha256)?;
-                Some(
-                    String::from_utf8(plaintext)
-                        .map_err(|error| AuthError::internal(error.to_string()))?,
-                )
-            }
-            (None, None) => None,
-            _ => return Err(AuthError::internal("inconsistent refresh token ciphertext")),
-        };
+        let old_refresh_token = self.decrypt_refresh_token(&session)?;
         let refreshed = match self
             .provider
             .refresh_web_login(old_refresh_token.as_deref())
@@ -878,10 +876,12 @@ impl AuthService {
         let (new_refresh_token_encrypted, new_refresh_nonce, key_version) = match new_refresh_token
         {
             Some(token) if self.config.mode == AuthMode::Oidc => {
-                let (ciphertext, nonce) = self
-                    .refresh_cipher
-                    .encrypt(token.as_bytes(), &new_session_id_sha256)?;
-                (Some(ciphertext), Some(nonce), REFRESH_TOKEN_KEY_VERSION)
+                let encrypted = self.encrypt_refresh_token(&token, &new_session_id_sha256)?;
+                (
+                    Some(encrypted.ciphertext),
+                    Some(encrypted.nonce),
+                    encrypted.key_version,
+                )
             }
             Some(_) => {
                 return Err(AuthError::internal(
@@ -935,10 +935,7 @@ impl AuthService {
     ) -> Result<IssuedDeviceTokenResponse, AuthError> {
         self.require_mode(AuthMode::Local)?;
         self.check_ip(ip)?;
-        let local = self
-            .local
-            .as_ref()
-            .ok_or_else(|| AuthError::internal("local provider missing"))?;
+        let local = self.require_local()?;
         let has_session_cookie = parse_cookie(headers, &self.config.session.cookie_name)?.is_some();
         let user_id = if has_session_cookie {
             let (session, _) = self.authenticate_cookie_mutation(headers).await?;
@@ -978,10 +975,7 @@ impl AuthService {
     ) -> Result<Vec<DeviceTokenView>, AuthError> {
         self.require_mode(AuthMode::Local)?;
         let identity = self.authenticate_any(headers).await?;
-        let local = self
-            .local
-            .as_ref()
-            .ok_or_else(|| AuthError::internal("local provider missing"))?;
+        let local = self.require_local()?;
         local.list_device_tokens(identity.user_id).await
     }
 
@@ -992,16 +986,8 @@ impl AuthService {
         token_id: Uuid,
     ) -> Result<bool, AuthError> {
         self.require_mode(AuthMode::Local)?;
-        let user_id = if extract_bearer_token(headers)?.is_some() {
-            self.authenticate_bearer(headers).await?.user_id
-        } else {
-            let (session, _) = self.authenticate_cookie_mutation(headers).await?;
-            session.user_id
-        };
-        let local = self
-            .local
-            .as_ref()
-            .ok_or_else(|| AuthError::internal("local provider missing"))?;
+        let user_id = self.mutation_user_id(headers).await?;
+        let local = self.require_local()?;
         local.revoke_device_token(user_id, token_id).await
     }
 
@@ -1010,13 +996,55 @@ impl AuthService {
         &self,
         headers: &HeaderMap,
     ) -> Result<WsTicketResponse, AuthError> {
-        let user_id = if extract_bearer_token(headers)?.is_some() {
-            self.authenticate_bearer(headers).await?.user_id
-        } else {
-            let (session, _) = self.authenticate_cookie_mutation(headers).await?;
-            session.user_id
-        };
+        let user_id = self.mutation_user_id(headers).await?;
         Ok(self.ws_tickets.issue(user_id)?.into())
+    }
+
+    async fn insert_initial_project_roles(
+        connection: &mut PgConnection,
+        organization_uuid: Uuid,
+        user_id: UserId,
+        initial_projects: &Value,
+    ) -> Result<(), AuthError> {
+        let projects = initial_projects.as_array().cloned().unwrap_or_default();
+        for entry in projects {
+            let Some(project_id) = entry
+                .get("project_id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+            else {
+                return Err(AuthError::validation(
+                    "initial_project_roles contains an invalid project_id",
+                ));
+            };
+            let Some(project_role) =
+                entry
+                    .get("project_role")
+                    .and_then(Value::as_str)
+                    .filter(|value| {
+                        matches!(
+                            *value,
+                            "project_admin" | "project_member" | "project_viewer"
+                        )
+                    })
+            else {
+                return Err(AuthError::validation(
+                    "initial_project_roles contains an invalid project_role",
+                ));
+            };
+            sqlx::query(
+                "INSERT INTO organization_membership_projects \
+                 (organization_id, user_id, project_id, project_role) \
+                 VALUES ($1::UUID, $2::UUID, $3::UUID, $4)",
+            )
+            .bind(organization_uuid)
+            .bind(user_id.as_uuid())
+            .bind(project_id)
+            .bind(project_role)
+            .execute(&mut *connection)
+            .await?;
+        }
+        Ok(())
     }
 
     /// Single-use redemption used when the WebSocket `/v1/ws` handshake is
@@ -1029,6 +1057,13 @@ impl AuthService {
 impl AuthError {
     fn unauthorized_password() -> Self {
         Self::unauthenticated("INVALID_CURRENT_PASSWORD", "current password is incorrect")
+    }
+
+    fn invalid_invitation_token() -> Self {
+        Self::unauthenticated(
+            "INVALID_INVITATION_TOKEN",
+            "invalid or expired invitation token",
+        )
     }
 }
 

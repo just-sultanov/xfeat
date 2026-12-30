@@ -181,11 +181,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     let digest = hasher.finalize();
-    let mut output = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        output.push_str(&format!("{byte:02x}"));
-    }
-    output
+    crate::tenant_context::hex_encode(digest.as_slice())
 }
 
 pub struct S3BlobStore {
@@ -218,6 +214,17 @@ impl S3BlobStore {
 
     pub fn pg(&self) -> &PgPool {
         &self.pg
+    }
+
+    async fn begin_tenant_tx(&self, context: BlobStoreContext) -> Result<TenantTx, BlobStoreError> {
+        let tx = TenantTx::begin(
+            &self.pg,
+            context.organization_id,
+            context.principal,
+            &self.tenant_signer,
+        )
+        .await?;
+        Ok(tx)
     }
 
     /// Uploads bytes under the organization prefix and registers a `pending`
@@ -259,13 +266,7 @@ impl S3BlobStore {
 
         let organization_uuid = context.organization_id;
         let result = async {
-            let mut tx = TenantTx::begin(
-                &self.pg,
-                context.organization_id,
-                context.principal,
-                &self.tenant_signer,
-            )
-            .await?;
+            let mut tx = self.begin_tenant_tx(context).await?;
             let row = sqlx::query(
                 "INSERT INTO s3_blob_references \
                  (organization_id, s3_key, entity_type, entity_id, state, pending_expires_at) \
@@ -284,6 +285,7 @@ impl S3BlobStore {
             .fetch_optional(&mut *tx)
             .await?;
             let Some(row) = row else {
+                // Rollback failure is intentionally discarded; the original error is returned.
                 let _ = tx.rollback().await;
                 return Err(BlobStoreError::AlreadyPinned(s3_key.clone()));
             };
@@ -319,13 +321,7 @@ impl S3BlobStore {
         pinned_until: DateTime<Utc>,
     ) -> Result<PinnedBlobReference, BlobStoreError> {
         validate_organization_key(context.organization_id.as_uuid(), s3_key)?;
-        let mut tx = TenantTx::begin(
-            &self.pg,
-            context.organization_id,
-            context.principal,
-            &self.tenant_signer,
-        )
-        .await?;
+        let mut tx = self.begin_tenant_tx(context).await?;
         let row = sqlx::query(
             "UPDATE s3_blob_references \
              SET state = 'pinned', \
@@ -344,6 +340,7 @@ impl S3BlobStore {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = row else {
+            // Rollback failure is intentionally discarded; the original error is returned.
             let _ = tx.rollback().await;
             return Err(BlobStoreError::NotFound(format!(
                 "{entity_type}/{entity_id} {s3_key}"
@@ -381,13 +378,7 @@ impl S3BlobStore {
         s3_key: &str,
     ) -> Result<Option<BlobReference>, BlobStoreError> {
         validate_organization_key(context.organization_id.as_uuid(), s3_key)?;
-        let mut tx = TenantTx::begin(
-            &self.pg,
-            context.organization_id,
-            context.principal,
-            &self.tenant_signer,
-        )
-        .await?;
+        let mut tx = self.begin_tenant_tx(context).await?;
         let row = sqlx::query(
             "SELECT s3_key, entity_type, entity_id, state, pending_expires_at, pinned_until \
              FROM s3_blob_references \

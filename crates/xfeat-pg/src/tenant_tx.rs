@@ -29,43 +29,18 @@ impl TenantTx {
         signer: &TenantSigner,
     ) -> Result<Self, PgError> {
         let mut transaction = pool.begin().await?;
-        let (backend_pid, txid): (i32, String) =
-            sqlx::query_as("SELECT pg_backend_pid(), txid_current()::TEXT")
-                .fetch_one(&mut *transaction)
-                .await?;
+        let (backend_pid, txid) = read_transaction_identity(&mut transaction).await?;
         let nonce = generate_nonce()?;
-        let envelope = TenantEnvelope {
+        let envelope = TenantEnvelope::for_principal(
             organization_id,
-            user_id: principal.user_id(),
-            principal: principal.name().to_string(),
-            key_id: signer.key_id().to_string(),
+            principal,
+            signer.key_id().to_string(),
             backend_pid,
             txid,
             nonce,
-        };
+        );
         let signature = signer.sign_envelope(&envelope)?;
-        let organization_text = organization_id.to_string();
-        let user_text = principal
-            .user_id()
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-
-        sqlx::query(
-            "SELECT set_config('app.organization_id', $1, true), \
-             set_config('app.user_id', $2, true), \
-             set_config('app.principal', $3, true), \
-             set_config('app.context_key_id', $4, true), \
-             set_config('app.context_nonce', $5, true), \
-             set_config('app.context_signature', $6, true)",
-        )
-        .bind(&organization_text)
-        .bind(&user_text)
-        .bind(principal.name())
-        .bind(signer.key_id())
-        .bind(&envelope.nonce)
-        .bind(&signature)
-        .execute(&mut *transaction)
-        .await?;
+        apply_context(&mut transaction, &envelope, &signature).await?;
 
         let valid: bool = sqlx::query_scalar("SELECT app.tenant_context_is_valid()")
             .fetch_one(&mut *transaction)
@@ -112,6 +87,45 @@ impl DerefMut for TenantTx {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.transaction
     }
+}
+
+async fn read_transaction_identity(
+    connection: &mut PgConnection,
+) -> Result<(i32, String), PgError> {
+    Ok(
+        sqlx::query_as("SELECT pg_backend_pid(), txid_current()::TEXT")
+            .fetch_one(connection)
+            .await?,
+    )
+}
+
+async fn apply_context(
+    connection: &mut PgConnection,
+    envelope: &TenantEnvelope,
+    signature: &str,
+) -> Result<(), PgError> {
+    let organization_text = envelope.organization_id.to_string();
+    let user_text = envelope
+        .user_id
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    sqlx::query(
+        "SELECT set_config('app.organization_id', $1, true), \
+         set_config('app.user_id', $2, true), \
+         set_config('app.principal', $3, true), \
+         set_config('app.context_key_id', $4, true), \
+         set_config('app.context_nonce', $5, true), \
+         set_config('app.context_signature', $6, true)",
+    )
+    .bind(&organization_text)
+    .bind(&user_text)
+    .bind(&envelope.principal)
+    .bind(&envelope.key_id)
+    .bind(&envelope.nonce)
+    .bind(signature)
+    .execute(connection)
+    .await?;
+    Ok(())
 }
 
 fn generate_nonce() -> Result<String, PgError> {

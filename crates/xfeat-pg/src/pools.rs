@@ -2,11 +2,11 @@
 //! (`xfeat_projector`) and provisioning (`xfeat_admin`).
 
 use sqlx::PgPool;
-use sqlx::postgres::PgPoolOptions;
 use xfeat_core::OrganizationId;
 
 use crate::PgError;
-use crate::context::{TenantPrincipal, TenantSigner};
+use crate::connect_pool;
+use crate::context::{TenantGroup, TenantPrincipal, TenantSigner};
 use crate::tenant_tx::TenantTx;
 
 #[derive(Clone, Debug)]
@@ -82,10 +82,10 @@ impl PgPools {
     }
 
     pub fn pool_for(&self, principal: TenantPrincipal) -> &PgPool {
-        match principal.required_group() {
-            "xfeat_app" => &self.app,
-            "xfeat_projector" => &self.projector,
-            _ => &self.admin,
+        match principal.group() {
+            TenantGroup::App => &self.app,
+            TenantGroup::Projector => &self.projector,
+            TenantGroup::Admin => &self.admin,
         }
     }
 
@@ -106,11 +106,4 @@ impl PgPools {
         self.projector.close().await;
         self.admin.close().await;
     }
-}
-
-async fn connect_pool(url: &str, max_connections: u32) -> Result<PgPool, PgError> {
-    Ok(PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect(url)
-        .await?)
 }

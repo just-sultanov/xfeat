@@ -18,12 +18,12 @@ use xfeat_pg::TenantPrincipal;
 use super::agents_tasks::{fetch_agent, fetch_task, require_can_write_project};
 use super::projects::fetch_project;
 use super::{
-    audit_ip_hmac, execute_domain_mutation_http, find_record_organization, json_response,
-    load_context_snapshot, load_organization_snapshot, map_policy_error, map_xtdb_error,
-    optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
-    parse_json_or_null, parse_json_text, parse_optional_i64_text, parse_optional_uuid_text,
-    parse_sandbox_policy, parse_uuid_text, policy_floor, row_i64, row_opt_string_array,
-    row_opt_text, row_text, sql_literal, uuid_literal, xtdb_client_for,
+    RecordTable, audit_ip_hmac, execute_domain_mutation_http, find_record_organization_in_table,
+    json_response, load_context_snapshot, load_organization_snapshot, map_policy_error,
+    map_xtdb_error, optional_uuid_literal, organization_sandbox_policy, parse_bool_text,
+    parse_json_body, parse_json_or_null, parse_json_text, parse_optional_i64_text,
+    parse_optional_uuid_text, parse_sandbox_policy, parse_uuid_text, policy_floor, row_i64,
+    row_opt_string_array, row_opt_text, row_text, sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::list_user_organizations;
@@ -196,7 +196,8 @@ pub(super) async fn create_task_run(
         ));
     }
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "tasks", task_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Tasks, task_id)
+            .await?
     else {
         return Err(AuthError::not_found("task not found"));
     };
@@ -379,7 +380,8 @@ pub(super) async fn list_task_runs(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "tasks", task_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Tasks, task_id)
+            .await?
     else {
         return Err(AuthError::not_found("task not found"));
     };
@@ -418,8 +420,13 @@ pub(super) async fn list_runs(
     let identity = service.auth.authenticate_any(&headers).await?;
     let mut items = Vec::new();
     if let Some(task_id) = query.task_id {
-        let Some((organization_id, client)) =
-            find_record_organization(&service, identity.user_id, "tasks", task_id).await?
+        let Some((organization_id, client)) = find_record_organization_in_table(
+            &service,
+            identity.user_id,
+            RecordTable::Tasks,
+            task_id,
+        )
+        .await?
         else {
             return Ok((StatusCode::OK, Json(RunListResponse { items })).into_response());
         };
@@ -439,8 +446,13 @@ pub(super) async fn list_runs(
         return Ok((StatusCode::OK, Json(RunListResponse { items })).into_response());
     }
     if let Some(project_id) = query.project_id {
-        let Some((organization_id, client)) =
-            find_record_organization(&service, identity.user_id, "projects", project_id).await?
+        let Some((organization_id, client)) = find_record_organization_in_table(
+            &service,
+            identity.user_id,
+            RecordTable::Projects,
+            project_id,
+        )
+        .await?
         else {
             return Err(AuthError::not_found("project not found"));
         };
@@ -495,7 +507,8 @@ pub(super) async fn get_run(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "runs", run_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Runs, run_id)
+            .await?
     else {
         return Err(AuthError::not_found("run not found"));
     };
@@ -515,7 +528,8 @@ pub(super) async fn cancel_run(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "runs", run_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Runs, run_id)
+            .await?
     else {
         return Err(AuthError::not_found("run not found"));
     };
@@ -710,7 +724,8 @@ pub(super) async fn replay_run(
         ));
     }
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "runs", run_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Runs, run_id)
+            .await?
     else {
         return Err(AuthError::not_found("run not found"));
     };
@@ -887,7 +902,8 @@ pub(super) async fn get_run_manifest(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "runs", run_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Runs, run_id)
+            .await?
     else {
         return Err(AuthError::not_found("run not found"));
     };

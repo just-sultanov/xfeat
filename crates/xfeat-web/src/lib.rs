@@ -19,6 +19,7 @@ thread_local! {
     static XFEAT_WASM_THREAD_MARKER: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+/// Runs the shared `xfeat-ui` application when the wasm module starts.
 #[cfg(target_family = "wasm")]
 #[wasm_bindgen(start)]
 pub fn start() {

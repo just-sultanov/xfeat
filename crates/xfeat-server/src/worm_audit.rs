@@ -12,7 +12,7 @@
 //! by `XF-18`; this module exposes one idempotent pass and the full signature
 //! and chain verifier.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -294,9 +294,13 @@ pub fn audit_manifest_key(organization_id: Uuid, from_seq: i64, to_seq: i64) -> 
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
+    const HEX_DIGITS: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        output.push_str(&format!("{byte:02x}"));
+        output.push(HEX_DIGITS[usize::from(byte >> 4)]);
+        output.push(HEX_DIGITS[usize::from(byte & 0x0f)]);
     }
     output
 }
@@ -630,6 +634,25 @@ struct ExportedState {
     last_hash: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WormObjectKind {
+    Segment,
+    Manifest,
+}
+
+impl WormObjectKind {
+    fn mismatch_error(self, key: &str) -> AuditError {
+        match self {
+            Self::Segment => AuditError::Chain(format!(
+                "existing WORM segment {key} differs from deterministic rebuild"
+            )),
+            Self::Manifest => AuditError::Manifest(format!(
+                "existing WORM manifest {key} differs from deterministic rebuild"
+            )),
+        }
+    }
+}
+
 pub struct WormAuditExporter {
     s3: S3Client,
     router: Arc<XtdbTenantRouter>,
@@ -776,16 +799,14 @@ impl WormAuditExporter {
     ) -> Result<ExportedState, AuditError> {
         let prefix = format!("organizations/{organization_id}/audit/segments/");
         let listed = self.s3.list_objects(&prefix).await?;
+        let all_keys: BTreeSet<&str> = listed.keys.iter().map(String::as_str).collect();
         let mut complete_keys = Vec::new();
         for key in &listed.keys {
             if !key.ends_with(".jsonl.zst") {
                 continue;
             }
-            if listed
-                .keys
-                .iter()
-                .any(|candidate| candidate == &format!("{key}.sig.json"))
-            {
+            let manifest_key = format!("{key}.sig.json");
+            if all_keys.contains(manifest_key.as_str()) {
                 complete_keys.push(key.trim_start_matches(&prefix).to_string());
             }
         }
@@ -837,9 +858,9 @@ impl WormAuditExporter {
         let segment_key = audit_segment_key(organization_id, from_seq, to_seq);
         let manifest_key = audit_manifest_key(organization_id, from_seq, to_seq);
 
-        self.ensure_segment_object(&segment_key, &segment_bytes)
+        self.ensure_worm_object(WormObjectKind::Segment, &segment_key, &segment_bytes)
             .await?;
-        self.ensure_manifest_object(&manifest_key, &manifest_bytes)
+        self.ensure_worm_object(WormObjectKind::Manifest, &manifest_key, &manifest_bytes)
             .await?;
 
         // Read-after-write verification through the WORM bucket.
@@ -859,8 +880,9 @@ impl WormAuditExporter {
         })
     }
 
-    async fn ensure_segment_object(
+    async fn ensure_worm_object(
         &self,
+        kind: WormObjectKind,
         key: &str,
         expected_bytes: &[u8],
     ) -> Result<(), AuditError> {
@@ -870,44 +892,7 @@ impl WormAuditExporter {
             .await?
         {
             if existing.body != expected_bytes {
-                return Err(AuditError::Chain(format!(
-                    "existing WORM segment {key} differs from deterministic rebuild"
-                )));
-            }
-            return Ok(());
-        }
-        let headers = self.worm_headers();
-        let header_references: Vec<(&str, &str)> = headers
-            .iter()
-            .map(|(name, value)| (*name, value.as_str()))
-            .collect();
-        let response = self
-            .s3
-            .put_object(key, expected_bytes, &header_references)
-            .await?;
-        if !(200..300).contains(&response.status) {
-            return Err(AuditError::S3(S3Error::Http {
-                status: response.status,
-                body: response.body_text(),
-            }));
-        }
-        Ok(())
-    }
-
-    async fn ensure_manifest_object(
-        &self,
-        key: &str,
-        expected_bytes: &[u8],
-    ) -> Result<(), AuditError> {
-        if let Some(existing) = self
-            .s3
-            .get_object_in_bucket_optional(self.s3.bucket(), key, None)
-            .await?
-        {
-            if existing.body != expected_bytes {
-                return Err(AuditError::Manifest(format!(
-                    "existing WORM manifest {key} differs from deterministic rebuild"
-                )));
+                return Err(kind.mismatch_error(key));
             }
             return Ok(());
         }
@@ -1004,24 +989,9 @@ async fn read_audit_rows(
         .map_err(|error| AuditError::Repository(error.to_string()))?;
     let mut result = Vec::with_capacity(rows.len());
     for row in rows {
-        let parse_uuid =
-            |column: &str, value: Option<String>| -> Result<Option<Uuid>, AuditError> {
-                match value {
-                    None => Ok(None),
-                    Some(text) => Uuid::parse_str(&text).map(Some).map_err(|error| {
-                        AuditError::Chain(format!("invalid {column} UUID '{text}': {error}"))
-                    }),
-                }
-            };
-        let tx_id: i64 = row
-            .try_get("tx_id")
-            .map_err(|error| AuditError::Repository(format!("reading tx_id: {error}")))?;
-        let event_id: String = row
-            .try_get("event_id")
-            .map_err(|error| AuditError::Repository(format!("reading event_id: {error}")))?;
-        let organization_id_text: String = row
-            .try_get("organization_id")
-            .map_err(|error| AuditError::Repository(format!("reading organization_id: {error}")))?;
+        let tx_id: i64 = read_column(&row, "tx_id")?;
+        let event_id: String = read_column(&row, "event_id")?;
+        let organization_id_text: String = read_column(&row, "organization_id")?;
         let organization_id = Uuid::parse_str(&organization_id_text).map_err(|error| {
             AuditError::Chain(format!(
                 "invalid audit organization_id '{organization_id_text}': {error}"
@@ -1032,34 +1002,43 @@ async fn read_audit_rows(
                 "audit_events contains organization {organization_id}, expected {expected_organization_id}"
             )));
         }
-        let actor_id_text: Option<String> = row
-            .try_get("actor_id")
-            .map_err(|error| AuditError::Repository(format!("reading actor_id: {error}")))?;
-        let resource_id_text: Option<String> = row
-            .try_get("resource_id")
-            .map_err(|error| AuditError::Repository(format!("reading resource_id: {error}")))?;
-        let actor_id = parse_uuid("actor_id", actor_id_text)?;
-        let resource_id = parse_uuid("resource_id", resource_id_text)?;
-        let string_column = |column: &str| -> Result<String, AuditError> {
-            row.try_get(column)
-                .map_err(|error| AuditError::Repository(format!("reading {column}: {error}")))
-        };
+        let actor_id_text: Option<String> = read_column(&row, "actor_id")?;
+        let resource_id_text: Option<String> = read_column(&row, "resource_id")?;
+        let actor_id = parse_optional_uuid("actor_id", actor_id_text)?;
+        let resource_id = parse_optional_uuid("resource_id", resource_id_text)?;
         result.push(AuditRow {
             tx_id,
             event_id,
             organization_id,
-            actor_type: string_column("actor_type")?,
+            actor_type: read_column(&row, "actor_type")?,
             actor_id: actor_id.map(|value| value.to_string()),
-            action: string_column("action")?,
-            resource_type: string_column("resource_type")?,
+            action: read_column(&row, "action")?,
+            resource_type: read_column(&row, "resource_type")?,
             resource_id: resource_id.map(|value| value.to_string()),
-            decision: string_column("decision")?,
-            client_ip_hmac: string_column("client_ip_hmac")?,
-            metadata: string_column("metadata")?,
-            recorded_system_from: string_column("recorded_system_from")?,
+            decision: read_column(&row, "decision")?,
+            client_ip_hmac: read_column(&row, "client_ip_hmac")?,
+            metadata: read_column(&row, "metadata")?,
+            recorded_system_from: read_column(&row, "recorded_system_from")?,
         });
     }
     Ok(result)
+}
+
+fn read_column<T>(row: &tokio_postgres::Row, column: &str) -> Result<T, AuditError>
+where
+    T: for<'a> tokio_postgres::types::FromSql<'a>,
+{
+    row.try_get(column)
+        .map_err(|error| AuditError::Repository(format!("reading {column}: {error}")))
+}
+
+fn parse_optional_uuid(column: &str, value: Option<String>) -> Result<Option<Uuid>, AuditError> {
+    match value {
+        None => Ok(None),
+        Some(text) => Uuid::parse_str(&text)
+            .map(Some)
+            .map_err(|error| AuditError::Chain(format!("invalid {column} UUID '{text}': {error}"))),
+    }
 }
 
 #[cfg(test)]
@@ -1158,6 +1137,11 @@ mod tests {
         assert!(
             verify_segment(&segment, &manifest_bytes, &AuditKeyRing::new("k2", key(9))).is_err()
         );
+    }
+
+    #[test]
+    fn hex_encode_uses_two_lowercase_hex_digits_per_byte() {
+        assert_eq!(hex_encode(&[0x00, 0xab, 0xff]), "00abff");
     }
 
     #[test]

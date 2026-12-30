@@ -6,12 +6,13 @@
 //! an explicit transaction first; the GUCs disappear on commit/rollback.
 
 use std::error::Error;
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use tokio_postgres::GenericClient;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -81,10 +82,26 @@ impl TenantContext {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TenantContextSigner {
     key_id: String,
     key_material: [u8; 32],
+}
+
+impl fmt::Debug for TenantContextSigner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TenantContextSigner")
+            .field("key_id", &self.key_id)
+            .field("key_material", &"<redacted>")
+            .finish()
+    }
+}
+
+impl Drop for TenantContextSigner {
+    fn drop(&mut self) {
+        self.key_material.zeroize();
+    }
 }
 
 impl TenantContextSigner {
@@ -99,7 +116,7 @@ impl TenantContextSigner {
         &self.key_id
     }
 
-    /// Sets the seven transaction-local GUCs expected by
+    /// Sets the six transaction-local GUCs expected by
     /// `app.tenant_context_is_valid()` on an already-open transaction.
     pub async fn set_context<C: GenericClient>(
         &self,
@@ -114,6 +131,20 @@ impl TenantContextSigner {
             .user_id
             .map(|value| value.to_string())
             .unwrap_or_default();
+        let signature = self
+            .sign_payload(client, &organization, &user, context)
+            .await?;
+        self.apply_context_gucs(client, &organization, &user, context, &signature)
+            .await
+    }
+
+    async fn sign_payload<C: GenericClient>(
+        &self,
+        client: &C,
+        organization: &str,
+        user: &str,
+        context: &TenantContext,
+    ) -> Result<String, TenantContextError> {
         let payload_row = client
             .query_one(
                 "SELECT jsonb_build_array('v1', $1::TEXT, $2::TEXT, $3::TEXT, $4::TEXT, \
@@ -131,7 +162,17 @@ impl TenantContextSigner {
         let mut mac = HmacSha256::new_from_slice(&self.key_material)
             .map_err(|_| TenantContextError::Crypto("invalid HMAC key".to_string()))?;
         mac.update(payload.as_bytes());
-        let signature = hex_encode(&mac.finalize().into_bytes());
+        Ok(hex_encode(&mac.finalize().into_bytes()))
+    }
+
+    async fn apply_context_gucs<C: GenericClient>(
+        &self,
+        client: &C,
+        organization: &str,
+        user: &str,
+        context: &TenantContext,
+        signature: &str,
+    ) -> Result<(), TenantContextError> {
         client
             .execute(
                 "SELECT set_config('app.organization_id', $1, true), \
@@ -154,10 +195,35 @@ impl TenantContextSigner {
     }
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        output.push_str(&format!("{byte:02x}"));
+        let _ = write!(output, "{byte:02x}");
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_redacts_key_material() {
+        let key_material = [0xAB_u8; 32];
+        let signer = TenantContextSigner::new("test-key-id", key_material);
+        let debug = format!("{signer:?}");
+        let expected =
+            "TenantContextSigner { key_id: \"test-key-id\", key_material: \"<redacted>\" }";
+        assert_eq!(debug, expected);
+        assert!(debug.contains("test-key-id"));
+        assert!(debug.contains("key_material: \"<redacted>\""));
+        let raw_key_debug = format!("{key_material:?}");
+        assert!(!debug.contains(&raw_key_debug));
+    }
+
+    #[test]
+    fn hex_encode_outputs_lowercase_zero_padded_hex() {
+        assert_eq!(hex_encode(&[]), "");
+        assert_eq!(hex_encode(&[0x00, 0x0f, 0xa0, 0xff]), "000fa0ff");
+    }
 }

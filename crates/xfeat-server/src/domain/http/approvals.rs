@@ -16,10 +16,10 @@ use xfeat_core::{OrganizationId, RunStatus};
 use xfeat_pg::TenantPrincipal;
 
 use super::{
-    audit_ip_hmac, find_record_organization, idempotency_key_header, idempotency_ttl_chrono,
-    json_response, load_context_snapshot, map_xtdb_error, parse_json_body, parse_optional_i64_text,
-    parse_optional_uuid_text, parse_uuid_text, row_i64, row_opt_text, row_text, sql_literal,
-    uuid_literal, xtdb_client_for,
+    RecordTable, audit_ip_hmac, find_record_organization_in_table, idempotency_key_header,
+    idempotency_ttl_chrono, json_response, load_context_snapshot, map_xtdb_error, parse_json_body,
+    parse_optional_i64_text, parse_optional_uuid_text, parse_uuid_text, row_i64, row_opt_text,
+    row_text, sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::{OrganizationRole, ProjectRole};
@@ -471,8 +471,13 @@ pub async fn decide_approval(
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: DecideApprovalRequest = parse_json_body(&body)?;
     let decision = parse_decision(&request.decision)?;
-    let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "approvals", approval_id).await?
+    let Some((organization_id, client)) = find_record_organization_in_table(
+        &service,
+        identity.user_id,
+        RecordTable::Approvals,
+        approval_id,
+    )
+    .await?
     else {
         return Err(AuthError::not_found("approval not found"));
     };

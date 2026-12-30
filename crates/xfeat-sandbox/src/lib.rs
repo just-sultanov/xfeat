@@ -11,20 +11,49 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const DEFAULT_CPUS: u8 = 1;
+const DEFAULT_MEMORY_MEBIBYTES: u32 = 512;
+const DEFAULT_KRUNKIT_BINARY: &str = "krunkit";
+const DEFAULT_KRUN_LOG_LEVEL: &str = "2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuntimeProfile {
+    Kata,
+    Gvisor,
+    Libkrun,
+}
+
+impl RuntimeProfile {
+    const fn runtime(self) -> &'static str {
+        match self {
+            Self::Kata => "kata",
+            Self::Gvisor => "gvisor",
+            Self::Libkrun => "libkrun",
+        }
+    }
+
+    const fn isolation_tier(self) -> &'static str {
+        match self {
+            Self::Kata | Self::Libkrun => "microvm",
+            Self::Gvisor => "userspace_kernel",
+        }
+    }
+}
+
 /// Runtime identifier matching `runs.selected_sandbox_runtime` for Linux with KVM.
-pub const KATA_RUNTIME: &str = "kata";
+pub const KATA_RUNTIME: &str = RuntimeProfile::Kata.runtime();
 /// Isolation tier provided by Kata Containers microVMs.
-pub const KATA_ISOLATION_TIER: &str = "microvm";
+pub const KATA_ISOLATION_TIER: &str = RuntimeProfile::Kata.isolation_tier();
 /// Runtime identifier matching `runs.selected_sandbox_runtime` for Linux without KVM.
-pub const GVISOR_RUNTIME: &str = "gvisor";
+pub const GVISOR_RUNTIME: &str = RuntimeProfile::Gvisor.runtime();
 /// Isolation tier provided by the gVisor user-space kernel.
-pub const GVISOR_ISOLATION_TIER: &str = "userspace_kernel";
+pub const GVISOR_ISOLATION_TIER: &str = RuntimeProfile::Gvisor.isolation_tier();
 /// runsc flag required to allow a sandbox to use its bind-mounted host Unix gateway.
 pub const GVISOR_HOST_UDS_OPEN_FLAG: &str = "--host-uds=open";
 /// Runtime identifier matching `runs.selected_sandbox_runtime` for macOS.
-pub const MACOS_MICROVM_RUNTIME: &str = "libkrun";
+pub const MACOS_MICROVM_RUNTIME: &str = RuntimeProfile::Libkrun.runtime();
 /// Isolation tier provided by the macOS microVM driver.
-pub const MACOS_MICROVM_ISOLATION_TIER: &str = "microvm";
+pub const MACOS_MICROVM_ISOLATION_TIER: &str = RuntimeProfile::Libkrun.isolation_tier();
 /// Default guest port connected to the per-VM host Unix proxy socket.
 pub const DEFAULT_VSOCK_PORT: u32 = 5000;
 /// Cold-start budget from the XF-13 definition of done.
@@ -33,23 +62,30 @@ pub const COLD_START_BUDGET_MS: u64 = 3_000;
 /// Declarative parameters for one isolated worker sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxStartSpec {
+    /// Virtual CPUs assigned to the guest.
     pub cpus: u8,
+    /// Guest memory size in MiB.
     pub memory_mebibytes: u32,
+    /// Path to the raw boot disk image attached to the guest.
     pub boot_disk: PathBuf,
+    /// Host Unix socket backing the guest vsock proxy connection.
     pub vsock_socket: PathBuf,
+    /// Path where the guest serial console log is written.
     pub serial_log: PathBuf,
+    /// Guest vsock port connected to the host proxy socket.
     pub vsock_port: u32,
 }
 
 impl SandboxStartSpec {
+    /// Creates a spec with default CPU count, memory size, and vsock port.
     pub fn new(
         boot_disk: impl Into<PathBuf>,
         vsock_socket: impl Into<PathBuf>,
         serial_log: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            cpus: 1,
-            memory_mebibytes: 512,
+            cpus: DEFAULT_CPUS,
+            memory_mebibytes: DEFAULT_MEMORY_MEBIBYTES,
             boot_disk: boot_disk.into(),
             vsock_socket: vsock_socket.into(),
             serial_log: serial_log.into(),
@@ -65,14 +101,20 @@ impl SandboxStartSpec {
 /// listener also checks `sockaddr_vm.svm_cid == guest_cid` on every `accept()`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostVsockBinding {
+    /// Identifier of the run that owns this binding.
     pub run_id: String,
+    /// Identifier of the binding within the run.
     pub binding_id: String,
+    /// Fencing token preventing stale peers from reusing the binding.
     pub fencing_token: String,
+    /// Identity expected of the peer connecting to the listener.
     pub peer_identity: String,
+    /// Expected guest context ID checked on every accepted connection.
     pub guest_cid: u32,
 }
 
 impl HostVsockBinding {
+    /// Creates a binding from its identity, fencing, and guest CID fields.
     pub fn new(
         run_id: impl Into<String>,
         binding_id: impl Into<String>,
@@ -102,8 +144,11 @@ impl HostVsockBinding {
 
 /// Driver contract shared by platform sandbox implementations.
 pub trait SandboxDriver {
+    /// Returns the runtime identifier selected for this sandbox driver.
     fn runtime(&self) -> &'static str;
+    /// Returns the isolation tier provided by this sandbox driver.
     fn isolation_tier(&self) -> &'static str;
+    /// Builds the host command that starts a sandbox with `spec`.
     fn start_command(&self, spec: &SandboxStartSpec) -> Command;
 }
 
@@ -115,25 +160,39 @@ pub struct MacosKrunkitDriver {
 
 impl Default for MacosKrunkitDriver {
     fn default() -> Self {
-        Self {
-            binary: PathBuf::from("krunkit"),
-        }
+        Self::new(DEFAULT_KRUNKIT_BINARY)
     }
 }
 
 impl MacosKrunkitDriver {
+    /// Runtime identifier reported by this driver.
     pub const RUNTIME: &'static str = MACOS_MICROVM_RUNTIME;
+    /// Isolation tier reported by this driver.
     pub const ISOLATION_TIER: &'static str = MACOS_MICROVM_ISOLATION_TIER;
 
+    /// Creates a driver that invokes `binary` as the `krunkit` executable.
     pub fn new(binary: impl Into<PathBuf>) -> Self {
         Self {
             binary: binary.into(),
         }
     }
 
+    /// Returns the path of the `krunkit` executable used to start guests.
     pub fn binary(&self) -> &Path {
         &self.binary
     }
+}
+
+fn virtio_block_device(boot_disk: &Path) -> String {
+    format!("virtio-blk,path={},format=raw", boot_disk.display())
+}
+
+fn virtio_serial_device(serial_log: &Path) -> String {
+    format!("virtio-serial,logFilePath={}", serial_log.display())
+}
+
+fn virtio_vsock_device(port: u32, socket: &Path) -> String {
+    format!("virtio-vsock,port={port},socketURL={}", socket.display())
 }
 
 impl SandboxDriver for MacosKrunkitDriver {
@@ -153,23 +212,15 @@ impl SandboxDriver for MacosKrunkitDriver {
             .arg("--memory")
             .arg(spec.memory_mebibytes.to_string())
             .arg("--krun-log-level")
-            .arg("2")
-            .arg("--device")
-            .arg(format!(
-                "virtio-blk,path={},format=raw",
-                spec.boot_disk.display()
-            ))
-            .arg("--device")
-            .arg(format!(
-                "virtio-serial,logFilePath={}",
-                spec.serial_log.display()
-            ))
-            .arg("--device")
-            .arg(format!(
-                "virtio-vsock,port={},socketURL={}",
-                spec.vsock_port,
-                spec.vsock_socket.display()
-            ));
+            .arg(DEFAULT_KRUN_LOG_LEVEL);
+        let device_args = [
+            virtio_block_device(&spec.boot_disk),
+            virtio_serial_device(&spec.serial_log),
+            virtio_vsock_device(spec.vsock_port, &spec.vsock_socket),
+        ];
+        for device_arg in device_args {
+            command.arg("--device").arg(device_arg);
+        }
         command
     }
 }
@@ -214,6 +265,7 @@ mod tests {
         assert_eq!(driver.isolation_tier(), MACOS_MICROVM_ISOLATION_TIER);
         assert_eq!(driver.runtime(), "libkrun");
         assert_eq!(driver.isolation_tier(), "microvm");
+        assert_eq!(driver.binary(), std::path::Path::new("krunkit"));
         assert_eq!(COLD_START_BUDGET_MS, 3_000);
     }
 
@@ -231,18 +283,22 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
-        assert!(
-            args.contains(
-                &"virtio-blk,path=/var/cache/xfeat/run-a/disk.raw,format=raw".to_string()
-            )
-        );
-        assert!(args.contains(
-            &"virtio-vsock,port=5000,socketURL=/var/cache/xfeat/run-a/vsock.sock".to_string()
-        ));
-        assert!(
-            args.contains(
-                &"virtio-serial,logFilePath=/var/cache/xfeat/run-a/serial.log".to_string()
-            )
+        assert_eq!(
+            args.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "--cpus",
+                "1",
+                "--memory",
+                "512",
+                "--krun-log-level",
+                "2",
+                "--device",
+                "virtio-blk,path=/var/cache/xfeat/run-a/disk.raw,format=raw",
+                "--device",
+                "virtio-serial,logFilePath=/var/cache/xfeat/run-a/serial.log",
+                "--device",
+                "virtio-vsock,port=5000,socketURL=/var/cache/xfeat/run-a/vsock.sock",
+            ]
         );
         assert!(!args.iter().any(|arg| arg.contains("virtio-net")));
         assert_eq!(spec.vsock_port, DEFAULT_VSOCK_PORT);

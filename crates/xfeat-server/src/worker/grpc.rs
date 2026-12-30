@@ -31,7 +31,7 @@ use xfeat_core::{
     AgentRuntimeKind, IsolationTier, OrganizationId, OrganizationMemberId, RunId, RunStatus,
     SandboxAttestationStatus, SandboxPolicy, SandboxRuntime, WorkerNodeScope,
 };
-use xfeat_pg::TenantPrincipal;
+use xfeat_pg::{TenantPrincipal, TenantTx};
 use xfeat_proto::worker_v1::{
     self, ClaimRunRequest, ClaimRunResponse, ClaimedRun, CommitUsageRequest, CommitUsageResponse,
     EnrollNodeRequest, EnrollNodeResponse, ExtendLeaseRequest, ExtendLeaseResponse,
@@ -219,6 +219,21 @@ impl WorkerGrpcService {
     pub fn with_enroll_rate_limiter(mut self, limiter: Arc<EnrollRateLimiter>) -> Self {
         self.enroll_limiter = limiter;
         self
+    }
+
+    async fn begin_run_worker_tx(
+        &self,
+        organization_id: OrganizationId,
+    ) -> Result<TenantTx, Status> {
+        self.iam
+            .pools
+            .begin_tenant_tx(
+                organization_id,
+                TenantPrincipal::RunWorker,
+                &self.iam.signer,
+            )
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))
     }
 }
 
@@ -453,16 +468,7 @@ async fn authenticate_peer_certificate(
     }
     let organization_id = OrganizationId::from_uuid(parsed.organization_id)
         .map_err(|_| Status::unauthenticated("invalid organization id in certificate"))?;
-    let mut tx = service
-        .iam
-        .pools
-        .begin_tenant_tx(
-            organization_id,
-            TenantPrincipal::RunWorker,
-            &service.iam.signer,
-        )
-        .await
-        .map_err(|error| Status::unavailable(error.to_string()))?;
+    let mut tx = service.begin_run_worker_tx(organization_id).await?;
     let row: Option<NodeAuthRow> = sqlx::query_as(
         "SELECT id, scope, project_id, owner_user_id, attestation_status, status, cert_fingerprint \
              FROM worker_nodes WHERE id = $1",
@@ -784,16 +790,7 @@ async fn authorize_active_run(
     }
     let organization_id = OrganizationId::from_uuid(node.organization_id)
         .map_err(|_| Status::internal("invalid node organization id"))?;
-    let mut tx = service
-        .iam
-        .pools
-        .begin_tenant_tx(
-            organization_id,
-            TenantPrincipal::RunWorker,
-            &service.iam.signer,
-        )
-        .await
-        .map_err(|error| Status::unavailable(error.to_string()))?;
+    let mut tx = service.begin_run_worker_tx(organization_id).await?;
     let lease: Option<(i32, i32, i32)> = sqlx::query_as(
         "SELECT q.attempt, q.resume_count, q.max_attempts \
          FROM run_leases lease \
@@ -846,6 +843,68 @@ async fn authorize_active_run(
 
 fn protocol_error(message: impl Into<String>) -> Status {
     Status::invalid_argument(message)
+}
+
+fn node_organization_id(node: &NodeIdentity) -> Result<OrganizationId, Status> {
+    OrganizationId::from_uuid(node.organization_id)
+        .map_err(|_| Status::unauthenticated("invalid node organization id"))
+}
+
+fn parse_run_id(value: &str) -> Result<Uuid, Status> {
+    Uuid::parse_str(value).map_err(|_| protocol_error("run_id must be a UUID"))
+}
+
+fn parse_transition_id(value: &str) -> Result<Uuid, Status> {
+    Uuid::parse_str(value).map_err(|_| protocol_error("transition_id must be a UUID"))
+}
+
+fn fencing_token_from_i64(value: i64) -> Result<u64, Status> {
+    u64::try_from(value).map_err(|_| Status::internal("negative fencing_token"))
+}
+
+async fn authorize_run_request(
+    service: &WorkerGrpcService,
+    node: &NodeIdentity,
+    run_id: &str,
+    fencing_token: u64,
+) -> Result<(Uuid, AuthorizedRun), Status> {
+    let run_id = parse_run_id(run_id)?;
+    let active = authorize_active_run(service, node, run_id, fencing_token).await?;
+    Ok((run_id, active))
+}
+
+fn row_value<T>(row: &tokio_postgres::Row, column: &str) -> Result<T, Status>
+where
+    T: for<'a> tokio_postgres::types::FromSql<'a>,
+{
+    row.try_get(column)
+        .map_err(|error| Status::internal(error.to_string()))
+}
+
+fn optional_row_value<T>(row: &tokio_postgres::Row, column: &str) -> Result<Option<T>, Status>
+where
+    T: for<'a> tokio_postgres::types::FromSql<'a>,
+{
+    row.try_get::<_, Option<T>>(column)
+        .map_err(|error| Status::internal(error.to_string()))
+}
+
+fn pg_row_value<T>(row: &sqlx::postgres::PgRow, column: &str) -> Result<T, Status>
+where
+    T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+{
+    row.try_get(column)
+        .map_err(|error| Status::internal(error.to_string()))
+}
+
+struct ApplyPausePgTransaction<'a> {
+    organization_id: Uuid,
+    run_id: Uuid,
+    queue_status: &'a str,
+    new_fencing_token: i64,
+    xtdb_tx_id: i64,
+    resume_increment: i32,
+    human_wait_timeout_sec: i64,
 }
 
 #[derive(Default)]
@@ -904,16 +963,12 @@ async fn load_policy_layers(
     let project_row = project_rows
         .first()
         .ok_or_else(|| Status::not_found("project not found"))?;
-    let project_policy_text: String = project_row
-        .try_get("sandbox_policy")
-        .map_err(|error| Status::internal(error.to_string()))?;
+    let project_policy_text: String = row_value(project_row, "sandbox_policy")?;
     let project_policy_document: Value = serde_json::from_str(&project_policy_text)
         .map_err(|error| Status::internal(format!("invalid project policy JSON: {error}")))?;
     let mut project_policy: SandboxPolicy =
         serde_json::from_value(project_policy_document.clone()).unwrap_or_default();
-    let project_required_attested: String = project_row
-        .try_get("require_attested_sandbox")
-        .map_err(|error| Status::internal(error.to_string()))?;
+    let project_required_attested: String = row_value(project_row, "require_attested_sandbox")?;
     if project_required_attested == "true" {
         project_policy.require_attested_sandbox = Some(true);
     }
@@ -938,9 +993,7 @@ async fn load_policy_layers(
     let agent_row = agent_rows
         .first()
         .ok_or_else(|| Status::not_found("agent not found"))?;
-    let agent_policy_text: String = agent_row
-        .try_get("sandbox_policy")
-        .map_err(|error| Status::internal(error.to_string()))?;
+    let agent_policy_text: String = row_value(agent_row, "sandbox_policy")?;
     let agent_policy_document: Value = serde_json::from_str(&agent_policy_text)
         .map_err(|error| Status::internal(format!("invalid agent policy JSON: {error}")))?;
     let agent_policy: SandboxPolicy =
@@ -1001,16 +1054,7 @@ async fn compute_run_jwt_inputs(
 
     let organization_core_id = OrganizationId::from_uuid(organization_id)
         .map_err(|_| Status::internal("organization id is not UUIDv7"))?;
-    let mut tx = service
-        .iam
-        .pools
-        .begin_tenant_tx(
-            organization_core_id,
-            TenantPrincipal::RunWorker,
-            &service.iam.signer,
-        )
-        .await
-        .map_err(|error| Status::unavailable(error.to_string()))?;
+    let mut tx = service.begin_run_worker_tx(organization_core_id).await?;
     let row: Option<(String, Option<String>, Uuid)> = sqlx::query_as(
         "SELECT m.role, mp.project_role, p.user_id \
          FROM organization_user_profiles p \
@@ -1079,8 +1123,7 @@ fn build_run_scoped_jwt(
         .map_err(|_| Status::internal("organization_member_id is not UUIDv7"))?;
     let run_core_id =
         RunId::from_uuid(run_id).map_err(|_| Status::internal("run id is not UUIDv7"))?;
-    let token =
-        u64::try_from(fencing_token).map_err(|_| Status::internal("negative fencing_token"))?;
+    let token = fencing_token_from_i64(fencing_token)?;
     let claims = RunScopedJwtClaims::new_bound(
         run_core_id,
         organization_core_id,
@@ -1226,16 +1269,7 @@ impl WorkerGrpcService {
             return Err(error());
         };
         let organization_id = OrganizationId::from_uuid(organization_uuid).map_err(|_| error())?;
-        let mut tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let mut tx = self.begin_run_worker_tx(organization_id).await?;
         let token_row: Option<NodeJoinTokenRow> = sqlx::query_as(
             "SELECT id, scope, project_id, owner_user_id, expires_at, consumed_at \
                  FROM node_join_tokens WHERE token_sha256 = $1 FOR UPDATE",
@@ -1367,18 +1401,8 @@ impl WorkerGrpcService {
                 &node.scope,
             )
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
-        let organization_id = OrganizationId::from_uuid(node.organization_id)
-            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
-        let mut tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let organization_id = node_organization_id(node)?;
+        let mut tx = self.begin_run_worker_tx(organization_id).await?;
         let updated: Option<Uuid> = sqlx::query_scalar(
             "UPDATE worker_nodes SET cert_fingerprint = $1 \
              WHERE id = $2 AND status <> 'revoked' RETURNING id",
@@ -1407,18 +1431,8 @@ impl WorkerGrpcService {
         &self,
         node: &NodeIdentity,
     ) -> Result<HeartbeatNodeResponse, Status> {
-        let organization_id = OrganizationId::from_uuid(node.organization_id)
-            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
-        let mut tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let organization_id = node_organization_id(node)?;
+        let mut tx = self.begin_run_worker_tx(organization_id).await?;
         let updated: Option<Uuid> = sqlx::query_scalar(
             "UPDATE worker_nodes \
              SET last_heartbeat_at = now(), \
@@ -1514,18 +1528,8 @@ fn json_string_map(value: &Value) -> Result<HashMap<String, String>, Status> {
 
 impl WorkerGrpcService {
     async fn claim_run_impl(&self, node: &NodeIdentity) -> Result<Option<ClaimedRun>, Status> {
-        let organization_id = OrganizationId::from_uuid(node.organization_id)
-            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
-        let mut tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let organization_id = node_organization_id(node)?;
+        let mut tx = self.begin_run_worker_tx(organization_id).await?;
         let node_row: Option<(Vec<String>, Vec<String>, i32)> = sqlx::query_as(
             "SELECT sandbox_runtimes, supported_isolation_tiers, max_concurrency \
              FROM worker_nodes WHERE id = $1 AND status = 'online' FOR UPDATE",
@@ -1620,48 +1624,21 @@ impl WorkerGrpcService {
             let _ = tx.rollback().await;
             return Ok(None);
         };
-        let run_id: Uuid = row
-            .try_get("run_id")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let candidate_organization_id: Uuid = row
-            .try_get("organization_id")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let project_id: Uuid = row
-            .try_get("project_id")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let task_id: Uuid = row
-            .try_get("task_id")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let agent_id: Uuid = row
-            .try_get("agent_id")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let triggered_by_organization_member_id: Uuid = row
-            .try_get("triggered_by_organization_member_id")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let attempt: i32 = row
-            .try_get("attempt")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let prev_fencing_token: i64 = row
-            .try_get("fencing_token")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let required_isolation_tier: String = row
-            .try_get("required_isolation_tier")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let require_attested_sandbox: bool = row
-            .try_get("require_attested_sandbox")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let allowed_sandbox_runtimes: Vec<String> = row
-            .try_get("allowed_sandbox_runtimes")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let agent_runtime_kind: String = row
-            .try_get("agent_runtime_kind")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let required_labels: Value = row
-            .try_get("required_labels")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let priority: i32 = row
-            .try_get("priority")
-            .map_err(|error| Status::internal(error.to_string()))?;
+        let run_id: Uuid = pg_row_value(&row, "run_id")?;
+        let candidate_organization_id: Uuid = pg_row_value(&row, "organization_id")?;
+        let project_id: Uuid = pg_row_value(&row, "project_id")?;
+        let task_id: Uuid = pg_row_value(&row, "task_id")?;
+        let agent_id: Uuid = pg_row_value(&row, "agent_id")?;
+        let triggered_by_organization_member_id: Uuid =
+            pg_row_value(&row, "triggered_by_organization_member_id")?;
+        let attempt: i32 = pg_row_value(&row, "attempt")?;
+        let prev_fencing_token: i64 = pg_row_value(&row, "fencing_token")?;
+        let required_isolation_tier: String = pg_row_value(&row, "required_isolation_tier")?;
+        let require_attested_sandbox: bool = pg_row_value(&row, "require_attested_sandbox")?;
+        let allowed_sandbox_runtimes: Vec<String> = pg_row_value(&row, "allowed_sandbox_runtimes")?;
+        let agent_runtime_kind: String = pg_row_value(&row, "agent_runtime_kind")?;
+        let required_labels: Value = pg_row_value(&row, "required_labels")?;
+        let priority: i32 = pg_row_value(&row, "priority")?;
         let Some(selected_sandbox_runtime) = select_sandbox_runtime(
             &node_runtimes,
             &node_tiers,
@@ -1755,23 +1732,12 @@ impl WorkerGrpcService {
                     .await
                     .map_err(grpc_error_from_xtdb)?;
                 if let Some(row) = rows.first() {
-                    let status: String = row
-                        .try_get("status")
-                        .map_err(|error| Status::internal(error.to_string()))?;
+                    let status: String = row_value(row, "status")?;
                     if matches!(
                         status.as_str(),
                         "waiting_human" | "succeeded" | "failed" | "cancelled" | "timed_out"
                     ) {
-                        let mut cleanup = self
-                            .iam
-                            .pools
-                            .begin_tenant_tx(
-                                organization_id,
-                                TenantPrincipal::RunWorker,
-                                &self.iam.signer,
-                            )
-                            .await
-                            .map_err(|error| Status::unavailable(error.to_string()))?;
+                        let mut cleanup = self.begin_run_worker_tx(organization_id).await?;
                         let queue_status = match status.as_str() {
                             "waiting_human" => "paused_waiting_human",
                             _ => "completed",
@@ -1797,16 +1763,7 @@ impl WorkerGrpcService {
             Err(error) => return Err(grpc_error_from_xtdb(error)),
         };
 
-        let mut lease_tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let mut lease_tx = self.begin_run_worker_tx(organization_id).await?;
         let lease_row: Option<(DateTime<Utc>,)> = sqlx::query_as(
             "WITH finalized AS ( \
                  UPDATE run_queue \
@@ -1879,8 +1836,7 @@ impl WorkerGrpcService {
                 .to_string(),
             attempt: u32::try_from(candidate.attempt)
                 .map_err(|_| Status::internal("run attempt overflow"))?,
-            fencing_token: u64::try_from(candidate.next_fencing_token)
-                .map_err(|_| Status::internal("negative fencing_token"))?,
+            fencing_token: fencing_token_from_i64(candidate.next_fencing_token)?,
             selected_sandbox_runtime: sandbox_runtime_to_proto(&candidate.selected_sandbox_runtime)?
                 as i32,
             required_isolation_tier: isolation_tier_from_str(&candidate.required_isolation_tier)?
@@ -2311,16 +2267,7 @@ impl WorkerGrpcService {
         let Ok(organization_core_id) = OrganizationId::from_uuid(organization_id) else {
             return;
         };
-        let Ok(mut pin_tx) = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_core_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-        else {
+        let Ok(mut pin_tx) = self.begin_run_worker_tx(organization_core_id).await else {
             return;
         };
         let _ = sqlx::query(
@@ -2345,9 +2292,8 @@ impl WorkerGrpcService {
         node: &NodeIdentity,
         request: PrepareRunContextRequest,
     ) -> Result<PrepareRunContextResponse, Status> {
-        let run_id = Uuid::parse_str(&request.run_id)
-            .map_err(|_| protocol_error("run_id must be a UUID"))?;
-        let active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        let (run_id, active) =
+            authorize_run_request(self, node, &request.run_id, request.fencing_token).await?;
         if active.status != "leased" {
             return Err(Status::failed_precondition(
                 "PrepareRunContext requires runs.status = 'leased'",
@@ -2416,15 +2362,10 @@ impl WorkerGrpcService {
         let snapshot_row = snapshot_rows
             .first()
             .ok_or_else(|| Status::internal("XTDB snapshot basis query returned no rows"))?;
-        let snapshot_now_text = snapshot_row
-            .try_get::<_, String>("xtdb_now")
-            .map_err(|error| Status::internal(error.to_string()))?;
+        let snapshot_now_text: String = row_value(snapshot_row, "xtdb_now")?;
         let snapshot_now = parse_xtdb_timestamp(&snapshot_now_text)?;
-        let snapshot_tx_id: i64 = snapshot_row
-            .try_get("tx_id")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let organization_id = OrganizationId::from_uuid(node.organization_id)
-            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let snapshot_tx_id: i64 = row_value(snapshot_row, "tx_id")?;
+        let organization_id = node_organization_id(node)?;
         let barrier = self
             .iam
             .watermark_gate
@@ -2469,15 +2410,9 @@ impl WorkerGrpcService {
         let task_row = task_rows
             .first()
             .ok_or_else(|| Status::not_found("task not found"))?;
-        let task_title: String = task_row
-            .try_get("title")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let task_description: Option<String> = task_row
-            .try_get("description")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let task_version: i64 = task_row
-            .try_get("version")
-            .map_err(|error| Status::internal(error.to_string()))?;
+        let task_title: String = row_value(task_row, "title")?;
+        let task_description: Option<String> = optional_row_value(task_row, "description")?;
+        let task_version: i64 = row_value(task_row, "version")?;
         let agent_profile_version = agent_snapshot
             .get("profile_version")
             .and_then(Value::as_i64)
@@ -2780,16 +2715,7 @@ impl WorkerGrpcService {
         let Ok(organization_core_id) = OrganizationId::from_uuid(organization_id) else {
             return;
         };
-        let Ok(mut pin_tx) = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_core_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-        else {
+        let Ok(mut pin_tx) = self.begin_run_worker_tx(organization_core_id).await else {
             return;
         };
         let _ = sqlx::query(
@@ -2807,29 +2733,22 @@ impl WorkerGrpcService {
         let _ = pin_tx.commit().await;
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn apply_pause_pg_transaction(
         &self,
-        organization_id: Uuid,
-        run_id: Uuid,
-        queue_status: &str,
-        new_fencing_token: i64,
-        xtdb_tx_id: i64,
-        resume_increment: i32,
-        human_wait_timeout_sec: i64,
+        params: ApplyPausePgTransaction<'_>,
     ) -> Result<(), Status> {
+        let ApplyPausePgTransaction {
+            organization_id,
+            run_id,
+            queue_status,
+            new_fencing_token,
+            xtdb_tx_id,
+            resume_increment,
+            human_wait_timeout_sec,
+        } = params;
         let organization_core_id = OrganizationId::from_uuid(organization_id)
             .map_err(|_| Status::internal("invalid node organization id"))?;
-        let mut tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_core_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let mut tx = self.begin_run_worker_tx(organization_core_id).await?;
         sqlx::query(
             "UPDATE run_queue SET status = $3, fencing_token = $4, \
              queue_version_tx_id = GREATEST(queue_version_tx_id, $5), \
@@ -2865,10 +2784,8 @@ impl WorkerGrpcService {
         node: &NodeIdentity,
         request: worker_v1::PauseRunForHumanRequest,
     ) -> Result<worker_v1::PauseRunForHumanResponse, Status> {
-        let run_id = Uuid::parse_str(&request.run_id)
-            .map_err(|_| protocol_error("run_id must be a UUID"))?;
-        let transition_id = Uuid::parse_str(&request.transition_id)
-            .map_err(|_| protocol_error("transition_id must be a UUID"))?;
+        let run_id = parse_run_id(&request.run_id)?;
+        let transition_id = parse_transition_id(&request.transition_id)?;
         let expected_from =
             run_status_from_proto(request.expected_from_status, "expected_from_status")?;
         if expected_from != RunStatus::Running {
@@ -2898,18 +2815,13 @@ impl WorkerGrpcService {
             .await
             .map_err(grpc_error_from_xtdb)?;
         if let Some(row) = journal_rows.first() {
-            let to_status: String = row
-                .try_get("to_status")
-                .map_err(|error| Status::internal(error.to_string()))?;
-            let token: i64 = row
-                .try_get("resulting_fencing_token")
-                .map_err(|error| Status::internal(error.to_string()))?;
+            let to_status: String = row_value(row, "to_status")?;
+            let token: i64 = row_value(row, "resulting_fencing_token")?;
             return Ok(worker_v1::PauseRunForHumanResponse {
                 run_id: run_id.to_string(),
                 transition_id: transition_id.to_string(),
                 status: run_status_to_proto(&to_status)? as i32,
-                fencing_token: u64::try_from(token)
-                    .map_err(|_| Status::internal("negative fencing_token"))?,
+                fencing_token: fencing_token_from_i64(token)?,
             });
         }
         let active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
@@ -2930,13 +2842,9 @@ impl WorkerGrpcService {
         let mut pending_ids = Vec::new();
         let mut has_rejected = false;
         for row in &approval_rows {
-            let status: String = row
-                .try_get("status")
-                .map_err(|error| Status::internal(error.to_string()))?;
+            let status: String = row_value(row, "status")?;
             if status == "pending" {
-                let id: String = row
-                    .try_get("id")
-                    .map_err(|error| Status::internal(error.to_string()))?;
+                let id: String = row_value(row, "id")?;
                 pending_ids.push(
                     Uuid::parse_str(&id)
                         .map_err(|_| Status::internal("invalid approval id in XTDB"))?,
@@ -3134,15 +3042,15 @@ impl WorkerGrpcService {
             _ => "completed",
         };
         let resume_increment = i32::from(outcome == "queued");
-        self.apply_pause_pg_transaction(
-            node.organization_id,
+        self.apply_pause_pg_transaction(ApplyPausePgTransaction {
+            organization_id: node.organization_id,
             run_id,
             queue_status,
             new_fencing_token,
             xtdb_tx_id,
             resume_increment,
-            i64::try_from(human_wait_timeout_sec).unwrap_or(i64::MAX),
-        )
+            human_wait_timeout_sec: i64::try_from(human_wait_timeout_sec).unwrap_or(i64::MAX),
+        })
         .await?;
         let status =
             run_status_from_proto(run_status_to_proto(outcome)? as i32, "pause outcome status")?;
@@ -3150,8 +3058,7 @@ impl WorkerGrpcService {
             run_id: run_id.to_string(),
             transition_id: transition_id.to_string(),
             status: run_status_to_proto(status.as_str())? as i32,
-            fencing_token: u64::try_from(new_fencing_token)
-                .map_err(|_| Status::internal("negative fencing_token"))?,
+            fencing_token: fencing_token_from_i64(new_fencing_token)?,
         })
     }
 
@@ -3160,10 +3067,8 @@ impl WorkerGrpcService {
         node: &NodeIdentity,
         request: ReportRunTransitionRequest,
     ) -> Result<ReportRunTransitionResponse, Status> {
-        let run_id = Uuid::parse_str(&request.run_id)
-            .map_err(|_| protocol_error("run_id must be a UUID"))?;
-        let transition_id = Uuid::parse_str(&request.transition_id)
-            .map_err(|_| protocol_error("transition_id must be a UUID"))?;
+        let run_id = parse_run_id(&request.run_id)?;
+        let transition_id = parse_transition_id(&request.transition_id)?;
         let expected_from =
             run_status_from_proto(request.expected_from_status, "expected_from_status")?;
         let to_status = run_status_from_proto(request.to_status, "to_status")?;
@@ -3183,18 +3088,13 @@ impl WorkerGrpcService {
             .await
             .map_err(grpc_error_from_xtdb)?;
         if let Some(row) = journal_rows.first() {
-            let stored_to: String = row
-                .try_get("to_status")
-                .map_err(|error| Status::internal(error.to_string()))?;
-            let resulting_fencing_token: i64 = row
-                .try_get("resulting_fencing_token")
-                .map_err(|error| Status::internal(error.to_string()))?;
+            let stored_to: String = row_value(row, "to_status")?;
+            let resulting_fencing_token: i64 = row_value(row, "resulting_fencing_token")?;
             return Ok(ReportRunTransitionResponse {
                 run_id: run_id.to_string(),
                 transition_id: transition_id.to_string(),
                 status: run_status_to_proto(&stored_to)? as i32,
-                fencing_token: u64::try_from(resulting_fencing_token)
-                    .map_err(|_| Status::internal("negative fencing_token"))?,
+                fencing_token: fencing_token_from_i64(resulting_fencing_token)?,
                 replayed: true,
             });
         }
@@ -3390,18 +3290,13 @@ impl WorkerGrpcService {
                         .await
                         .map_err(grpc_error_from_xtdb)?;
                     if let Some(row) = rows.first() {
-                        let stored_to: String = row
-                            .try_get("to_status")
-                            .map_err(|error| Status::internal(error.to_string()))?;
-                        let token: i64 = row
-                            .try_get("resulting_fencing_token")
-                            .map_err(|error| Status::internal(error.to_string()))?;
+                        let stored_to: String = row_value(row, "to_status")?;
+                        let token: i64 = row_value(row, "resulting_fencing_token")?;
                         return Ok(ReportRunTransitionResponse {
                             run_id: run_id.to_string(),
                             transition_id: transition_id.to_string(),
                             status: run_status_to_proto(&stored_to)? as i32,
-                            fencing_token: u64::try_from(token)
-                                .map_err(|_| Status::internal("negative fencing_token"))?,
+                            fencing_token: fencing_token_from_i64(token)?,
                             replayed: true,
                         });
                     }
@@ -3438,18 +3333,8 @@ impl WorkerGrpcService {
             )
         };
         if !replayed {
-            let organization_id = OrganizationId::from_uuid(node.organization_id)
-                .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
-            let mut tx = self
-                .iam
-                .pools
-                .begin_tenant_tx(
-                    organization_id,
-                    TenantPrincipal::RunWorker,
-                    &self.iam.signer,
-                )
-                .await
-                .map_err(|error| Status::unavailable(error.to_string()))?;
+            let organization_id = node_organization_id(node)?;
+            let mut tx = self.begin_run_worker_tx(organization_id).await?;
             let queue_status = if outcome_status == RunStatus::TimedOut.as_str() {
                 let final_attempt = attempt_update.unwrap_or(active.attempt);
                 if final_attempt >= active.max_attempts {
@@ -3503,8 +3388,7 @@ impl WorkerGrpcService {
             run_id: run_id.to_string(),
             transition_id: transition_id.to_string(),
             status: status_proto as i32,
-            fencing_token: u64::try_from(outcome_token)
-                .map_err(|_| Status::internal("negative fencing_token"))?,
+            fencing_token: fencing_token_from_i64(outcome_token)?,
             replayed,
         })
     }
@@ -3514,21 +3398,10 @@ impl WorkerGrpcService {
         node: &NodeIdentity,
         request: ExtendLeaseRequest,
     ) -> Result<ExtendLeaseResponse, Status> {
-        let run_id = Uuid::parse_str(&request.run_id)
-            .map_err(|_| protocol_error("run_id must be a UUID"))?;
-        let _active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
-        let organization_id = OrganizationId::from_uuid(node.organization_id)
-            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
-        let mut tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let (run_id, _active) =
+            authorize_run_request(self, node, &request.run_id, request.fencing_token).await?;
+        let organization_id = node_organization_id(node)?;
+        let mut tx = self.begin_run_worker_tx(organization_id).await?;
         let row: Option<(DateTime<Utc>, bool)> = sqlx::query_as(
             "UPDATE run_leases \
              SET lease_expires_at = now() + interval '25 seconds', heartbeat_at = now() \
@@ -3562,8 +3435,7 @@ impl WorkerGrpcService {
         node: &NodeIdentity,
         request: CommitUsageRequest,
     ) -> Result<CommitUsageResponse, Status> {
-        let run_id = Uuid::parse_str(&request.run_id)
-            .map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let run_id = parse_run_id(&request.run_id)?;
         if request.request_id.trim().is_empty() {
             return Err(protocol_error("attempt and request_id are required"));
         }
@@ -3579,18 +3451,8 @@ impl WorkerGrpcService {
         }
         let presented_fencing = i64::try_from(request.fencing_token)
             .map_err(|_| protocol_error("fencing_token overflow"))?;
-        let organization_id = OrganizationId::from_uuid(node.organization_id)
-            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
-        let mut tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let organization_id = node_organization_id(node)?;
+        let mut tx = self.begin_run_worker_tx(organization_id).await?;
         let row = sqlx::query(
             "SELECT id, CAST(fencing_token AS BIGINT) AS fencing_token, \
              CAST(status AS VARCHAR) AS status, CAST(actual_usd AS VARCHAR) AS actual_usd, \
@@ -3610,24 +3472,12 @@ impl WorkerGrpcService {
             let _ = tx.rollback().await;
             return Err(Status::not_found("usage reservation not found"));
         };
-        let usage_event_id: Uuid = row
-            .try_get("id")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let stored_fencing: i64 = row
-            .try_get("fencing_token")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let stored_status: String = row
-            .try_get("status")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let stored_actual_usd: String = row
-            .try_get("actual_usd")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let reserved_usd: String = row
-            .try_get("reserved_usd")
-            .map_err(|error| Status::internal(error.to_string()))?;
-        let reserved_budget_ids: Vec<Uuid> = row
-            .try_get("reserved_budget_ids")
-            .map_err(|error| Status::internal(error.to_string()))?;
+        let usage_event_id: Uuid = pg_row_value(&row, "id")?;
+        let stored_fencing: i64 = pg_row_value(&row, "fencing_token")?;
+        let stored_status: String = pg_row_value(&row, "status")?;
+        let stored_actual_usd: String = pg_row_value(&row, "actual_usd")?;
+        let reserved_usd: String = pg_row_value(&row, "reserved_usd")?;
+        let reserved_budget_ids: Vec<Uuid> = pg_row_value(&row, "reserved_budget_ids")?;
         if stored_fencing != presented_fencing {
             let _ = tx.rollback().await;
             return Err(Status::failed_precondition(
@@ -3745,8 +3595,7 @@ impl WorkerGrpcService {
             usage_event_id: usage_event_id.to_string(),
             status: proto_status as i32,
             actual_usd: response_actual,
-            fencing_token: u64::try_from(stored_fencing)
-                .map_err(|_| Status::internal("negative fencing_token"))?,
+            fencing_token: fencing_token_from_i64(stored_fencing)?,
         })
     }
 
@@ -3755,9 +3604,8 @@ impl WorkerGrpcService {
         node: &NodeIdentity,
         request: worker_v1::GetArtifactUploadUrlRequest,
     ) -> Result<worker_v1::GetArtifactUploadUrlResponse, Status> {
-        let run_id = Uuid::parse_str(&request.run_id)
-            .map_err(|_| protocol_error("run_id must be a UUID"))?;
-        let _active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        let (run_id, _active) =
+            authorize_run_request(self, node, &request.run_id, request.fencing_token).await?;
         let upload_id = request.upload_id.trim().to_string();
         if upload_id.is_empty()
             || upload_id.len() > 128
@@ -3803,18 +3651,8 @@ impl WorkerGrpcService {
                 ));
             }
         }
-        let organization_id = OrganizationId::from_uuid(node.organization_id)
-            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
-        let mut tx = self
-            .iam
-            .pools
-            .begin_tenant_tx(
-                organization_id,
-                TenantPrincipal::RunWorker,
-                &self.iam.signer,
-            )
-            .await
-            .map_err(|error| Status::unavailable(error.to_string()))?;
+        let organization_id = node_organization_id(node)?;
+        let mut tx = self.begin_run_worker_tx(organization_id).await?;
         let inserted: Option<i32> = sqlx::query_scalar(
             "INSERT INTO s3_blob_references \
              (organization_id, s3_key, entity_type, entity_id, state, pending_expires_at) \
@@ -3881,9 +3719,8 @@ impl WorkerGrpcService {
         node: &NodeIdentity,
         request: worker_v1::UploadArtifactChunkRequest,
     ) -> Result<worker_v1::UploadArtifactChunkResponse, Status> {
-        let run_id = Uuid::parse_str(&request.run_id)
-            .map_err(|_| protocol_error("run_id must be a UUID"))?;
-        let _active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        let (run_id, _active) =
+            authorize_run_request(self, node, &request.run_id, request.fencing_token).await?;
         let upload_id = request.upload_id.trim().to_string();
         if upload_id.is_empty() {
             return Err(protocol_error("upload_id must not be empty"));
@@ -3945,8 +3782,7 @@ impl WorkerGrpcService {
             .blob_store
             .as_ref()
             .ok_or_else(|| Status::unavailable("blob store is not configured"))?;
-        let organization_id = OrganizationId::from_uuid(node.organization_id)
-            .map_err(|_| Status::unauthenticated("invalid node organization id"))?;
+        let organization_id = node_organization_id(node)?;
         let stored = blob_store
             .put_pending(
                 BlobStoreContext {
@@ -3975,8 +3811,7 @@ impl WorkerGrpcService {
         fencing_token: u64,
         rpc: &str,
     ) -> Result<(), Status> {
-        let run_id =
-            Uuid::parse_str(run_id).map_err(|_| protocol_error("run_id must be a UUID"))?;
+        let run_id = parse_run_id(run_id)?;
         let _ = authorize_active_run(self, node, run_id, fencing_token).await?;
         Err(Status::unimplemented(format!(
             "{rpc} is a v0.1 skeleton after active-run fencing check"
@@ -4182,9 +4017,8 @@ impl WorkerService for WorkerGrpcService {
                 ));
             }
         };
-        let run_id =
-            Uuid::parse_str(&open.run_id).map_err(|_| protocol_error("run_id must be a UUID"))?;
-        let active = authorize_active_run(self, &node, run_id, open.fencing_token).await?;
+        let (run_id, active) =
+            authorize_run_request(self, &node, &open.run_id, open.fencing_token).await?;
         if !open.run_scoped_jwt.is_empty() {
             let run_core_id =
                 RunId::from_uuid(run_id).map_err(|_| Status::internal("run_id is not UUIDv7"))?;
@@ -4203,16 +4037,7 @@ impl WorkerService for WorkerGrpcService {
                     Ok(value) => value,
                     Err(_) => break,
                 };
-                let Ok(mut tx) = service
-                    .iam
-                    .pools
-                    .begin_tenant_tx(
-                        organization_core_id,
-                        TenantPrincipal::RunWorker,
-                        &service.iam.signer,
-                    )
-                    .await
-                else {
+                let Ok(mut tx) = service.begin_run_worker_tx(organization_core_id).await else {
                     break;
                 };
                 let lease: Option<(bool, bool)> = sqlx::query_as(

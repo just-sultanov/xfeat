@@ -135,15 +135,15 @@ description = "Run Clippy on the workspace with warnings denied"
 run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 
 [tasks."rust:test"]
-description = "Run Rust library unit tests"
-run = "cargo test --locked --workspace --lib"
+description = "Run Rust library and binary unit tests"
+run = "cargo test --locked --workspace --lib --bins"
 
 [tasks."rust:build"]
 description = "Build the Rust workspace"
 run = "cargo build --locked --workspace"
 
 [tasks."rust:check"]
-description = "Run Rust formatting check, Clippy and library unit tests"
+description = "Run Rust formatting check, Clippy and library and binary unit tests"
 run = ["mise run rust:fmt:check", "mise run rust:clippy", "mise run rust:test"]
 
 [tasks.fmt]

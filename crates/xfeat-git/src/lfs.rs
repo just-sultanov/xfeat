@@ -11,6 +11,8 @@ use xfeat_secrets::{IpResolver, resolve_and_pin};
 
 use crate::GitError;
 
+const DEFAULT_HTTPS_PORT: u16 = 443;
+
 /// Host-side policy for the LFS HTTP client prototype.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LfsPolicy {
@@ -59,7 +61,11 @@ pub fn authorize_lfs_href(
     href: &str,
     resolver: &dyn IpResolver,
 ) -> Result<AuthorizedLfsHref, GitError> {
-    let (host, port, path_and_query) = parse_https_href(href)?;
+    let ParsedHref {
+        host,
+        port,
+        path_and_query,
+    } = parse_https_href(href)?;
     let pinned_ip = resolve_and_pin(&host, port, resolver)
         .map_err(|error| GitError::LfsSsrfBlocked(error.to_string()))?;
     Ok(AuthorizedLfsHref {
@@ -70,7 +76,13 @@ pub fn authorize_lfs_href(
     })
 }
 
-fn parse_https_href(href: &str) -> Result<(String, u16, String), GitError> {
+struct ParsedHref {
+    host: String,
+    port: u16,
+    path_and_query: String,
+}
+
+fn parse_https_href(href: &str) -> Result<ParsedHref, GitError> {
     let rest = href
         .strip_prefix("https://")
         .ok_or_else(|| GitError::InvalidLfsHref("only https hrefs are allowed".to_string()))?;
@@ -89,46 +101,60 @@ fn parse_https_href(href: &str) -> Result<(String, u16, String), GitError> {
             "credentials, whitespace and absolute-path escapes are rejected".to_string(),
         ));
     }
-    let (host, port) = if let Some(inner) = authority.strip_prefix('[') {
+    let (host, port) = parse_authority(authority)?;
+    if host.is_empty() || port == 0 {
+        return Err(GitError::InvalidLfsHref("invalid host or port".to_string()));
+    }
+    let path_and_query = normalize_https_path(path_and_query)?;
+    Ok(ParsedHref {
+        host,
+        port,
+        path_and_query,
+    })
+}
+
+fn parse_port(port_text: &str) -> Result<u16, GitError> {
+    port_text
+        .parse::<u16>()
+        .map_err(|_| GitError::InvalidLfsHref("invalid port".to_string()))
+}
+
+fn parse_authority(authority: &str) -> Result<(String, u16), GitError> {
+    if let Some(inner) = authority.strip_prefix('[') {
         let close = inner
             .find(']')
             .ok_or_else(|| GitError::InvalidLfsHref("unterminated IPv6 literal".to_string()))?;
         let host = &inner[..close];
         let remainder = &inner[close + 1..];
         let port = if remainder.is_empty() {
-            443
+            DEFAULT_HTTPS_PORT
         } else if let Some(value) = remainder.strip_prefix(':') {
-            value
-                .parse::<u16>()
-                .map_err(|_| GitError::InvalidLfsHref("invalid port".to_string()))?
+            parse_port(value)?
         } else {
             return Err(GitError::InvalidLfsHref(
                 "invalid IPv6 authority".to_string(),
             ));
         };
-        (host.to_ascii_lowercase(), port)
+        Ok((host.to_ascii_lowercase(), port))
     } else if let Some((host, port_text)) = authority.rsplit_once(':') {
-        let port = port_text
-            .parse::<u16>()
-            .map_err(|_| GitError::InvalidLfsHref("invalid port".to_string()))?;
+        let port = parse_port(port_text)?;
         if host.is_empty() || host.contains(':') {
             return Err(GitError::InvalidLfsHref("invalid host".to_string()));
         }
-        (host.to_ascii_lowercase(), port)
+        Ok((host.to_ascii_lowercase(), port))
     } else {
-        (authority.to_ascii_lowercase(), 443)
-    };
-    if host.is_empty() || port == 0 {
-        return Err(GitError::InvalidLfsHref("invalid host or port".to_string()));
+        Ok((authority.to_ascii_lowercase(), DEFAULT_HTTPS_PORT))
     }
-    let normalized_path = if path_and_query.is_empty() {
-        "/".to_string()
+}
+
+fn normalize_https_path(path_and_query: &str) -> Result<String, GitError> {
+    if path_and_query.is_empty() {
+        Ok("/".to_string())
     } else if path_and_query.starts_with('/') {
-        path_and_query.to_string()
+        Ok(path_and_query.to_string())
     } else {
-        return Err(GitError::InvalidLfsHref("invalid path".to_string()));
-    };
-    Ok((host, port, normalized_path))
+        Err(GitError::InvalidLfsHref("invalid path".to_string()))
+    }
 }
 
 /// Builds request headers, keeping Git `Authorization` only on the configured origin.
@@ -154,12 +180,12 @@ pub fn lfs_request_headers(
 
 fn host_header(host: &str, port: u16) -> String {
     if host.contains(':') {
-        if port == 443 {
+        if port == DEFAULT_HTTPS_PORT {
             format!("[{host}]")
         } else {
             format!("[{host}]:{port}")
         }
-    } else if port == 443 {
+    } else if port == DEFAULT_HTTPS_PORT {
         host.to_string()
     } else {
         format!("{host}:{port}")

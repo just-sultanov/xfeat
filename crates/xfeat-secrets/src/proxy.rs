@@ -14,10 +14,23 @@ const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const CRLFCRLF: &[u8] = b"\r\n\r\n";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamScheme {
+    Https,
+}
+
+impl UpstreamScheme {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Https => "https",
+        }
+    }
+}
+
 /// Fixed upstream target configured for one listener binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamTarget {
-    scheme: String,
+    scheme: UpstreamScheme,
     host: String,
     port: u16,
 }
@@ -44,14 +57,14 @@ impl UpstreamTarget {
             return Err(EgressError::InvalidUpstream("port must be non-zero"));
         }
         Ok(Self {
-            scheme: "https".to_string(),
+            scheme: UpstreamScheme::Https,
             host,
             port,
         })
     }
 
     pub fn scheme(&self) -> &str {
-        &self.scheme
+        self.scheme.as_str()
     }
 
     pub fn host(&self) -> &str {
@@ -182,11 +195,6 @@ impl ListenerBinding {
         {
             return Err(EgressError::InvalidUpstream("empty gateway token"));
         }
-        if self.upstream.scheme != "https" {
-            return Err(EgressError::InvalidUpstream(
-                "only https upstream is supported",
-            ));
-        }
         if self.allowed_methods.is_empty() || self.allowed_path_prefixes.is_empty() {
             return Err(EgressError::InvalidUpstream(
                 "empty method or path allowlist",
@@ -286,8 +294,7 @@ impl SecretlessProxy {
         mut stream: TcpStream,
         peer: &TransportPeer,
     ) -> Result<(), EgressError> {
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        configure_timeouts(&stream, self.timeout);
         let outcome = self.handle_stream(&mut stream, peer);
         if outcome.is_err() {
             let _ = stream.shutdown(Shutdown::Write);
@@ -306,12 +313,13 @@ impl SecretlessProxy {
     ) -> Result<(), EgressError> {
         let outcome = self.process_request(stream, peer);
         if let Err(error) = &outcome {
-            let (status, reason) = status_for_error(error);
+            let reply = error_reply(error);
+            // Best-effort write of the error response; the original error is returned.
             let _ = write_error_response(
                 stream,
-                status,
-                reason,
-                error_code(error),
+                reply.status,
+                reply.reason,
+                reply.code,
                 &error.to_string(),
             );
         }
@@ -335,8 +343,7 @@ impl SecretlessProxy {
         )?;
         let address = SocketAddr::new(pinned_ip, self.binding.upstream.port());
         let upstream_tcp = self.dialer.connect(address, self.timeout)?;
-        let _ = upstream_tcp.set_read_timeout(Some(self.timeout));
-        let _ = upstream_tcp.set_write_timeout(Some(self.timeout));
+        configure_timeouts(&upstream_tcp, self.timeout);
 
         let upstream_request = build_upstream_request(&self.binding, &request)?;
         let mut upstream = self
@@ -391,7 +398,7 @@ fn read_request<R: Read>(stream: &mut R) -> Result<Request, EgressError> {
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(EgressError::InvalidRequest("unsupported HTTP version"));
     }
-    if method.is_empty() || !method.bytes().all(is_token_char) {
+    if method.is_empty() || !method.bytes().all(is_header_token_char) {
         return Err(EgressError::InvalidRequest("malformed method"));
     }
     if !target.starts_with('/')
@@ -679,36 +686,96 @@ fn is_header_token_char(byte: u8) -> bool {
         )
 }
 
-fn is_token_char(byte: u8) -> bool {
-    is_header_token_char(byte)
+fn configure_timeouts(stream: &TcpStream, timeout: Duration) {
+    // Timeout configuration is best-effort; failures are intentionally ignored
+    // because the stream remains usable with OS defaults.
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
 }
 
-fn status_for_error(error: &EgressError) -> (u16, &'static str) {
-    match error {
-        EgressError::BindingMismatch(_) => (403, "Forbidden"),
-        EgressError::MethodNotAllowed | EgressError::PathNotAllowed => (403, "Forbidden"),
-        EgressError::InvalidRequest(_) => (400, "Bad Request"),
-        _ => (502, "Bad Gateway"),
-    }
+struct ErrorReply {
+    status: u16,
+    reason: &'static str,
+    code: &'static str,
 }
 
-fn error_code(error: &EgressError) -> &'static str {
+fn error_reply(error: &EgressError) -> ErrorReply {
     match error {
-        EgressError::InvalidRequest(_) => "invalid_request",
-        EgressError::BindingMismatch(_) => "binding_mismatch",
-        EgressError::MethodNotAllowed => "method_not_allowed",
-        EgressError::PathNotAllowed => "path_not_allowed",
-        EgressError::InvalidUpstream(_) => "invalid_upstream",
-        EgressError::ResolveFailed(_) => "resolve_failed",
-        EgressError::NoGlobalAddress => "no_global_address",
-        EgressError::NonGlobalAddress(_) => "non_global_address",
-        EgressError::ConnectFailed(_) => "connect_failed",
-        EgressError::Tls(_) => "tls_failed",
-        EgressError::InvalidUpstreamResponse(_) => "invalid_upstream_response",
-        EgressError::RedirectBlocked(_) => "upstream_redirect_blocked",
-        EgressError::SecretLeakBlocked => "secret_leak_blocked",
-        EgressError::ResponseTooLarge => "response_too_large",
-        EgressError::Io(_) => "io_error",
+        EgressError::InvalidRequest(_) => ErrorReply {
+            status: 400,
+            reason: "Bad Request",
+            code: "invalid_request",
+        },
+        EgressError::BindingMismatch(_) => ErrorReply {
+            status: 403,
+            reason: "Forbidden",
+            code: "binding_mismatch",
+        },
+        EgressError::MethodNotAllowed => ErrorReply {
+            status: 403,
+            reason: "Forbidden",
+            code: "method_not_allowed",
+        },
+        EgressError::PathNotAllowed => ErrorReply {
+            status: 403,
+            reason: "Forbidden",
+            code: "path_not_allowed",
+        },
+        EgressError::InvalidUpstream(_) => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "invalid_upstream",
+        },
+        EgressError::ResolveFailed(_) => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "resolve_failed",
+        },
+        EgressError::NoGlobalAddress => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "no_global_address",
+        },
+        EgressError::NonGlobalAddress(_) => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "non_global_address",
+        },
+        EgressError::ConnectFailed(_) => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "connect_failed",
+        },
+        EgressError::Tls(_) => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "tls_failed",
+        },
+        EgressError::InvalidUpstreamResponse(_) => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "invalid_upstream_response",
+        },
+        EgressError::RedirectBlocked(_) => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "upstream_redirect_blocked",
+        },
+        EgressError::SecretLeakBlocked => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "secret_leak_blocked",
+        },
+        EgressError::ResponseTooLarge => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "response_too_large",
+        },
+        EgressError::Io(_) => ErrorReply {
+            status: 502,
+            reason: "Bad Gateway",
+            code: "io_error",
+        },
     }
 }
 
@@ -737,7 +804,7 @@ mod tests {
 
     use super::{
         ListenerBinding, PeerIdentity, SecretHeader, SecretValue, TransportPeer, UpstreamTarget,
-        path_matches_prefix,
+        error_reply, path_matches_prefix,
     };
     use crate::EgressError;
     use crate::dns::{IpResolver, SystemIpResolver};
@@ -847,6 +914,108 @@ mod tests {
             Err(EgressError::PathNotAllowed)
         ));
         Ok(())
+    }
+
+    #[test]
+    fn error_reply_maps_every_egress_error_variant() {
+        let cases = [
+            (
+                EgressError::InvalidRequest("bad"),
+                400,
+                "Bad Request",
+                "invalid_request",
+            ),
+            (
+                EgressError::BindingMismatch("field"),
+                403,
+                "Forbidden",
+                "binding_mismatch",
+            ),
+            (
+                EgressError::MethodNotAllowed,
+                403,
+                "Forbidden",
+                "method_not_allowed",
+            ),
+            (
+                EgressError::PathNotAllowed,
+                403,
+                "Forbidden",
+                "path_not_allowed",
+            ),
+            (
+                EgressError::InvalidUpstream("reason"),
+                502,
+                "Bad Gateway",
+                "invalid_upstream",
+            ),
+            (
+                EgressError::ResolveFailed("reason".to_string()),
+                502,
+                "Bad Gateway",
+                "resolve_failed",
+            ),
+            (
+                EgressError::NoGlobalAddress,
+                502,
+                "Bad Gateway",
+                "no_global_address",
+            ),
+            (
+                EgressError::NonGlobalAddress("127.0.0.1".to_string()),
+                502,
+                "Bad Gateway",
+                "non_global_address",
+            ),
+            (
+                EgressError::ConnectFailed("reason".to_string()),
+                502,
+                "Bad Gateway",
+                "connect_failed",
+            ),
+            (
+                EgressError::Tls("reason".to_string()),
+                502,
+                "Bad Gateway",
+                "tls_failed",
+            ),
+            (
+                EgressError::InvalidUpstreamResponse("reason"),
+                502,
+                "Bad Gateway",
+                "invalid_upstream_response",
+            ),
+            (
+                EgressError::RedirectBlocked(302),
+                502,
+                "Bad Gateway",
+                "upstream_redirect_blocked",
+            ),
+            (
+                EgressError::SecretLeakBlocked,
+                502,
+                "Bad Gateway",
+                "secret_leak_blocked",
+            ),
+            (
+                EgressError::ResponseTooLarge,
+                502,
+                "Bad Gateway",
+                "response_too_large",
+            ),
+            (
+                EgressError::Io("reason".to_string()),
+                502,
+                "Bad Gateway",
+                "io_error",
+            ),
+        ];
+        for (error, status, reason, code) in cases {
+            let reply = error_reply(&error);
+            assert_eq!(reply.status, status, "{error:?}");
+            assert_eq!(reply.reason, reason, "{error:?}");
+            assert_eq!(reply.code, code, "{error:?}");
+        }
     }
 
     struct FixedResolver(IpAddr);

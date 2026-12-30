@@ -2,7 +2,16 @@ use crate::adapter::screen::test_support::open_spike_window;
 use crate::model::{FocusSlot, SpikeModel, SpikeSnapshot, snapshot_json};
 
 fn current_snapshot() -> SpikeSnapshot {
-    serde_json::from_str(&snapshot_json()).unwrap_or_default()
+    match serde_json::from_str(&snapshot_json()) {
+        Ok(snapshot) => snapshot,
+        Err(error) => panic!("snapshot JSON should decode: {error}"),
+    }
+}
+
+fn redraw(ctx: &mut gpui::VisualTestContext) {
+    ctx.update(|window, ctx| {
+        window.draw(ctx).clear(ctx);
+    });
 }
 
 #[test]
@@ -26,6 +35,40 @@ fn model_transitions_cover_500_rows_and_keyboard_slots() {
     assert_eq!(FocusSlot::Input.next(), FocusSlot::ResetButton);
     assert_eq!(FocusSlot::ResetButton.next(), FocusSlot::List);
     assert_eq!(FocusSlot::List.previous(), FocusSlot::ResetButton);
+}
+
+#[test]
+fn model_selection_clamps_and_reports_exact_status() {
+    let mut model = SpikeModel::default();
+    assert_eq!(model.status(), "ready");
+
+    model.move_selection(-1);
+    assert_eq!(model.selected_row(), 0);
+    assert_eq!(model.status(), "selected row 1");
+
+    model.select_row(42);
+    assert_eq!(model.selected_row(), 42);
+    assert_eq!(model.status(), "selected row 43");
+
+    model.select_row(usize::MAX);
+    assert_eq!(model.selected_row(), 499);
+    assert_eq!(model.status(), "selected row 500");
+
+    model.move_selection(isize::MAX);
+    assert_eq!(model.selected_row(), 499);
+    assert_eq!(model.status(), "selected row 500");
+
+    model.move_selection(isize::MIN);
+    assert_eq!(model.selected_row(), 0);
+    assert_eq!(model.status(), "selected row 1");
+
+    model.select_row(44);
+    model.move_selection(3);
+    assert_eq!(model.selected_row(), 47);
+    assert_eq!(model.status(), "selected row 48");
+    model.move_selection(-4);
+    assert_eq!(model.selected_row(), 43);
+    assert_eq!(model.status(), "selected row 44");
 }
 
 #[gpui::test]
@@ -69,9 +112,7 @@ fn shared_screen_keyboard_focus_a11y_and_clipboard(ctx: &mut gpui::TestAppContex
         ctx.write_to_clipboard(gpui::ClipboardItem::new_string(clipboard_text.to_owned()));
     });
     ctx.simulate_keystrokes("tab");
-    ctx.update(|window, ctx| {
-        window.draw(ctx).clear(ctx);
-    });
+    redraw(&mut ctx);
     ctx.update(|_, ctx| {
         let item = ctx.read_from_clipboard();
         assert_eq!(
@@ -80,20 +121,14 @@ fn shared_screen_keyboard_focus_a11y_and_clipboard(ctx: &mut gpui::TestAppContex
         );
     });
     ctx.simulate_keystrokes("b");
-    ctx.update(|window, ctx| {
-        window.draw(ctx).clear(ctx);
-    });
+    redraw(&mut ctx);
     assert_eq!(current_snapshot().input_text, "b");
     ctx.simulate_keystrokes("cmd-v");
-    ctx.update(|window, ctx| {
-        window.draw(ctx).clear(ctx);
-    });
+    redraw(&mut ctx);
     assert_eq!(current_snapshot().input_text, format!("b{clipboard_text}"));
 
     ctx.simulate_accessibility_activation();
-    ctx.update(|window, ctx| {
-        window.draw(ctx).clear(ctx);
-    });
+    redraw(&mut ctx);
     let tree = ctx
         .update(|window, _| window.debug_a11y_tree_json())
         .unwrap_or_default();

@@ -77,10 +77,7 @@ impl From<MigrateError> for PgError {
 /// The caller must connect with the migration owner credentials (created by
 /// `bootstrap.sql`) rather than the superuser or any pool role.
 pub async fn migrate_owner(owner_database_url: &str) -> Result<(), PgError> {
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(owner_database_url)
-        .await?;
+    let pool = connect_pool(owner_database_url, 1).await?;
     let result = MIGRATOR.run(&pool).await;
     pool.close().await;
     result.map_err(PgError::Migrate)
@@ -88,9 +85,13 @@ pub async fn migrate_owner(owner_database_url: &str) -> Result<(), PgError> {
 
 /// Returns a pool for a standalone owner connection (migrations/tests).
 pub async fn connect_owner(owner_database_url: &str) -> Result<PgPool, PgError> {
+    connect_pool(owner_database_url, 1).await
+}
+
+pub(crate) async fn connect_pool(url: &str, max_connections: u32) -> Result<PgPool, PgError> {
     Ok(PgPoolOptions::new()
-        .max_connections(1)
-        .connect(owner_database_url)
+        .max_connections(max_connections)
+        .connect(url)
         .await?)
 }
 

@@ -244,6 +244,35 @@ pub struct FailureDisposition {
     pub backoff_seconds: Option<u64>,
 }
 
+impl FailureDisposition {
+    const fn terminal(
+        run_status: RunStatus,
+        run_queue_status: RunQueueStatus,
+        task_status: TaskStatus,
+        next_attempt: u32,
+    ) -> Self {
+        Self {
+            run_status,
+            run_queue_status,
+            task_status,
+            next_attempt,
+            retry_scheduled: false,
+            backoff_seconds: None,
+        }
+    }
+
+    const fn retry(next_attempt: u32, backoff_seconds: u64) -> Self {
+        Self {
+            run_status: RunStatus::Queued,
+            run_queue_status: RunQueueStatus::Ready,
+            task_status: TaskStatus::InProgress,
+            next_attempt,
+            retry_scheduled: true,
+            backoff_seconds: Some(backoff_seconds),
+        }
+    }
+}
+
 /// Base retry backoff (`5s * 2^(attempt-1)`).
 pub const RETRY_BASE_BACKOFF_SECONDS: u64 = 5;
 
@@ -385,51 +414,72 @@ pub fn classify_failure(
         ));
     }
     if failure_kind == FailureKind::Agent && !retry_on_agent_error {
-        return Ok(FailureDisposition {
-            run_status: RunStatus::Failed,
-            run_queue_status: RunQueueStatus::Completed,
-            task_status: TaskStatus::Failed,
-            next_attempt: attempt,
-            retry_scheduled: false,
-            backoff_seconds: None,
-        });
+        return Ok(FailureDisposition::terminal(
+            RunStatus::Failed,
+            RunQueueStatus::Completed,
+            TaskStatus::Failed,
+            attempt,
+        ));
     }
 
     let next_attempt = attempt.saturating_add(1);
     if next_attempt < max_attempts {
-        Ok(FailureDisposition {
-            run_status: RunStatus::Queued,
-            run_queue_status: RunQueueStatus::Ready,
-            task_status: TaskStatus::InProgress,
+        Ok(FailureDisposition::retry(
             next_attempt,
-            retry_scheduled: true,
-            backoff_seconds: Some(retry_backoff_seconds(next_attempt)),
-        })
+            retry_backoff_seconds(next_attempt),
+        ))
     } else {
-        Ok(FailureDisposition {
-            run_status: RunStatus::TimedOut,
-            run_queue_status: RunQueueStatus::DeadLetter,
-            task_status: TaskStatus::Failed,
+        Ok(FailureDisposition::terminal(
+            RunStatus::TimedOut,
+            RunQueueStatus::DeadLetter,
+            TaskStatus::Failed,
             next_attempt,
-            retry_scheduled: false,
-            backoff_seconds: None,
-        })
+        ))
     }
+}
+
+fn backoff_factor(exponent: u32) -> u64 {
+    1u64.checked_shl(exponent).unwrap_or(u64::MAX)
 }
 
 fn retry_backoff_seconds(attempt_after_increment: u32) -> u64 {
     let exponent = attempt_after_increment.saturating_sub(1);
-    let factor = if exponent >= 64 {
-        u64::MAX
-    } else {
-        1u64 << exponent
-    };
-    RETRY_BASE_BACKOFF_SECONDS.saturating_mul(factor)
+    RETRY_BASE_BACKOFF_SECONDS.saturating_mul(backoff_factor(exponent))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_wire_enum_round_trip<T>(values: &[T])
+    where
+        T: Copy
+            + fmt::Debug
+            + fmt::Display
+            + PartialEq
+            + FromStr
+            + Serialize
+            + serde::de::DeserializeOwned,
+    {
+        for value in values {
+            let rendered = value.to_string();
+            let json = serde_json::to_string(value);
+            assert!(json.is_ok(), "serialize {rendered}");
+            if let Ok(json) = json {
+                assert_eq!(json, format!("\"{rendered}\""));
+                let parsed: Result<T, _> = serde_json::from_str(&json);
+                assert!(parsed.is_ok(), "deserialize {json}");
+                if let Ok(parsed) = parsed {
+                    assert_eq!(parsed, *value);
+                }
+            }
+            let parsed = rendered.parse::<T>();
+            assert!(parsed.is_ok(), "parse {rendered}");
+            if let Ok(parsed) = parsed {
+                assert_eq!(parsed, *value);
+            }
+        }
+    }
 
     #[test]
     fn task_transition_matrix_is_exact() {
@@ -444,6 +494,12 @@ mod tests {
             (Done, &[]),
             (Cancelled, &[]),
         ];
+        for status in TaskStatus::ALL {
+            assert!(
+                expected.iter().any(|(from, _)| from == status),
+                "missing task transition row for {status}"
+            );
+        }
         for (from, allowed) in expected {
             for to in TaskStatus::ALL {
                 assert_eq!(
@@ -480,6 +536,12 @@ mod tests {
             (Cancelled, &[]),
             (TimedOut, &[]),
         ];
+        for status in RunStatus::ALL {
+            assert!(
+                expected.iter().any(|(from, _)| from == status),
+                "missing run transition row for {status}"
+            );
+        }
         for (from, allowed) in expected {
             for to in RunStatus::ALL {
                 assert_eq!(
@@ -506,18 +568,7 @@ mod tests {
         assert_eq!(SandboxRuntime::ALL.len(), 6);
         assert_eq!(SandboxAttestationStatus::ALL.len(), 3);
 
-        for value in AgentRuntimeKind::ALL {
-            let json = serde_json::to_string(value);
-            assert!(json.is_ok());
-            if let Ok(json) = json {
-                let parsed: Result<AgentRuntimeKind, _> = serde_json::from_str(&json);
-                assert!(parsed.is_ok());
-                if let Ok(parsed) = parsed {
-                    assert_eq!(parsed, *value);
-                }
-            }
-            assert_eq!(value.as_str().parse::<AgentRuntimeKind>(), Ok(*value));
-        }
+        assert_wire_enum_round_trip(AgentRuntimeKind::ALL);
 
         let unknown = "host_direct".parse::<SandboxRuntime>();
         assert!(unknown.is_err());
@@ -527,6 +578,36 @@ mod tests {
         }
         let unknown = "host_direct".parse::<IsolationTier>();
         assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn wire_enums_round_trip_through_serde_display_and_from_str() {
+        assert_wire_enum_round_trip(AgentRuntimeKind::ALL);
+        assert_wire_enum_round_trip(SandboxAttestationStatus::ALL);
+        assert_wire_enum_round_trip(IsolationTier::ALL);
+        assert_wire_enum_round_trip(SandboxRuntime::ALL);
+        assert_wire_enum_round_trip(WorkerNodeScope::ALL);
+        assert_wire_enum_round_trip(TaskStatus::ALL);
+        assert_wire_enum_round_trip(RunStatus::ALL);
+        assert_wire_enum_round_trip(RunQueueStatus::ALL);
+        assert_wire_enum_round_trip(ExecutionMode::ALL);
+        assert_wire_enum_round_trip(ReplayMode::ALL);
+        assert_wire_enum_round_trip(ApprovalStatus::ALL);
+        assert_wire_enum_round_trip(A2uiTrustLevel::ALL);
+    }
+
+    #[test]
+    fn retry_backoff_saturates_high_exponents() {
+        assert_eq!(backoff_factor(0), 1);
+        assert_eq!(backoff_factor(64), u64::MAX);
+        assert_eq!(backoff_factor(65), u64::MAX);
+        assert_eq!(backoff_factor(u32::MAX), u64::MAX);
+
+        assert_eq!(retry_backoff_seconds(0), 5);
+        assert_eq!(retry_backoff_seconds(1), 5);
+        assert_eq!(retry_backoff_seconds(65), u64::MAX);
+        assert_eq!(retry_backoff_seconds(66), u64::MAX);
+        assert_eq!(retry_backoff_seconds(u32::MAX), u64::MAX);
     }
 
     #[test]

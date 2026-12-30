@@ -4,7 +4,10 @@
 //! be tested without a GPU or a browser.
 
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+const DEFAULT_STATUS: &str = "ready";
+const LAST_ROW_INDEX: usize = ROW_COUNT - 1;
 
 /// Number of rows in the shared virtualized list.
 pub const ROW_COUNT: usize = 500;
@@ -100,7 +103,7 @@ impl Default for SpikeSnapshot {
             focus: FocusSlot::List.as_str().to_owned(),
             selected_row: 0,
             activated_row: None,
-            status: "ready".to_owned(),
+            status: DEFAULT_STATUS.to_owned(),
             input_text: String::new(),
             reset_count: 0,
             row_count: ROW_COUNT,
@@ -124,7 +127,7 @@ impl Default for SpikeModel {
         Self {
             selected_row: 0,
             activated_row: None,
-            status: "ready".to_owned(),
+            status: DEFAULT_STATUS.to_owned(),
             reset_count: 0,
         }
     }
@@ -152,18 +155,22 @@ impl SpikeModel {
     }
 
     pub fn select_row(&mut self, index: usize) {
-        self.selected_row = index.min(ROW_COUNT - 1);
-        self.status = format!("selected row {}", self.selected_row + 1);
+        self.set_selected_row(index);
     }
 
     pub fn move_selection(&mut self, delta: isize) {
-        let last = ROW_COUNT - 1;
         let next = if delta.is_negative() {
             self.selected_row.saturating_sub(delta.unsigned_abs())
         } else {
-            self.selected_row.saturating_add(delta as usize).min(last)
+            self.selected_row
+                .saturating_add(delta as usize)
+                .min(LAST_ROW_INDEX)
         };
-        self.selected_row = next;
+        self.set_selected_row(next);
+    }
+
+    fn set_selected_row(&mut self, index: usize) {
+        self.selected_row = index.min(LAST_ROW_INDEX);
         self.status = format!("selected row {}", self.selected_row + 1);
     }
 
@@ -217,18 +224,19 @@ fn snapshot_cell() -> &'static Mutex<SpikeSnapshot> {
     SNAPSHOT.get_or_init(|| Mutex::new(SpikeSnapshot::default()))
 }
 
-pub fn publish_snapshot(snapshot: SpikeSnapshot) {
-    let mut guard = snapshot_cell()
+fn lock_snapshot() -> MutexGuard<'static, SpikeSnapshot> {
+    snapshot_cell()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub fn publish_snapshot(snapshot: SpikeSnapshot) {
+    let mut guard = lock_snapshot();
     *guard = snapshot;
 }
 
 pub fn snapshot() -> SpikeSnapshot {
-    snapshot_cell()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
+    lock_snapshot().clone()
 }
 
 pub fn snapshot_json() -> String {

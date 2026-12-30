@@ -4,6 +4,19 @@ use crate::GitError;
 
 /// Max length of a full refname accepted by the strict gateway policy.
 pub const MAX_REFNAME_BYTES: usize = 255;
+/// Prefix for branch refnames managed by the gateway.
+pub(crate) const REFS_HEADS_PREFIX: &str = "refs/heads/";
+/// Forbidden namespace prefixes (matches `refs/stash` and anything under it).
+const FORBIDDEN_NAMESPACE_PREFIXES: &[&str] = &[
+    "refs/tags/",
+    "refs/notes/",
+    "refs/pull/",
+    "refs/merge-requests/",
+    "refs/remotes/",
+    "refs/stash",
+];
+/// Forbidden namespaces rejected only as exact refnames.
+const FORBIDDEN_NAMESPACE_EXACT: &[&str] = &["refs/tags", "refs/notes"];
 /// Max length of a branch repository token before suffix truncation.
 pub const BRANCH_TOKEN_MAX_LENGTH: usize = 48;
 /// Suffix length derived from `repository_id` when truncating a branch token.
@@ -39,7 +52,7 @@ pub fn expected_branch(
         return Err(GitError::InvalidBranchInput);
     }
     let branch = format!("agent/{task_id}/{run_id}/{attempt}/{branch_repository_token}");
-    let refname = format!("refs/heads/{branch}");
+    let refname = format!("{REFS_HEADS_PREFIX}{branch}");
     if !is_strict_refname(&refname) {
         return Err(GitError::InvalidBranchInput);
     }
@@ -54,7 +67,7 @@ pub fn expected_refname(
     branch_repository_token: &str,
 ) -> Result<String, GitError> {
     Ok(format!(
-        "refs/heads/{}",
+        "{REFS_HEADS_PREFIX}{}",
         expected_branch(task_id, run_id, attempt, branch_repository_token)?
     ))
 }
@@ -67,7 +80,7 @@ pub fn expected_refname(
 pub fn is_strict_refname(refname: &str) -> bool {
     if refname.is_empty()
         || refname.len() > MAX_REFNAME_BYTES
-        || !refname.starts_with("refs/heads/")
+        || !refname.starts_with(REFS_HEADS_PREFIX)
     {
         return false;
     }
@@ -85,7 +98,7 @@ pub fn is_strict_refname(refname: &str) -> bool {
     {
         return false;
     }
-    for component in refname["refs/heads/".len()..].split('/') {
+    for component in refname[REFS_HEADS_PREFIX.len()..].split('/') {
         if component.is_empty()
             || component == "@"
             || component == "."
@@ -102,19 +115,15 @@ pub fn is_strict_refname(refname: &str) -> bool {
 
 /// Returns true if the refname uses a forbidden namespace (`refs/tags`, `refs/notes`, etc.).
 pub fn is_forbidden_namespace(refname: &str) -> bool {
-    refname.starts_with("refs/tags/")
-        || refname == "refs/tags"
-        || refname.starts_with("refs/notes/")
-        || refname == "refs/notes"
-        || refname.starts_with("refs/pull/")
-        || refname.starts_with("refs/merge-requests/")
-        || refname.starts_with("refs/remotes/")
-        || refname.starts_with("refs/stash")
+    FORBIDDEN_NAMESPACE_PREFIXES
+        .iter()
+        .any(|prefix| refname.starts_with(prefix))
+        || FORBIDDEN_NAMESPACE_EXACT.contains(&refname)
 }
 
 /// Exact gateway branch check: `refname == "refs/heads/" + expected_branch`.
 pub fn matches_expected_refname(refname: &str, expected_branch: &str) -> bool {
-    let expected = format!("refs/heads/{expected_branch}");
+    let expected = format!("{REFS_HEADS_PREFIX}{expected_branch}");
     is_strict_refname(&expected) && refname == expected && !is_forbidden_namespace(refname)
 }
 

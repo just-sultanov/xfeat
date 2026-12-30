@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{Cursor, Read as _};
+use std::io::{Cursor, Read};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -73,7 +73,7 @@ pub fn materialize_git_archive(
     outcome
 }
 
-fn run_git_archive(repository: &Path, commit_oid: &str) -> Result<Vec<u8>, GitError> {
+fn discover_filter_overrides(repository: &Path) -> Result<Vec<String>, GitError> {
     let mut filter_overrides = vec![
         "filter.lfs.smudge=".to_string(),
         "filter.lfs.clean=".to_string(),
@@ -105,6 +105,11 @@ fn run_git_archive(repository: &Path, commit_oid: &str) -> Result<Vec<u8>, GitEr
             }
         }
     }
+    Ok(filter_overrides)
+}
+
+fn run_git_archive(repository: &Path, commit_oid: &str) -> Result<Vec<u8>, GitError> {
+    let filter_overrides = discover_filter_overrides(repository)?;
     let mut command = Command::new("git");
     command.arg("-C").arg(repository);
     for override_value in &filter_overrides {
@@ -140,6 +145,73 @@ struct PlannedSymlink {
     target: PathBuf,
 }
 
+enum ArchiveEntryKind {
+    Metadata,
+    Directory,
+    Symlink,
+    File,
+    Unsupported(tar::EntryType),
+}
+
+fn classify_archive_entry(entry_type: tar::EntryType) -> ArchiveEntryKind {
+    if entry_type.is_pax_global_extensions()
+        || entry_type.is_pax_local_extensions()
+        || entry_type.is_gnu_longname()
+        || entry_type.is_gnu_longlink()
+    {
+        ArchiveEntryKind::Metadata
+    } else if entry_type.is_dir() {
+        ArchiveEntryKind::Directory
+    } else if entry_type.is_symlink() {
+        ArchiveEntryKind::Symlink
+    } else if entry_type.is_file() {
+        ArchiveEntryKind::File
+    } else {
+        ArchiveEntryKind::Unsupported(entry_type)
+    }
+}
+
+struct ExtractionCounters {
+    limits: MaterializeLimits,
+    files: usize,
+    directories: usize,
+    total_bytes: u64,
+}
+
+impl ExtractionCounters {
+    fn new(limits: MaterializeLimits) -> Self {
+        Self {
+            limits,
+            files: 0,
+            directories: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn record_directory(&mut self, seen_entries: usize) -> Result<(), GitError> {
+        self.directories += 1;
+        if seen_entries > self.limits.max_files + self.directories {
+            return Err(GitError::ArchiveTooLarge);
+        }
+        Ok(())
+    }
+
+    fn record_file(&mut self, size: u64) -> Result<(), GitError> {
+        self.files += 1;
+        if self.files > self.limits.max_files {
+            return Err(GitError::ArchiveTooLarge);
+        }
+        self.total_bytes = self
+            .total_bytes
+            .checked_add(size)
+            .ok_or(GitError::ArchiveTooLarge)?;
+        if self.total_bytes > self.limits.max_total_bytes {
+            return Err(GitError::ArchiveTooLarge);
+        }
+        Ok(())
+    }
+}
+
 fn extract_archive(
     archive_bytes: &[u8],
     destination: &Path,
@@ -149,18 +221,12 @@ fn extract_archive(
     let mut seen_paths = BTreeSet::new();
     let mut symlink_paths = BTreeSet::new();
     let mut planned_symlinks = Vec::new();
-    let mut files = 0_usize;
-    let mut directories = 0_usize;
-    let mut total_bytes = 0_u64;
+    let mut counters = ExtractionCounters::new(limits);
 
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let entry_type = entry.header().entry_type();
-        if entry_type.is_pax_global_extensions()
-            || entry_type.is_pax_local_extensions()
-            || entry_type.is_gnu_longname()
-            || entry_type.is_gnu_longlink()
-        {
+        let entry_kind = classify_archive_entry(entry.header().entry_type());
+        if matches!(entry_kind, ArchiveEntryKind::Metadata) {
             continue;
         }
         let entry_path = entry.path()?;
@@ -176,70 +242,65 @@ fn extract_archive(
         }
         let destination_path = destination.join(&path);
 
-        if entry_type.is_dir() {
-            directories += 1;
-            if seen_paths.len() > limits.max_files + directories {
-                return Err(GitError::ArchiveTooLarge);
+        match entry_kind {
+            ArchiveEntryKind::Metadata => {}
+            ArchiveEntryKind::Directory => {
+                counters.record_directory(seen_paths.len())?;
+                fs::create_dir_all(&destination_path)?;
+                fs::set_permissions(&destination_path, fs::Permissions::from_mode(0o755))?;
             }
-            fs::create_dir_all(&destination_path)?;
-            fs::set_permissions(&destination_path, fs::Permissions::from_mode(0o755))?;
-            continue;
+            ArchiveEntryKind::Symlink => {
+                plan_symlink(&mut entry, path, &mut symlink_paths, &mut planned_symlinks)?;
+            }
+            ArchiveEntryKind::File => {
+                let size = entry.size();
+                counters.record_file(size)?;
+                write_regular_file(&mut entry, &path, &destination_path, size)?;
+            }
+            ArchiveEntryKind::Unsupported(entry_type) => {
+                return Err(GitError::UnsupportedArchiveEntry(format!(
+                    "entry type {:?} at {}",
+                    entry_type,
+                    path.display()
+                )));
+            }
         }
-        if entry_type.is_symlink() {
-            let link_target = entry
-                .link_name()?
-                .ok_or_else(|| GitError::UnsafeArchiveEntry("missing symlink target".to_string()))?
-                .into_owned();
-            validate_symlink_target(&path, &link_target)?;
-            symlink_paths.insert(path.clone());
-            planned_symlinks.push(PlannedSymlink {
-                path,
-                target: link_target,
-            });
-            continue;
-        }
-        if !entry_type.is_file() {
-            return Err(GitError::UnsupportedArchiveEntry(format!(
-                "entry type {:?} at {}",
-                entry_type,
-                path.display()
-            )));
-        }
-        files += 1;
-        if files > limits.max_files {
-            return Err(GitError::ArchiveTooLarge);
-        }
-        let size = entry.size();
-        total_bytes = total_bytes
-            .checked_add(size)
-            .ok_or(GitError::ArchiveTooLarge)?;
-        if total_bytes > limits.max_total_bytes {
-            return Err(GitError::ArchiveTooLarge);
-        }
-        if let Some(parent) = destination_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination_path)?;
-        let mut limited = entry.by_ref().take(size.saturating_add(1));
-        let written = std::io::copy(&mut limited, &mut file)?;
-        if written != size {
-            return Err(GitError::UnsafeArchiveEntry(format!(
-                "truncated or oversized data for {}",
-                path.display()
-            )));
-        }
-        let mode = if entry.header().mode()? & 0o111 != 0 {
-            0o755
-        } else {
-            0o644
-        };
-        fs::set_permissions(&destination_path, fs::Permissions::from_mode(mode))?;
     }
 
-    for planned in &planned_symlinks {
+    create_planned_symlinks(&planned_symlinks, destination)?;
+
+    Ok(MaterializeOutcome {
+        files: counters.files,
+        directories: counters.directories,
+        symlinks: planned_symlinks.len(),
+        total_bytes: counters.total_bytes,
+    })
+}
+
+fn plan_symlink<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    path: PathBuf,
+    symlink_paths: &mut BTreeSet<PathBuf>,
+    planned_symlinks: &mut Vec<PlannedSymlink>,
+) -> Result<(), GitError> {
+    let link_target = entry
+        .link_name()?
+        .ok_or_else(|| GitError::UnsafeArchiveEntry("missing symlink target".to_string()))?
+        .into_owned();
+    validate_symlink_target(&path, &link_target)?;
+    symlink_paths.insert(path.clone());
+    planned_symlinks.push(PlannedSymlink {
+        path,
+        target: link_target,
+    });
+    Ok(())
+}
+
+fn create_planned_symlinks(
+    planned_symlinks: &[PlannedSymlink],
+    destination: &Path,
+) -> Result<(), GitError> {
+    for planned in planned_symlinks {
         let destination_path = destination.join(&planned.path);
         if fs::symlink_metadata(&destination_path).is_ok() {
             return Err(GitError::DuplicateArchiveEntry(
@@ -251,13 +312,37 @@ fn extract_archive(
         }
         symlink(&planned.target, &destination_path)?;
     }
+    Ok(())
+}
 
-    Ok(MaterializeOutcome {
-        files,
-        directories,
-        symlinks: planned_symlinks.len(),
-        total_bytes,
-    })
+fn write_regular_file<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    path: &Path,
+    destination_path: &Path,
+    size: u64,
+) -> Result<(), GitError> {
+    if let Some(parent) = destination_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination_path)?;
+    let mut limited = entry.by_ref().take(size.saturating_add(1));
+    let written = std::io::copy(&mut limited, &mut file)?;
+    if written != size {
+        return Err(GitError::UnsafeArchiveEntry(format!(
+            "truncated or oversized data for {}",
+            path.display()
+        )));
+    }
+    let mode = if entry.header().mode()? & 0o111 != 0 {
+        0o755
+    } else {
+        0o644
+    };
+    fs::set_permissions(destination_path, fs::Permissions::from_mode(mode))?;
+    Ok(())
 }
 
 fn validate_archive_path(path: &Path, max_depth: usize) -> Result<PathBuf, GitError> {

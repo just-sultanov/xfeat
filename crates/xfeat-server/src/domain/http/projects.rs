@@ -17,14 +17,15 @@ use xfeat_pg::TenantPrincipal;
 use xfeat_xtdb::{AuditEventInput, DomainEventInput, MAX_DAG_CAS_ATTEMPTS, dag_cas_backoff};
 
 use super::{
-    DomainMutationHttpOutcome, audit_ip_hmac, begin_tenant_pg_mutation,
-    execute_domain_mutation_http, execute_domain_mutation_http_attempt, find_record_organization,
-    finish_tenant_pg_mutation, load_context_snapshot, load_organization_snapshot, map_policy_error,
-    map_sql_error, map_xtdb_error, optional_uuid_literal, organization_sandbox_policy,
-    parse_bool_text, parse_json_body, parse_json_text, parse_optional_i64_text,
-    parse_optional_uuid_text, parse_sandbox_policy, parse_uuid_text, policy_floor,
-    resolve_single_organization, response_for_tenant_mutation, row_opt_text, row_text, sql_literal,
-    uuid_literal, validate_display_name, validate_slug, xtdb_client_for,
+    DomainMutationHttpOutcome, RecordTable, audit_ip_hmac, begin_tenant_pg_mutation,
+    execute_domain_mutation_http, execute_domain_mutation_http_attempt,
+    find_record_organization_in_table, finish_tenant_pg_mutation, load_context_snapshot,
+    load_organization_snapshot, map_policy_error, map_sql_error, map_xtdb_error,
+    optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
+    parse_json_text, parse_optional_i64_text, parse_optional_uuid_text, parse_sandbox_policy,
+    parse_uuid_text, policy_floor, resolve_single_organization, response_for_tenant_mutation,
+    row_opt_text, row_text, sql_literal, uuid_literal, validate_display_name, validate_slug,
+    xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::{AuthContext, list_user_organizations};
@@ -301,8 +302,13 @@ pub(super) async fn get_project(
     Path(project_id): Path<Uuid>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "projects", project_id).await?
+    let Some((organization_id, client)) = find_record_organization_in_table(
+        &service,
+        identity.user_id,
+        RecordTable::Projects,
+        project_id,
+    )
+    .await?
     else {
         return Err(AuthError::not_found("project not found"));
     };
@@ -338,8 +344,13 @@ pub(super) async fn update_project(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: UpdateProjectRequest = parse_json_body(&body)?;
-    let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "projects", project_id).await?
+    let Some((organization_id, client)) = find_record_organization_in_table(
+        &service,
+        identity.user_id,
+        RecordTable::Projects,
+        project_id,
+    )
+    .await?
     else {
         return Err(AuthError::not_found("project not found"));
     };
@@ -448,8 +459,13 @@ pub(super) async fn delete_project(
     Path(project_id): Path<Uuid>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
-    let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "projects", project_id).await?
+    let Some((organization_id, client)) = find_record_organization_in_table(
+        &service,
+        identity.user_id,
+        RecordTable::Projects,
+        project_id,
+    )
+    .await?
     else {
         return Err(AuthError::not_found("project not found"));
     };
@@ -507,8 +523,13 @@ pub(super) async fn get_project_effective_policy(
     Path(project_id): Path<Uuid>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "projects", project_id).await?
+    let Some((organization_id, client)) = find_record_organization_in_table(
+        &service,
+        identity.user_id,
+        RecordTable::Projects,
+        project_id,
+    )
+    .await?
     else {
         return Err(AuthError::not_found("project not found"));
     };
@@ -849,7 +870,8 @@ pub(super) async fn get_team(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "teams", team_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Teams, team_id)
+            .await?
     else {
         return Err(AuthError::not_found("team not found"));
     };
@@ -884,7 +906,8 @@ pub(super) async fn update_team(
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: UpdateTeamRequest = parse_json_body(&body)?;
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "teams", team_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Teams, team_id)
+            .await?
     else {
         return Err(AuthError::not_found("team not found"));
     };
@@ -1047,7 +1070,8 @@ pub(super) async fn list_team_members(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "teams", team_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Teams, team_id)
+            .await?
     else {
         return Err(AuthError::not_found("team not found"));
     };
@@ -1104,7 +1128,8 @@ pub(super) async fn add_team_member(
         ));
     }
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "teams", team_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Teams, team_id)
+            .await?
     else {
         return Err(AuthError::not_found("team not found"));
     };
@@ -1215,7 +1240,8 @@ pub(super) async fn remove_team_member(
         None => parse_json_body::<RemoveTeamMemberRequest>(&body)?.user_id,
     };
     let Some((organization_id, client)) =
-        find_record_organization(&service, identity.user_id, "teams", team_id).await?
+        find_record_organization_in_table(&service, identity.user_id, RecordTable::Teams, team_id)
+            .await?
     else {
         return Err(AuthError::not_found("team not found"));
     };
