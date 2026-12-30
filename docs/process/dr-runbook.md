@@ -34,7 +34,7 @@ The external Erasure Ledger and the WORM audit bucket are outside the restorable
 Do not open user traffic until every step below completes and verification passes.
 
 1. **Restore the data object store (SeaweedFS `xfeat-blobs` and `xfeat-xtdb`)** to `T_s3 >= T_xtdb`. Verify bucket object listings and object checksums.
-2. **Restore Kafka and XTDB `2.2.1`** from the backed-up log topics and `xfeat-xtdb` storage to `T_xtdb`. Verify `/healthz/ready` (paired with the `Node started` log line on the team Kafka/S3 profile; see [upstream-delta register](../reference/xtdb-upstream-deltas.md) D7), that the primary `xtdb` database and expected `organization_<uuid_with_underscores>` databases attach, and that queries return the expected snapshot. If the XTDB log and Arrow blocks disagree, reindex from the log before opening traffic; `XTDB_SKIP_DBS` is only a scoped recovery tool for a failed per-organization log (see the `XTDB_SKIP_DBS` procedure), not a general restore bypass.
+2. **Restore Kafka and XTDB `2.2.1`** from the backed-up log topics and `xfeat-xtdb` storage to `T_xtdb`. Verify `/healthz/ready` (paired with the `Node started` log line on the team Kafka/S3 profile; see [upstream-delta register](../reference/xtdb-upstream-deltas.md) D7), that the primary `xtdb` database and expected `organization_<uuid_with_underscores>` databases attach, and that queries return the expected snapshot. If the XTDB log and Arrow blocks disagree, reindex from the log before opening traffic; `XTDB_SKIP_DBS` is only a scoped recovery tool for a failed per-organization log (see [Failed per-organization log (`XTDB_SKIP_DBS`)](#failed-per-organization-log-xtdb_skip_dbs)), not a general restore bypass.
 3. **Restore PostgreSQL `19` by PITR** from the base backup and WAL archive to `T_pg >= T_xtdb` (`recovery_target_time`, `recovery_target_action = 'promote'`). Verify `pg_is_in_recovery() = false`, `organizations`, `secrets`, `budgets`, `subject_s3_keys`, projections and the PITR target probe row. Confirm the WAL archive used for recovery contains only WAL through the chosen target, not later erase transactions.
 4. **Read and replay the external Erasure Ledger** from the live independent WORM bucket before opening traffic:
    - List segment objects under `organizations/<organization_id>/erasure/segments/`; ignore the `.sig.json` sidecars in the event list and fetch each sidecar with its segment.
@@ -69,6 +69,21 @@ Use the signed `organization_purge` service principal through the reference Post
 - Restrict application credentials from `s3:PutObjectRetention`, `s3:PutObjectLegalHold`, `s3:DeleteObjectVersion`, `s3:BypassGovernanceRetention` and unrestricted overwrite; only the WORM administrator role may release legal hold or manage retention. Overwriting a key creates a new version rather than changing the old one; verification must read a pinned version and check the signed sidecar manifest against exact bytes.
 - Classify the ledger and WORM audit records as potentially pseudonymous personal data until privacy/legal review confirms lawful basis, retention, access control and subject-rights handling. Never label the ledger "0 PII".
 - The WORM bucket is not part of the data restore set; its availability is required before opening restored traffic.
+
+## Failed per-organization log (`XTDB_SKIP_DBS`)
+
+`XTDB_SKIP_DBS` is a scoped recovery tool for a failed per-organization log, not a general restore bypass. It is verified on the local-log secondary in `XF-4`; validation on the team Kafka/S3 profile is owned by `XF-9`/`XF-60`.
+
+1. Stop all XTDB nodes.
+2. Identify the failing database in the startup logs (startup fails with an invalid transaction log state, such as an empty log with an epoch/offset mismatch) and back up its storage if needed.
+3. Start all nodes with `XTDB_SKIP_DBS=<database_name>` (or `skipDbs` in node configuration). The database becomes dormant: its configuration stays in the primary block catalog, node health is unaffected, and other organizations stay readable and writable. A dormant database is excluded from connections and cross-database queries.
+4. Fix the underlying log (restore the local log directory or recreate the Kafka topic with its records), stop all nodes, remove `XTDB_SKIP_DBS`, and restart. The database resumes from its existing storage and log state.
+
+Limits:
+
+- Permanent removal via `DETACH DATABASE <name>` while the database is dormant is documented upstream but not exercised by `XF-4` and is `[REQUIRES VERIFICATION]`; `XF-43`/`XF-9` own the storage/erase decision.
+- An out-of-sync log with intact storage (epoch/offset mismatch or empty log) requires the epoch procedure instead of `XTDB_SKIP_DBS`.
+- `XTDB_SKIP_TXS` does not skip attach messages, so a failed `ATTACH` open is not covered by this procedure.
 
 ## Validation
 
