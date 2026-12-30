@@ -11,6 +11,7 @@ use std::fmt;
 use serde_json::json;
 use tokio_postgres::{Client, Row};
 use uuid::Uuid;
+use xfeat_xtdb::XtdbClient;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PauseOutcome {
@@ -144,7 +145,7 @@ fn i64_column(row: &Row, column: &str) -> Result<i64, ControlPlaneError> {
 }
 
 async fn lookup_tx_id(
-    xtdb: &Client,
+    xtdb: &XtdbClient,
     request_id: Uuid,
     committed_on_error: bool,
 ) -> Result<i64, ControlPlaneError> {
@@ -165,7 +166,7 @@ async fn lookup_tx_id(
 }
 
 async fn commit_xtdb(
-    xtdb: &Client,
+    xtdb: &XtdbClient,
     request_id: Uuid,
     batch_id: Uuid,
     body: &str,
@@ -202,7 +203,7 @@ pub struct PauseCommitted {
 /// `PauseRunForHuman`: one XTDB transaction with the journal lookup,
 /// approvals lost-wakeup check, fencing bump, snapshot pointer and events.
 pub async fn pause_run_for_human_xtdb(
-    xtdb: &Client,
+    xtdb: &XtdbClient,
     request: &PauseXtDbRequest,
 ) -> Result<PauseCommitted, ControlPlaneError> {
     let journal_id = format!("{}:{}", request.run_id, request.transition_id);
@@ -404,7 +405,7 @@ pub type ResumeCommitted = TransitionCommitted;
 /// and moves `waiting_human -> queued`, then materializes the queue wakeup in
 /// PostgreSQL with `resume_count + 1` and without incrementing `attempt`.
 pub async fn decide_approval_approve(
-    xtdb: &Client,
+    xtdb: &XtdbClient,
     pg: &Client,
     request: &ApprovalDecisionRequest,
 ) -> Result<ResumeCommitted, ControlPlaneError> {
@@ -583,7 +584,7 @@ pub struct ClaimedRun {
 }
 
 pub async fn claim_run(
-    xtdb: &Client,
+    xtdb: &XtdbClient,
     pg: &Client,
     request: &ClaimRunRequest,
 ) -> Result<ClaimedRun, ControlPlaneError> {
@@ -708,7 +709,7 @@ pub struct RunContext {
 }
 
 pub async fn prepare_run_context(
-    xtdb: &Client,
+    xtdb: &XtdbClient,
     pg: &Client,
     organization_id: Uuid,
     run_id: Uuid,
@@ -964,7 +965,7 @@ pub struct ProjectorPauseResult {
 /// fast-path PostgreSQL pin/queue update failed: pin the snapshot from the
 /// authoritative `runs` row and idempotently release the old lease.
 pub async fn projector_apply_pause_fallback(
-    xtdb: &Client,
+    xtdb: &XtdbClient,
     pg: &Client,
     request: &ProjectorPauseApplyRequest,
 ) -> Result<ProjectorPauseResult, ControlPlaneError> {
@@ -1049,7 +1050,7 @@ pub async fn projector_apply_pause_fallback(
 /// `runs.fencing_token` is authoritative and an active PG `run_leases` row for
 /// this node/run exists.
 pub async fn verify_active_worker_lease(
-    xtdb: &Client,
+    xtdb: &XtdbClient,
     pg: &Client,
     organization_id: Uuid,
     run_id: Uuid,
@@ -1085,4 +1086,53 @@ pub async fn verify_active_worker_lease(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xfeat_xtdb::XtdbError;
+
+    #[tokio::test]
+    async fn worker_xtdb_client_rejects_cross_database_and_attach_statements()
+    -> Result<(), XtdbError> {
+        let mut config = tokio_postgres::Config::new();
+        config.host("127.0.0.1").port(1).user("xtdb");
+        let database = "organization_0193f1a0_0000_7000_8000_000000000001";
+        let xtdb = XtdbClient::new(config, database, 1)?;
+
+        for sql in [
+            "SELECT * FROM organization_0193f1a0_0000_7000_8000_000000000002.runs",
+            "SELECT * FROM xtdb.txs",
+        ] {
+            let result = xtdb.query(sql, &[]).await;
+            assert!(
+                matches!(result, Err(XtdbError::SqlValidation { .. })),
+                "expected validation rejection for: {sql}"
+            );
+        }
+
+        for sql in [
+            "ATTACH DATABASE organization_0193f1a0_0000_7000_8000_000000000002",
+            "DETACH DATABASE organization_0193f1a0_0000_7000_8000_000000000001",
+        ] {
+            let result = xtdb.batch_execute(sql).await;
+            assert!(
+                matches!(result, Err(XtdbError::SqlValidation { .. })),
+                "expected validation rejection for: {sql}"
+            );
+        }
+
+        let result = xtdb
+            .query(
+                "SELECT CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token FROM runs WHERE _id = UUID '0193f1a0-0000-7000-8000-000000000001'",
+                &[],
+            )
+            .await;
+        assert!(
+            !matches!(result, Err(XtdbError::SqlValidation { .. })),
+            "control-plane SQL must pass validation"
+        );
+        Ok(())
+    }
 }

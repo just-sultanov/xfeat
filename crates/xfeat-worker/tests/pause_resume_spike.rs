@@ -20,7 +20,7 @@ use xfeat_worker::pause::{
     NoopObserver, PauseCoordinator, PauseObserver, PauseRequest, PauseStep, PauseStepDetails,
     RestoreRequest, ResumeReport, SandboxError, SandboxSession, WORKSPACE_SNAPSHOT_ENTITY_TYPE,
 };
-use xfeat_xtdb::{LocalConfig, SecondaryDatabaseConfig, organization_database_name};
+use xfeat_xtdb::{LocalConfig, SecondaryDatabaseConfig, XtdbClient, organization_database_name};
 
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -81,7 +81,7 @@ async fn pg_connect() -> Result<Client, TestError> {
     Ok(client)
 }
 
-async fn xtdb_connect(database: &str) -> Result<Client, TestError> {
+async fn xtdb_admin_connect(database: &str) -> Result<Client, TestError> {
     let mut config = tokio_postgres::Config::new();
     config
         .host("127.0.0.1")
@@ -94,6 +94,17 @@ async fn xtdb_connect(database: &str) -> Result<Client, TestError> {
         let _ = connection.await;
     });
     Ok(client)
+}
+
+async fn xtdb_client(database: &str) -> Result<XtdbClient, TestError> {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host("127.0.0.1")
+        .port(env_u16("XFEAT_XF8_XTDB_PORT", 35436))
+        .user("xtdb")
+        .dbname(database)
+        .application_name("xfeat-worker-xf8-spike");
+    Ok(XtdbClient::new(config, database, 4)?)
 }
 
 fn data_s3() -> Result<S3Client, TestError> {
@@ -109,7 +120,7 @@ fn data_s3() -> Result<S3Client, TestError> {
 
 struct TestContext {
     pg: Client,
-    xtdb: Client,
+    xtdb: XtdbClient,
     organization_id: Uuid,
     organization_member_id: Uuid,
     project_id: Uuid,
@@ -211,7 +222,7 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
     seed_node(&pg, organization_id, node_b, "xf8-node-b").await?;
 
     let database_name = organization_database_name(organization_id);
-    let admin = xtdb_connect("xtdb").await?;
+    let admin = xtdb_admin_connect("xtdb").await?;
     let secondary = SecondaryDatabaseConfig::Local(LocalConfig {
         log_path: format!("/var/lib/xtdb/{database_name}/log"),
         storage_path: format!("/var/lib/xtdb/{database_name}/storage"),
@@ -219,7 +230,7 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
     admin
         .batch_execute(&secondary.attach_database_sql(&database_name))
         .await?;
-    let xtdb = xtdb_connect(&database_name).await?;
+    let xtdb = xtdb_client(&database_name).await?;
     xtdb.batch_execute(
         "CREATE TABLE tasks (_id, organization_id, project_id, title, status); \
          CREATE TABLE runs (_id, organization_id, project_id, task_id, agent_id, \
@@ -410,7 +421,7 @@ impl SandboxSession for StaticSandbox {
     }
 }
 
-async fn xtdb_run_state(xtdb: &Client, run_id: Uuid) -> Result<(String, i64), TestError> {
+async fn xtdb_run_state(xtdb: &XtdbClient, run_id: Uuid) -> Result<(String, i64), TestError> {
     let sql = format!(
         "SELECT CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token \
          FROM runs WHERE _id = UUID '{run_id}'"
@@ -476,17 +487,20 @@ async fn pg_snapshot_references(
     Ok(references)
 }
 
-async fn xtdb_transition_count(xtdb: &Client, run_id: Uuid) -> Result<i64, TestError> {
+async fn xtdb_transition_count(xtdb: &XtdbClient, run_id: Uuid) -> Result<i64, TestError> {
     let sql = format!(
         "SELECT count(*)::BIGINT AS transitions FROM run_transitions WHERE run_id = UUID '{run_id}'"
     );
-    let row = xtdb.query_one(&sql, &[]).await?;
+    let rows = xtdb.query(&sql, &[]).await?;
+    let row = rows
+        .first()
+        .ok_or_else(|| test_error("run_transitions count row is missing"))?;
     Ok(row.try_get("transitions")?)
 }
 
 struct MainPauseObserver<'a> {
     pg: &'a Client,
-    xtdb: &'a Client,
+    xtdb: &'a XtdbClient,
     run_id: Uuid,
     organization_id: Uuid,
     log: Arc<Mutex<Vec<String>>>,

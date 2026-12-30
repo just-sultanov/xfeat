@@ -17,7 +17,7 @@ tokio-postgres.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 xfeat-runtime.workspace = true
 xfeat-store.workspace = true
+xfeat-xtdb.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-xfeat-xtdb.workspace = true

@@ -11,6 +11,7 @@ use xfeat_runtime::{
     SessionSnapshot, SnapshotError, SnapshotLimits, pack_snapshot, unpack_snapshot,
 };
 use xfeat_store::{S3Client, S3Error, decrypt_blob, encrypt_blob, unwrap_subject_dek};
+use xfeat_xtdb::XtdbClient;
 
 use crate::control_plane::{
     self, ControlPlaneError, PauseCommitted, PauseOutcome, PauseXtDbRequest, SnapshotPointer,
@@ -222,12 +223,12 @@ pub struct PauseResult {
 pub struct PauseCoordinator<'a> {
     pub s3: &'a S3Client,
     pub pg: &'a Client,
-    pub xtdb: &'a Client,
+    pub xtdb: &'a XtdbClient,
     pub kek: &'a [u8; 32],
 }
 
 impl<'a> PauseCoordinator<'a> {
-    pub fn new(s3: &'a S3Client, pg: &'a Client, xtdb: &'a Client, kek: &'a [u8; 32]) -> Self {
+    pub fn new(s3: &'a S3Client, pg: &'a Client, xtdb: &'a XtdbClient, kek: &'a [u8; 32]) -> Self {
         Self { s3, pg, xtdb, kek }
     }
 
