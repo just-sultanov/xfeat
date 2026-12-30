@@ -20,7 +20,10 @@ use xfeat_worker::pause::{
     NoopObserver, PauseCoordinator, PauseObserver, PauseRequest, PauseStep, PauseStepDetails,
     RestoreRequest, ResumeReport, SandboxError, SandboxSession, WORKSPACE_SNAPSHOT_ENTITY_TYPE,
 };
-use xfeat_xtdb::{LocalConfig, SecondaryDatabaseConfig, XtdbClient, organization_database_name};
+use xfeat_xtdb::{
+    LocalConfig, SecondaryDatabaseConfig, XtdbClient, organization_database_name,
+    organization_local_log_path, organization_local_storage_path,
+};
 
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -224,8 +227,8 @@ async fn setup_context(approval_status: &str) -> Result<TestContext, TestError> 
     let database_name = organization_database_name(organization_id);
     let admin = xtdb_admin_connect("xtdb").await?;
     let secondary = SecondaryDatabaseConfig::Local(LocalConfig {
-        log_path: format!("/var/lib/xtdb/{database_name}/log"),
-        storage_path: format!("/var/lib/xtdb/{database_name}/storage"),
+        log_path: organization_local_log_path("/var/lib/xtdb", organization_id),
+        storage_path: organization_local_storage_path("/var/lib/xtdb", organization_id),
     });
     admin
         .batch_execute(&secondary.attach_database_sql(&database_name))
