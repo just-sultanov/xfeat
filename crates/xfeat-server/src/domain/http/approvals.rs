@@ -143,19 +143,13 @@ pub async fn list_approvals(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, 200);
-    let organizations: Vec<OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_organization_uuid(uuid)?]
-    } else {
-        crate::auth_context::list_user_organizations(
-            &service.pools,
-            &service.signer,
-            identity.user_id,
-        )
-        .await?
-        .into_iter()
-        .map(|entry| entry.organization_id)
-        .collect()
-    };
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let mut items = Vec::new();
     for organization_id in organizations {
         let Ok(ctx) = load_context_snapshot(&service, identity.user_id, organization_id).await

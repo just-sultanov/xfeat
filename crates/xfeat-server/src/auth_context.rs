@@ -431,6 +431,65 @@ pub async fn list_user_organizations(
     Ok(entries)
 }
 
+pub(crate) fn parse_organization_id(uuid: Uuid) -> Result<OrganizationId, AuthError> {
+    OrganizationId::from_uuid(uuid)
+        .map_err(|error| AuthError::validation(format!("invalid organization_id: {error}")))
+}
+
+fn select_single_organization(
+    organizations: &[UserOrganizationEntry],
+) -> Result<OrganizationId, AuthError> {
+    match organizations {
+        [only] => Ok(only.organization_id),
+        [] => Err(AuthError::forbidden(
+            "NOT_ORGANIZATION_MEMBER",
+            "the authenticated user has no organization memberships",
+        )),
+        _ => Err(AuthError::validation(
+            "organization_id is required when the user belongs to multiple organizations",
+        )),
+    }
+}
+
+fn select_scoped_organization_ids(organizations: &[UserOrganizationEntry]) -> Vec<OrganizationId> {
+    organizations
+        .iter()
+        .map(|entry| entry.organization_id)
+        .collect()
+}
+
+/// Resolves the single organization scope for a request: validates an explicit
+/// `organization_id` or falls back to the authenticated user's sole membership.
+/// Zero or multiple memberships without an explicit organization fail closed.
+pub async fn resolve_single_organization(
+    pools: &PgPools,
+    signer: &TenantSigner,
+    user_id: UserId,
+    requested: Option<Uuid>,
+) -> Result<OrganizationId, AuthError> {
+    if let Some(uuid) = requested {
+        return parse_organization_id(uuid);
+    }
+    let organizations = list_user_organizations(pools, signer, user_id).await?;
+    select_single_organization(&organizations)
+}
+
+/// Resolves the organization scopes for a list request: an explicit
+/// `organization_id` yields exactly that scope, otherwise every organization
+/// the authenticated user belongs to in `list_user_organizations` order.
+pub async fn scoped_organization_ids(
+    pools: &PgPools,
+    signer: &TenantSigner,
+    user_id: UserId,
+    requested: Option<Uuid>,
+) -> Result<Vec<OrganizationId>, AuthError> {
+    if let Some(uuid) = requested {
+        return Ok(vec![parse_organization_id(uuid)?]);
+    }
+    let organizations = list_user_organizations(pools, signer, user_id).await?;
+    Ok(select_scoped_organization_ids(&organizations))
+}
+
 /// Resolves the organization and active role for a project path
 /// (`/v1/projects/{project_id}/...`) without a global tenant lookup: iterate
 /// the user's organizations under signed tenant contexts and rely on RLS.
@@ -779,6 +838,122 @@ mod tests {
             "the authenticated user has no access to this project",
         );
 
+        Ok(())
+    }
+
+    fn organization_uuid(value: &str) -> Result<Uuid, AuthError> {
+        Uuid::parse_str(value).map_err(|error| AuthError::internal(error.to_string()))
+    }
+
+    fn entry(
+        organization_uuid_text: &str,
+        role: OrganizationRole,
+    ) -> Result<UserOrganizationEntry, AuthError> {
+        Ok(UserOrganizationEntry {
+            organization_id: OrganizationId::from_uuid(organization_uuid(organization_uuid_text)?)
+                .map_err(|error| AuthError::internal(error.to_string()))?,
+            role,
+        })
+    }
+
+    #[test]
+    fn parse_organization_id_rejects_non_v7_uuid() {
+        let Err(core_error) = OrganizationId::from_uuid(Uuid::nil()) else {
+            panic!("UUID nil must not be a valid organization id");
+        };
+        let Err(error) = parse_organization_id(Uuid::nil()) else {
+            panic!("parse_organization_id must reject a non-UUIDv7 value");
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "VALIDATION_FAILED");
+        assert_eq!(
+            error.message(),
+            format!("invalid organization_id: {core_error}")
+        );
+    }
+
+    #[test]
+    fn parse_organization_id_accepts_uuid_v7() -> Result<(), AuthError> {
+        let uuid = organization_uuid("01900000-0000-7000-8000-000000000002")?;
+        let expected = OrganizationId::from_uuid(uuid)
+            .map_err(|error| AuthError::internal(error.to_string()))?;
+        assert_eq!(parse_organization_id(uuid)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn select_single_organization_fails_closed_without_memberships() {
+        let result = select_single_organization(&[]);
+        let Err(error) = result else {
+            panic!("zero memberships must be rejected");
+        };
+        assert_eq!(error.status(), 403);
+        assert_eq!(error.code(), "NOT_ORGANIZATION_MEMBER");
+        assert_eq!(
+            error.message(),
+            "the authenticated user has no organization memberships"
+        );
+    }
+
+    #[test]
+    fn select_single_organization_uses_sole_membership() -> Result<(), AuthError> {
+        let only = entry(
+            "01900000-0000-7000-8000-000000000010",
+            OrganizationRole::OrganizationMember,
+        )?;
+        assert_eq!(
+            select_single_organization(std::slice::from_ref(&only))?,
+            only.organization_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn select_single_organization_requires_explicit_id_with_multiple_memberships()
+    -> Result<(), AuthError> {
+        let organizations = [
+            entry(
+                "01900000-0000-7000-8000-000000000010",
+                OrganizationRole::OrganizationMember,
+            )?,
+            entry(
+                "01900000-0000-7000-8000-000000000011",
+                OrganizationRole::OrganizationAdmin,
+            )?,
+        ];
+        let Err(error) = select_single_organization(&organizations) else {
+            panic!("multiple memberships without an explicit organization must be rejected");
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "VALIDATION_FAILED");
+        assert_eq!(
+            error.message(),
+            "organization_id is required when the user belongs to multiple organizations"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn select_scoped_organization_ids_preserves_order() -> Result<(), AuthError> {
+        let organizations = [
+            entry(
+                "01900000-0000-7000-8000-000000000011",
+                OrganizationRole::OrganizationAdmin,
+            )?,
+            entry(
+                "01900000-0000-7000-8000-000000000010",
+                OrganizationRole::OrganizationMember,
+            )?,
+        ];
+        let scoped = select_scoped_organization_ids(&organizations);
+        assert_eq!(
+            scoped,
+            vec![
+                organizations[0].organization_id,
+                organizations[1].organization_id
+            ]
+        );
+        assert!(select_scoped_organization_ids(&[]).is_empty());
         Ok(())
     }
 

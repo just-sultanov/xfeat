@@ -33,7 +33,7 @@ use super::{
     sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
-use crate::auth_context::{AuthContext, list_user_organizations};
+use crate::auth_context::AuthContext;
 use crate::domain::http::projects::{is_team_lead, team_exists};
 use crate::iam::IamService;
 use crate::idempotency::{build_domain_idempotency_request, validate_idempotency_key};
@@ -415,15 +415,13 @@ pub(super) async fn list_agents(
     Query(query): Query<AgentsQuery>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organizations: Vec<xfeat_core::OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_organization_uuid(uuid)?]
-    } else {
-        list_user_organizations(&service.pools, &service.signer, identity.user_id)
-            .await?
-            .into_iter()
-            .map(|entry| entry.organization_id)
-            .collect()
-    };
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let explicit_organization = query.organization_id.is_some();
     let mut items = Vec::new();
     for organization_id in organizations {
@@ -1086,15 +1084,13 @@ pub(super) async fn list_tasks(
         }
         return Ok((StatusCode::OK, Json(TaskListResponse { items })).into_response());
     }
-    let organizations: Vec<xfeat_core::OrganizationId> = if let Some(uuid) = query.organization_id {
-        vec![super::parse_organization_uuid(uuid)?]
-    } else {
-        list_user_organizations(&service.pools, &service.signer, identity.user_id)
-            .await?
-            .into_iter()
-            .map(|entry| entry.organization_id)
-            .collect()
-    };
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let explicit_organization = query.organization_id.is_some();
     for organization_id in organizations {
         let ctx = match load_context_snapshot(&service, identity.user_id, organization_id).await {

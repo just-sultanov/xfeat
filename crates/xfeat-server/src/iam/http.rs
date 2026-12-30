@@ -30,6 +30,7 @@ use xfeat_proto::{
 use super::IamService;
 use crate::auth::crypto::{random_bytes, random_hex_token, sha256_hex};
 use crate::auth::{AuthError, AuthService, auth_router};
+pub(crate) use crate::auth_context::parse_organization_id;
 use crate::auth_context::{
     AuthContext, OrganizationRole, ProjectRole, list_user_organizations,
     resolve_project_organization, resolve_run_organization,
@@ -152,11 +153,6 @@ pub(crate) fn reply_response(outcome: IdempotentOutcome) -> Response {
 pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
     serde_json::from_slice(bytes.as_ref())
         .map_err(|error| AuthError::validation(format!("invalid JSON request body: {error}")))
-}
-
-pub(crate) fn parse_organization_id(uuid: Uuid) -> Result<OrganizationId, AuthError> {
-    OrganizationId::from_uuid(uuid)
-        .map_err(|error| AuthError::validation(format!("invalid organization_id: {error}")))
 }
 
 pub(crate) fn map_db_error(error: sqlx::Error) -> AuthError {
@@ -1142,35 +1138,19 @@ struct UpdateProfileRequest {
     email: Option<String>,
 }
 
-async fn resolve_profile_organization(
-    service: &IamService,
-    user_id: UserId,
-    requested: Option<Uuid>,
-) -> Result<OrganizationId, AuthError> {
-    if let Some(uuid) = requested {
-        return parse_organization_id(uuid);
-    }
-    let organizations = list_user_organizations(&service.pools, &service.signer, user_id).await?;
-    match organizations.as_slice() {
-        [only] => Ok(only.organization_id),
-        [] => Err(AuthError::forbidden(
-            "NOT_ORGANIZATION_MEMBER",
-            "the authenticated user has no organization memberships",
-        )),
-        _ => Err(AuthError::validation(
-            "organization_id is required when the user belongs to multiple organizations",
-        )),
-    }
-}
-
 async fn get_my_profile(
     State(service): State<IamService>,
     headers: HeaderMap,
     Query(query): Query<ProfileQuery>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organization_id =
-        resolve_profile_organization(&service, identity.user_id, query.organization_id).await?;
+    let organization_id = crate::auth_context::resolve_single_organization(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let mut tx = service
         .pools
         .begin_tenant_tx(
@@ -1213,8 +1193,9 @@ async fn update_my_profile(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: UpdateProfileRequest = parse_json(&body)?;
-    let organization_id = resolve_profile_organization(
-        &service,
+    let organization_id = crate::auth_context::resolve_single_organization(
+        &service.pools,
+        &service.signer,
         identity.user_id,
         query.organization_id.or(request.organization_id),
     )
@@ -1510,16 +1491,13 @@ async fn list_agent_grants(
     Query(query): Query<AgentGrantQuery>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organizations: Vec<OrganizationId> = if let Some(organization_uuid) = query.organization_id
-    {
-        vec![parse_organization_id(organization_uuid)?]
-    } else {
-        list_user_organizations(&service.pools, &service.signer, identity.user_id)
-            .await?
-            .into_iter()
-            .map(|entry| entry.organization_id)
-            .collect()
-    };
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let mut items = Vec::new();
     for organization_id in organizations {
         let mut tx = service

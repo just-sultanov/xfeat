@@ -311,20 +311,13 @@ pub(super) async fn resolve_single_organization(
     user_id: UserId,
     requested: Option<Uuid>,
 ) -> Result<OrganizationId, AuthError> {
-    if let Some(uuid) = requested {
-        return parse_organization_uuid(uuid);
-    }
-    let organizations = list_user_organizations(&service.pools, &service.signer, user_id).await?;
-    match organizations.as_slice() {
-        [only] => Ok(only.organization_id),
-        [] => Err(AuthError::forbidden(
-            "NOT_ORGANIZATION_MEMBER",
-            "the authenticated user has no organization memberships",
-        )),
-        _ => Err(AuthError::validation(
-            "organization_id is required when the user belongs to multiple organizations",
-        )),
-    }
+    crate::auth_context::resolve_single_organization(
+        &service.pools,
+        &service.signer,
+        user_id,
+        requested,
+    )
+    .await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

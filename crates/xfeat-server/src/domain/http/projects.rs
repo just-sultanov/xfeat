@@ -28,7 +28,7 @@ use super::{
     xtdb_client_for,
 };
 use crate::auth::AuthError;
-use crate::auth_context::{AuthContext, list_user_organizations};
+use crate::auth_context::AuthContext;
 use crate::iam::IamService;
 use crate::iam::http::{MutationStart, load_context};
 use crate::idempotency::HttpReply;
@@ -334,32 +334,19 @@ pub(super) struct OrganizationQuery {
     organization_id: Option<Uuid>,
 }
 
-async fn scoped_organizations(
-    service: &IamService,
-    user_id: UserId,
-    requested: Option<Uuid>,
-) -> Result<Vec<OrganizationId>, AuthError> {
-    if let Some(uuid) = requested {
-        Ok(vec![super::parse_organization_uuid(uuid)?])
-    } else {
-        Ok(
-            list_user_organizations(&service.pools, &service.signer, user_id)
-                .await?
-                .into_iter()
-                .map(|entry| entry.organization_id)
-                .collect(),
-        )
-    }
-}
-
 pub(super) async fn list_projects(
     State(service): State<IamService>,
     headers: HeaderMap,
     Query(query): Query<OrganizationQuery>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organizations =
-        scoped_organizations(&service, identity.user_id, query.organization_id).await?;
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let mut items = Vec::new();
     let explicit_organization = query.organization_id.is_some();
     for organization_id in organizations {
@@ -903,8 +890,13 @@ pub(super) async fn list_teams(
     Query(query): Query<OrganizationQuery>,
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_any(&headers).await?;
-    let organizations =
-        scoped_organizations(&service, identity.user_id, query.organization_id).await?;
+    let organizations = crate::auth_context::scoped_organization_ids(
+        &service.pools,
+        &service.signer,
+        identity.user_id,
+        query.organization_id,
+    )
+    .await?;
     let explicit_organization = query.organization_id.is_some();
     let mut items = Vec::new();
     for organization_id in organizations {
