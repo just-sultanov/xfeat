@@ -30,12 +30,7 @@ impl PauseOutcome {
     }
 
     pub fn from_wire(value: &str) -> Option<Self> {
-        match value {
-            "waiting_human" => Some(Self::WaitingHuman),
-            "queued" => Some(Self::QueuedLostWakeup),
-            "failed" => Some(Self::Failed),
-            _ => None,
-        }
+        pause_outcome_from_run_status(value)
     }
 
     pub fn queue_status(self) -> &'static str {
@@ -60,6 +55,15 @@ impl PauseOutcome {
             Self::QueuedLostWakeup => "run.resume_lost_wakeup",
             Self::Failed => "run.pause_failed",
         }
+    }
+}
+
+fn pause_outcome_from_run_status(status: &str) -> Option<PauseOutcome> {
+    match status {
+        "waiting_human" => Some(PauseOutcome::WaitingHuman),
+        "queued" => Some(PauseOutcome::QueuedLostWakeup),
+        "failed" => Some(PauseOutcome::Failed),
+        _ => None,
     }
 }
 
@@ -142,6 +146,104 @@ fn string_column(row: &Row, column: &str) -> Result<String, ControlPlaneError> {
 fn i64_column(row: &Row, column: &str) -> Result<i64, ControlPlaneError> {
     row.try_get::<_, i64>(column)
         .map_err(|error| xtdb_error(false, format!("column {column}: {error}")))
+}
+
+fn optional_string_column(row: &Row, column: &str) -> Result<Option<String>, ControlPlaneError> {
+    row.try_get::<_, Option<String>>(column)
+        .map_err(|error| xtdb_error(false, format!("column {column}: {error}")))
+}
+
+fn optional_i64_column(row: &Row, column: &str) -> Result<Option<i64>, ControlPlaneError> {
+    row.try_get::<_, Option<i64>>(column)
+        .map_err(|error| xtdb_error(false, format!("column {column}: {error}")))
+}
+
+fn count_to_u64(value: i64, column: &str) -> Result<u64, ControlPlaneError> {
+    u64::try_from(value).map_err(|_| {
+        ControlPlaneError::InvalidState(format!("column {column} is negative: {value}"))
+    })
+}
+
+struct DomainEventRecord<'a> {
+    event_id: Uuid,
+    organization_id: Uuid,
+    entity_type: &'a str,
+    entity_id: Uuid,
+    event_type: &'a str,
+    actor_id: Uuid,
+    payload: &'a str,
+    batch_id: Uuid,
+}
+
+impl DomainEventRecord<'_> {
+    fn sql(&self) -> String {
+        format!(
+            "{{ _id: {}, organization_id: {}, entity_type: '{}', entity_id: {}, event_type: '{}', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}",
+            uuid_literal(self.event_id),
+            uuid_literal(self.organization_id),
+            self.entity_type,
+            uuid_literal(self.entity_id),
+            self.event_type,
+            uuid_literal(self.actor_id),
+            sql_literal(self.payload),
+            uuid_literal(self.batch_id)
+        )
+    }
+}
+
+fn audit_event_record(
+    audit_id: Uuid,
+    organization_id: Uuid,
+    actor_id: Uuid,
+    action: &str,
+    resource_type: &str,
+    resource_id: Uuid,
+    metadata_json: &str,
+) -> String {
+    format!(
+        "{{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: '{}', resource_type: '{}', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }}",
+        uuid_literal(audit_id),
+        uuid_literal(organization_id),
+        uuid_literal(actor_id),
+        action,
+        resource_type,
+        uuid_literal(resource_id),
+        sql_literal(metadata_json)
+    )
+}
+
+async fn fetch_run_row(
+    xtdb: &XtdbClient,
+    run_id: Uuid,
+    select_columns: &str,
+) -> Result<Row, ControlPlaneError> {
+    let run_sql = format!(
+        "SELECT {select_columns} FROM runs WHERE _id = {}",
+        uuid_literal(run_id)
+    );
+    let run_rows = xtdb
+        .query(&run_sql, &[])
+        .await
+        .map_err(|error| xtdb_error(false, error))?;
+    run_rows
+        .into_iter()
+        .next()
+        .ok_or_else(|| ControlPlaneError::NotFound(format!("runs {run_id}")))
+}
+
+async fn run_status_and_token(
+    xtdb: &XtdbClient,
+    run_id: Uuid,
+) -> Result<(String, i64), ControlPlaneError> {
+    let run_row = fetch_run_row(
+        xtdb,
+        run_id,
+        "CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token",
+    )
+    .await?;
+    let status = string_column(&run_row, "status")?;
+    let current_token = i64_column(&run_row, "fencing_token")?;
+    Ok((status, current_token))
 }
 
 async fn lookup_tx_id(
@@ -237,19 +339,7 @@ pub async fn pause_run_for_human_xtdb(
         });
     }
 
-    let run_sql = format!(
-        "SELECT CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token FROM runs WHERE _id = {}",
-        uuid_literal(request.run_id)
-    );
-    let run_rows = xtdb
-        .query(&run_sql, &[])
-        .await
-        .map_err(|error| xtdb_error(false, error))?;
-    let run_row = run_rows
-        .first()
-        .ok_or_else(|| ControlPlaneError::NotFound(format!("runs {}", request.run_id)))?;
-    let status = string_column(run_row, "status")?;
-    let current_token = i64_column(run_row, "fencing_token")?;
+    let (status, current_token) = run_status_and_token(xtdb, request.run_id).await?;
     if status != "running" {
         return Err(ControlPlaneError::InvalidState(format!(
             "run status is {status}, expected running"
@@ -356,23 +446,30 @@ pub async fn pause_run_for_human_xtdb(
         sql_literal(&response)
     ));
     body.push_str(&format!(
-        "INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: '{}', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}; ",
-        uuid_literal(event_id),
-        uuid_literal(request.organization_id),
-        uuid_literal(request.run_id),
-        outcome.domain_event_type(),
-        uuid_literal(request.actor_organization_member_id),
-        sql_literal(&payload),
-        uuid_literal(batch_id)
+        "INSERT INTO domain_events RECORDS {}; ",
+        DomainEventRecord {
+            event_id,
+            organization_id: request.organization_id,
+            entity_type: "run",
+            entity_id: request.run_id,
+            event_type: outcome.domain_event_type(),
+            actor_id: request.actor_organization_member_id,
+            payload: &payload,
+            batch_id,
+        }
+        .sql()
     ));
     body.push_str(&format!(
-        "INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: '{}', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }};",
-        uuid_literal(audit_id),
-        uuid_literal(request.organization_id),
-        uuid_literal(request.actor_organization_member_id),
-        outcome.audit_action(),
-        uuid_literal(request.run_id),
-        sql_literal(&payload)
+        "INSERT INTO audit_events RECORDS {};",
+        audit_event_record(
+            audit_id,
+            request.organization_id,
+            request.actor_organization_member_id,
+            outcome.audit_action(),
+            "run",
+            request.run_id,
+            &payload,
+        )
     ));
     let tx_id = commit_xtdb(xtdb, request_id, batch_id, &body).await?;
     Ok(PauseCommitted {
@@ -409,19 +506,7 @@ pub async fn decide_approval_approve(
     pg: &Client,
     request: &ApprovalDecisionRequest,
 ) -> Result<ResumeCommitted, ControlPlaneError> {
-    let run_sql = format!(
-        "SELECT CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token FROM runs WHERE _id = {}",
-        uuid_literal(request.run_id)
-    );
-    let run_rows = xtdb
-        .query(&run_sql, &[])
-        .await
-        .map_err(|error| xtdb_error(false, error))?;
-    let run_row = run_rows
-        .first()
-        .ok_or_else(|| ControlPlaneError::NotFound(format!("runs {}", request.run_id)))?;
-    let status = string_column(run_row, "status")?;
-    let current_token = i64_column(run_row, "fencing_token")?;
+    let (status, current_token) = run_status_and_token(xtdb, request.run_id).await?;
     if status != "waiting_human" {
         return Err(ControlPlaneError::InvalidState(format!(
             "run status is {status}, expected waiting_human"
@@ -478,6 +563,52 @@ pub async fn decide_approval_approve(
     let approval_audit_id = Uuid::now_v7();
     let run_audit_id = Uuid::now_v7();
 
+    let domain_records = format!(
+        "{}, {}",
+        DomainEventRecord {
+            event_id: approval_event_id,
+            organization_id: request.organization_id,
+            entity_type: "approval",
+            entity_id: request.approval_id,
+            event_type: "approval.approved",
+            actor_id: request.actor_organization_member_id,
+            payload: &payload,
+            batch_id,
+        }
+        .sql(),
+        DomainEventRecord {
+            event_id: run_event_id,
+            organization_id: request.organization_id,
+            entity_type: "run",
+            entity_id: request.run_id,
+            event_type: "run.resumed",
+            actor_id: request.actor_organization_member_id,
+            payload: &payload,
+            batch_id,
+        }
+        .sql()
+    );
+    let audit_records = format!(
+        "{}, {}",
+        audit_event_record(
+            approval_audit_id,
+            request.organization_id,
+            request.actor_organization_member_id,
+            "approval.decide",
+            "approval",
+            request.approval_id,
+            &payload,
+        ),
+        audit_event_record(
+            run_audit_id,
+            request.organization_id,
+            request.actor_organization_member_id,
+            "run.resume",
+            "run",
+            request.run_id,
+            &payload,
+        )
+    );
     let body = format!(
         "ASSERT EXISTS (SELECT 1 FROM approvals WHERE _id = {} AND run_id = {} AND status = 'pending'), 'approval not pending'; \
          ASSERT NOT EXISTS (SELECT 1 FROM approvals WHERE run_id = {} AND status = 'pending' AND _id <> {}), 'other pending approvals remain'; \
@@ -485,8 +616,8 @@ pub async fn decide_approval_approve(
          UPDATE approvals SET status = 'approved', decided_by_organization_member_id = {} WHERE _id = {}; \
          UPDATE runs SET status = 'queued', fencing_token = {}::BIGINT WHERE _id = {}; \
          INSERT INTO run_transitions RECORDS {{ _id: {}, organization_id: {}, run_id: {}, transition_id: {}, from_status: 'waiting_human', to_status: 'queued', resulting_fencing_token: {}::BIGINT, response: {} }}; \
-         INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'approval', entity_id: {}, event_type: 'approval.approved', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}, {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: 'run.resumed', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}; \
-         INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'approval.decide', resource_type: 'approval', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }}, {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.resume', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }};",
+         INSERT INTO domain_events RECORDS {domain_records}; \
+         INSERT INTO audit_events RECORDS {audit_records};",
         uuid_literal(request.approval_id),
         uuid_literal(request.run_id),
         uuid_literal(request.run_id),
@@ -503,28 +634,6 @@ pub async fn decide_approval_approve(
         uuid_literal(request.transition_id),
         new_token,
         sql_literal(&response),
-        uuid_literal(approval_event_id),
-        uuid_literal(request.organization_id),
-        uuid_literal(request.approval_id),
-        uuid_literal(request.actor_organization_member_id),
-        sql_literal(&payload),
-        uuid_literal(batch_id),
-        uuid_literal(run_event_id),
-        uuid_literal(request.organization_id),
-        uuid_literal(request.run_id),
-        uuid_literal(request.actor_organization_member_id),
-        sql_literal(&payload),
-        uuid_literal(batch_id),
-        uuid_literal(approval_audit_id),
-        uuid_literal(request.organization_id),
-        uuid_literal(request.actor_organization_member_id),
-        uuid_literal(request.approval_id),
-        sql_literal(&payload),
-        uuid_literal(run_audit_id),
-        uuid_literal(request.organization_id),
-        uuid_literal(request.actor_organization_member_id),
-        uuid_literal(request.run_id),
-        sql_literal(&payload)
     );
     let tx_id = commit_xtdb(xtdb, request_id, batch_id, &body).await?;
 
@@ -625,25 +734,34 @@ pub async fn claim_run(
     let body = format!(
         "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'queued' AND fencing_token = {}::BIGINT), 'claim fencing mismatch'; \
          UPDATE runs SET status = 'leased', assigned_node_id = {}, selected_sandbox_runtime = {}, fencing_token = {}::BIGINT WHERE _id = {}; \
-         INSERT INTO domain_events RECORDS {{ _id: {}, organization_id: {}, entity_type: 'run', entity_id: {}, event_type: 'run.leased', actor_type: 'organization_member', actor_id: {}, payload: {}, event_batch_id: {} }}; \
-         INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.lease', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }};",
+         INSERT INTO domain_events RECORDS {}; \
+         INSERT INTO audit_events RECORDS {};",
         uuid_literal(request.run_id),
         previous_token,
         uuid_literal(request.node_id),
         sql_literal(&request.selected_sandbox_runtime),
         new_token,
         uuid_literal(request.run_id),
-        uuid_literal(event_id),
-        uuid_literal(request.organization_id),
-        uuid_literal(request.run_id),
-        uuid_literal(request.actor_organization_member_id),
-        sql_literal(&payload),
-        uuid_literal(batch_id),
-        uuid_literal(audit_id),
-        uuid_literal(request.organization_id),
-        uuid_literal(request.actor_organization_member_id),
-        uuid_literal(request.run_id),
-        sql_literal(&payload)
+        DomainEventRecord {
+            event_id,
+            organization_id: request.organization_id,
+            entity_type: "run",
+            entity_id: request.run_id,
+            event_type: "run.leased",
+            actor_id: request.actor_organization_member_id,
+            payload: &payload,
+            batch_id,
+        }
+        .sql(),
+        audit_event_record(
+            audit_id,
+            request.organization_id,
+            request.actor_organization_member_id,
+            "run.lease",
+            "run",
+            request.run_id,
+            &payload,
+        )
     );
     let tx_id = commit_xtdb(xtdb, request_id, batch_id, &body).await?;
 
@@ -716,40 +834,34 @@ pub async fn prepare_run_context(
     node_id: Uuid,
     fencing_token: i64,
 ) -> Result<RunContext, ControlPlaneError> {
-    let run_sql = format!(
-        "SELECT CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token, \
+    let run_row = fetch_run_row(
+        xtdb,
+        run_id,
+        "CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token, \
          CAST(assigned_node_id AS VARCHAR) AS assigned_node_id, \
          CAST(selected_sandbox_runtime AS VARCHAR) AS selected_sandbox_runtime, \
          CAST(context_manifest_id AS VARCHAR) AS context_manifest_id, \
          CAST(workspace_snapshot_s3_key AS VARCHAR) AS workspace_snapshot_s3_key, \
          CAST(workspace_snapshot_sha256 AS VARCHAR) AS workspace_snapshot_sha256, \
-         CAST(workspace_snapshot_size_bytes AS BIGINT) AS workspace_snapshot_size_bytes \
-         FROM runs WHERE _id = {}",
-        uuid_literal(run_id)
-    );
-    let run_rows = xtdb
-        .query(&run_sql, &[])
-        .await
-        .map_err(|error| xtdb_error(false, error))?;
-    let run_row = run_rows
-        .first()
-        .ok_or_else(|| ControlPlaneError::NotFound(format!("runs {run_id}")))?;
-    let status = string_column(run_row, "status")?;
-    let token = i64_column(run_row, "fencing_token")?;
+         CAST(workspace_snapshot_size_bytes AS BIGINT) AS workspace_snapshot_size_bytes",
+    )
+    .await?;
+    let status = string_column(&run_row, "status")?;
+    let token = i64_column(&run_row, "fencing_token")?;
     if status != "leased" || token != fencing_token {
         return Err(ControlPlaneError::InvalidState(format!(
             "stale worker: status={status} token={token} expected leased/{fencing_token}"
         )));
     }
-    let current_node_id = Uuid::parse_str(&string_column(run_row, "assigned_node_id")?)
+    let current_node_id = Uuid::parse_str(&string_column(&run_row, "assigned_node_id")?)
         .map_err(|error| ControlPlaneError::InvalidState(format!("assigned node: {error}")))?;
     if current_node_id != node_id {
         return Err(ControlPlaneError::InvalidState(
             "run is leased by another node".to_string(),
         ));
     }
-    let current_runtime = string_column(run_row, "selected_sandbox_runtime")?;
-    let manifest_id_text = string_column(run_row, "context_manifest_id")?;
+    let current_runtime = string_column(&run_row, "selected_sandbox_runtime")?;
+    let manifest_id_text = string_column(&run_row, "context_manifest_id")?;
     let manifest_id = Uuid::parse_str(&manifest_id_text)
         .map_err(|error| ControlPlaneError::InvalidState(format!("manifest id: {error}")))?;
 
@@ -787,7 +899,7 @@ pub async fn prepare_run_context(
         let body = format!(
             "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {} AND status = 'leased' AND fencing_token = {}::BIGINT), 'prepare fencing mismatch'; \
              INSERT INTO context_manifest_events RECORDS {{ _id: {}, organization_id: {}, run_id: {}, context_manifest_id: {}, event_kind: 'run_node_reassigned', payload: {} }}; \
-             INSERT INTO audit_events RECORDS {{ _id: {}, organization_id: {}, actor_type: 'organization_member', actor_id: {}, action: 'run.node_reassigned', resource_type: 'run', resource_id: {}, decision: 'allow', client_ip_hmac: 'hmac-sha256:xf8-spike', metadata: {} }};",
+             INSERT INTO audit_events RECORDS {};",
             uuid_literal(run_id),
             fencing_token,
             uuid_literal(new_event_id),
@@ -795,11 +907,15 @@ pub async fn prepare_run_context(
             uuid_literal(run_id),
             uuid_literal(manifest_id),
             sql_literal(&payload),
-            uuid_literal(audit_id),
-            uuid_literal(organization_id),
-            uuid_literal(manifest_node),
-            uuid_literal(run_id),
-            sql_literal(&payload)
+            audit_event_record(
+                audit_id,
+                organization_id,
+                manifest_node,
+                "run.node_reassigned",
+                "run",
+                run_id,
+                &payload,
+            )
         );
         commit_xtdb(xtdb, request_id, batch_id, &body).await?;
         event_id = Some(new_event_id);
@@ -820,24 +936,18 @@ pub async fn prepare_run_context(
         )));
     }
 
-    let snapshot_key: Option<String> = run_row
-        .try_get("workspace_snapshot_s3_key")
-        .map_err(|error| xtdb_error(false, error))?;
+    let snapshot_key = optional_string_column(&run_row, "workspace_snapshot_s3_key")?;
     let snapshot = match snapshot_key {
         None => None,
         Some(s3_key) => {
-            let sha256_hex: Option<String> = run_row
-                .try_get("workspace_snapshot_sha256")
-                .map_err(|error| xtdb_error(false, error))?;
-            let size_bytes: Option<i64> = run_row
-                .try_get("workspace_snapshot_size_bytes")
-                .map_err(|error| xtdb_error(false, error))?;
-            let sha256_hex = sha256_hex.ok_or_else(|| {
-                ControlPlaneError::InvalidState("snapshot sha256 is missing".to_string())
-            })?;
-            let size_bytes = size_bytes.ok_or_else(|| {
-                ControlPlaneError::InvalidState("snapshot size is missing".to_string())
-            })?;
+            let sha256_hex = optional_string_column(&run_row, "workspace_snapshot_sha256")?
+                .ok_or_else(|| {
+                    ControlPlaneError::InvalidState("snapshot sha256 is missing".to_string())
+                })?;
+            let size_bytes = optional_i64_column(&run_row, "workspace_snapshot_size_bytes")?
+                .ok_or_else(|| {
+                    ControlPlaneError::InvalidState("snapshot size is missing".to_string())
+                })?;
             Some(SnapshotPointer {
                 s3_key,
                 sha256_hex,
@@ -939,8 +1049,8 @@ pub async fn release_lease_for_pause(
     let updated_rows: i64 = row.try_get("updated_rows")?;
     let deleted_rows: i64 = row.try_get("removed_rows")?;
     Ok(LeaseReleaseOutcome {
-        updated_queue_rows: u64::try_from(updated_rows).unwrap_or(0),
-        deleted_lease_rows: u64::try_from(deleted_rows).unwrap_or(0),
+        updated_queue_rows: count_to_u64(updated_rows, "updated_rows")?,
+        deleted_lease_rows: count_to_u64(deleted_rows, "removed_rows")?,
     })
 }
 
@@ -969,32 +1079,19 @@ pub async fn projector_apply_pause_fallback(
     pg: &Client,
     request: &ProjectorPauseApplyRequest,
 ) -> Result<ProjectorPauseResult, ControlPlaneError> {
-    let run_sql = format!(
-        "SELECT CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token, \
-         CAST(workspace_snapshot_s3_key AS VARCHAR) AS workspace_snapshot_s3_key \
-         FROM runs WHERE _id = {}",
-        uuid_literal(request.run_id)
-    );
-    let run_rows = xtdb
-        .query(&run_sql, &[])
-        .await
-        .map_err(|error| xtdb_error(false, error))?;
-    let run_row = run_rows
-        .first()
-        .ok_or_else(|| ControlPlaneError::NotFound(format!("runs {}", request.run_id)))?;
-    let status = string_column(run_row, "status")?;
-    let outcome = match status.as_str() {
-        "waiting_human" => PauseOutcome::WaitingHuman,
-        "queued" => PauseOutcome::QueuedLostWakeup,
-        "failed" => PauseOutcome::Failed,
-        _ => {
-            return Err(ControlPlaneError::InvalidState(format!(
-                "run status {status} is not a paused outcome"
-            )));
-        }
-    };
-    let new_token = i64_column(run_row, "fencing_token")?;
-    let s3_key = string_column(run_row, "workspace_snapshot_s3_key")?;
+    let run_row = fetch_run_row(
+        xtdb,
+        request.run_id,
+        "CAST(status AS VARCHAR) AS status, CAST(fencing_token AS BIGINT) AS fencing_token, \
+         CAST(workspace_snapshot_s3_key AS VARCHAR) AS workspace_snapshot_s3_key",
+    )
+    .await?;
+    let status = string_column(&run_row, "status")?;
+    let outcome = pause_outcome_from_run_status(&status).ok_or_else(|| {
+        ControlPlaneError::InvalidState(format!("run status {status} is not a paused outcome"))
+    })?;
+    let new_token = i64_column(&run_row, "fencing_token")?;
+    let s3_key = string_column(&run_row, "workspace_snapshot_s3_key")?;
     let pinned_rows = mark_snapshot_pinned(
         pg,
         request.organization_id,
@@ -1057,18 +1154,13 @@ pub async fn verify_active_worker_lease(
     node_id: Uuid,
     fencing_token: i64,
 ) -> Result<(), ControlPlaneError> {
-    let run_sql = format!(
-        "SELECT CAST(fencing_token AS BIGINT) AS fencing_token FROM runs WHERE _id = {}",
-        uuid_literal(run_id)
-    );
-    let run_rows = xtdb
-        .query(&run_sql, &[])
-        .await
-        .map_err(|error| xtdb_error(false, error))?;
-    let run_row = run_rows
-        .first()
-        .ok_or_else(|| ControlPlaneError::NotFound(format!("runs {run_id}")))?;
-    let xtdb_token = i64_column(run_row, "fencing_token")?;
+    let run_row = fetch_run_row(
+        xtdb,
+        run_id,
+        "CAST(fencing_token AS BIGINT) AS fencing_token",
+    )
+    .await?;
+    let xtdb_token = i64_column(&run_row, "fencing_token")?;
     if xtdb_token != fencing_token {
         return Err(ControlPlaneError::InvalidState(format!(
             "stale fencing token {fencing_token}, authoritative token is {xtdb_token}"
