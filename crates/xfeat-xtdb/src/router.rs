@@ -21,6 +21,7 @@
 //! before issuing any `ATTACH`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -97,13 +98,26 @@ impl LogBackend {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct XtdbClusterConnection {
     pub host: String,
     pub port: u16,
     pub user: String,
     pub password: Option<String>,
     pub primary_database: String,
+}
+
+impl fmt::Debug for XtdbClusterConnection {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("XtdbClusterConnection")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("primary_database", &self.primary_database)
+            .finish()
+    }
 }
 
 impl XtdbClusterConnection {
@@ -1114,6 +1128,58 @@ async fn check_primary_pgwire_reachable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cluster_connection_debug_redacts_password() {
+        let secret = "super-secret-xtdb-password";
+        let connection =
+            XtdbClusterConnection::new("db.internal", 5432, "xtdb").with_password(secret);
+        let debug = format!("{connection:?}");
+        assert!(
+            !debug.contains(secret),
+            "debug output leaked password: {debug}"
+        );
+        assert!(
+            debug.contains("password: Some(\"<redacted>\")"),
+            "debug output must redact password: {debug}"
+        );
+        assert!(debug.contains("host: \"db.internal\""), "{debug}");
+        assert!(debug.contains("port: 5432"), "{debug}");
+        assert!(debug.contains("user: \"xtdb\""), "{debug}");
+        assert!(debug.contains("primary_database: \"xtdb\""), "{debug}");
+
+        let without_password = XtdbClusterConnection::new("db.internal", 5432, "xtdb");
+        let debug_without_password = format!("{without_password:?}");
+        assert!(
+            debug_without_password.contains("password: None"),
+            "{debug_without_password}"
+        );
+        assert!(!debug_without_password.contains("redacted"));
+    }
+
+    #[test]
+    fn cluster_config_debug_redacts_connection_password() {
+        let secret = "super-secret-xtdb-password";
+        let connection =
+            XtdbClusterConnection::new("127.0.0.1", 5432, "xtdb").with_password(secret);
+        let config = XtdbClusterConfig::dedicated_local(
+            "local-a",
+            connection,
+            LocalClusterSettings {
+                root_path: "/var/lib/xtdb".to_string(),
+            },
+        );
+        let debug = format!("{config:?}");
+        assert!(
+            !debug.contains(secret),
+            "cluster config debug output leaked password: {debug}"
+        );
+        assert!(
+            debug.contains("password: Some(\"<redacted>\")"),
+            "cluster config debug output must redact password: {debug}"
+        );
+        assert!(debug.contains("cluster_id: \"local-a\""), "{debug}");
+    }
 
     #[test]
     fn failed_attach_open_is_a_fatal_source_log_incident() {
