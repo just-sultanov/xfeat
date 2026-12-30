@@ -17,8 +17,8 @@ use xfeat_pg::TenantPrincipal;
 use xfeat_xtdb::{AuditEventInput, DomainEventInput, MAX_DAG_CAS_ATTEMPTS, dag_cas_backoff};
 
 use super::{
-    DomainMutationHttpOutcome, RecordTable, audit_ip_hmac, begin_tenant_pg_mutation,
-    execute_domain_mutation_http, execute_domain_mutation_http_attempt,
+    DomainMutation, DomainMutationHttpOutcome, RecordTable, audit_ip_hmac,
+    begin_tenant_pg_mutation, execute_domain_mutation_http, execute_domain_mutation_http_attempt,
     find_record_organization_in_table, finish_tenant_pg_mutation, load_context_snapshot,
     load_organization_snapshot, map_policy_error, map_sql_error, map_xtdb_error,
     optional_uuid_literal, organization_sandbox_policy, parse_bool_text, parse_json_body,
@@ -229,25 +229,25 @@ pub(super) async fn create_project(
         audit_ip_hmac(&service, &peer),
         json!({ "slug": slug }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "POST",
-        "/v1/projects",
-        &headers,
-        &body,
-        "project",
-        project_id,
-        201,
-        &response_body,
-        "SLUG_ALREADY_EXISTS",
-        "a project with this slug already exists",
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "POST",
+        path: "/v1/projects",
+        headers: &headers,
+        request_body: &body,
+        entity_type: "project",
+        entity_id: project_id,
+        response_status: 201,
+        response_body: &response_body,
+        conflict_code: "SLUG_ALREADY_EXISTS",
+        conflict_message: "a project with this slug already exists",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -430,25 +430,26 @@ pub(super) async fn update_project(
         audit_ip_hmac(&service, &peer),
         json!({ "slug": current.slug }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "PATCH",
-        &format!("/v1/projects/{project_id}"),
-        &headers,
-        &body,
-        "project",
-        project_id,
-        200,
-        &response_body,
-        "PROJECT_NOT_FOUND",
-        "project not found",
+    let path = format!("/v1/projects/{project_id}");
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "PATCH",
+        path: &path,
+        headers: &headers,
+        request_body: &body,
+        entity_type: "project",
+        entity_id: project_id,
+        response_status: 200,
+        response_body: &response_body,
+        conflict_code: "PROJECT_NOT_FOUND",
+        conflict_message: "project not found",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -495,25 +496,26 @@ pub(super) async fn delete_project(
         audit_ip_hmac(&service, &peer),
         json!({ "slug": current.slug }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "DELETE",
-        &format!("/v1/projects/{project_id}"),
-        &headers,
-        &[],
-        "project",
-        project_id,
-        204,
-        &Value::Null,
-        "PROJECT_NOT_FOUND",
-        "project not found",
+    let path = format!("/v1/projects/{project_id}");
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "DELETE",
+        path: &path,
+        headers: &headers,
+        request_body: &[],
+        entity_type: "project",
+        entity_id: project_id,
+        response_status: 204,
+        response_body: &Value::Null,
+        conflict_code: "PROJECT_NOT_FOUND",
+        conflict_message: "project not found",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -770,6 +772,25 @@ pub(super) async fn create_team(
         audit_ip_hmac(&service, &peer),
         json!({ "slug": slug }).to_string(),
     )];
+    let mut mutation = DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "POST",
+        path: "/v1/teams",
+        headers: &headers,
+        request_body: &body,
+        entity_type: "team",
+        entity_id: team_id,
+        response_status: 201,
+        response_body: &response_body,
+        conflict_code: "SLUG_ALREADY_EXISTS",
+        conflict_message: "a team with this slug already exists",
+        domain_sql: String::new(),
+        domain_events: events,
+        audit_events: audits,
+    };
     let mut attempts = 0_u32;
     let mut retries = 0_u32;
     loop {
@@ -794,25 +815,8 @@ pub(super) async fn create_team(
             sql_literal(&scope_id),
         );
         attempts = attempts.saturating_add(1);
-        match execute_domain_mutation_http_attempt(
-            &service,
-            &client,
-            organization_id.as_uuid(),
-            ctx.organization_member_id.as_uuid(),
-            "POST",
-            "/v1/teams",
-            &headers,
-            &body,
-            "team",
-            team_id,
-            201,
-            &response_body,
-            &domain_sql,
-            &events,
-            &audits,
-        )
-        .await?
-        {
+        mutation.domain_sql = domain_sql;
+        match execute_domain_mutation_http_attempt(&mutation).await? {
             DomainMutationHttpOutcome::Response(response) => return Ok(response),
             DomainMutationHttpOutcome::AssertConflict => {
                 if dag_version(&client, &scope_id).await? == version {
@@ -999,25 +1003,26 @@ pub(super) async fn update_team(
         audit_ip_hmac(&service, &peer),
         json!({ "slug": current.slug }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "PATCH",
-        &format!("/v1/teams/{team_id}"),
-        &headers,
-        &body,
-        "team",
-        team_id,
-        200,
-        &response_body,
-        "TEAM_DAG_CONFLICT",
-        "team hierarchy changed concurrently",
+    let path = format!("/v1/teams/{team_id}");
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "PATCH",
+        path: &path,
+        headers: &headers,
+        request_body: &body,
+        entity_type: "team",
+        entity_id: team_id,
+        response_status: 200,
+        response_body: &response_body,
+        conflict_code: "TEAM_DAG_CONFLICT",
+        conflict_message: "team hierarchy changed concurrently",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
