@@ -179,6 +179,13 @@ fn tighten_scalar<T: Copy + PartialOrd>(
     }
 }
 
+fn tighten_bool_value(field: &str, parent: bool, child: bool) -> Result<bool, AppError> {
+    if parent && !child {
+        return Err(weakening(field));
+    }
+    Ok(parent || child)
+}
+
 fn tighten_bool(
     field: &str,
     parent: Option<bool>,
@@ -193,18 +200,60 @@ fn tighten_bool(
     }
 }
 
-fn merge_subset<T: Clone + PartialEq>(
+fn tighten_required_tier(
     field: &str,
-    parent: Option<&Vec<T>>,
-    child: Option<&Vec<T>>,
-) -> Result<Option<Vec<T>>, AppError> {
+    parent: Option<IsolationTier>,
+    child: Option<IsolationTier>,
+) -> Result<Option<IsolationTier>, AppError> {
+    match (parent, child) {
+        (Some(parent_tier), Some(child_tier)) if child_tier.rank() < parent_tier.rank() => {
+            Err(weakening(field))
+        }
+        (Some(_), Some(child_tier)) => Ok(Some(child_tier)),
+        (Some(parent_tier), None) => Ok(Some(parent_tier)),
+        (None, Some(child_tier)) => Ok(Some(child_tier)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn merge_optional<T: Clone>(
+    parent: Option<&T>,
+    child: Option<&T>,
+    merge: impl FnOnce(&T, &T) -> T,
+) -> Option<T> {
+    match (parent, child) {
+        (None, None) => None,
+        (None, Some(child_value)) => Some(child_value.clone()),
+        (Some(parent_value), None) => Some(parent_value.clone()),
+        (Some(parent_value), Some(child_value)) => Some(merge(parent_value, child_value)),
+    }
+}
+
+fn merge_optional_result<T: Clone>(
+    parent: Option<&T>,
+    child: Option<&T>,
+    merge: impl FnOnce(&T, &T) -> Result<T, AppError>,
+) -> Result<Option<T>, AppError> {
     match (parent, child) {
         (None, None) => Ok(None),
         (None, Some(child_value)) => Ok(Some(child_value.clone())),
         (Some(parent_value), None) => Ok(Some(parent_value.clone())),
+        (Some(parent_value), Some(child_value)) => merge(parent_value, child_value).map(Some),
+    }
+}
+
+fn merge_subset<T: Clone + PartialEq>(
+    field: &str,
+    parent: Option<&[T]>,
+    child: Option<&[T]>,
+) -> Result<Option<Vec<T>>, AppError> {
+    match (parent, child) {
+        (None, None) => Ok(None),
+        (None, Some(child_value)) => Ok(Some(child_value.to_vec())),
+        (Some(parent_value), None) => Ok(Some(parent_value.to_vec())),
         (Some(parent_value), Some(child_value)) => {
             if child_value.iter().all(|item| parent_value.contains(item)) {
-                Ok(Some(child_value.clone()))
+                Ok(Some(child_value.to_vec()))
             } else {
                 Err(weakening(field))
             }
@@ -212,16 +261,13 @@ fn merge_subset<T: Clone + PartialEq>(
     }
 }
 
-fn merge_union<T: Clone + PartialEq>(
-    parent: Option<&Vec<T>>,
-    child: Option<&Vec<T>>,
-) -> Option<Vec<T>> {
+fn merge_union<T: Clone + PartialEq>(parent: Option<&[T]>, child: Option<&[T]>) -> Option<Vec<T>> {
     match (parent, child) {
         (None, None) => None,
-        (None, Some(child_value)) => Some(child_value.clone()),
-        (Some(parent_value), None) => Some(parent_value.clone()),
+        (None, Some(child_value)) => Some(child_value.to_vec()),
+        (Some(parent_value), None) => Some(parent_value.to_vec()),
         (Some(parent_value), Some(child_value)) => {
-            let mut merged = parent_value.clone();
+            let mut merged = parent_value.to_vec();
             for item in child_value {
                 if !merged.contains(item) {
                     merged.push(item.clone());
@@ -236,75 +282,54 @@ fn merge_isolation(
     parent: Option<&IsolationPolicy>,
     child: Option<&IsolationPolicy>,
 ) -> Result<Option<IsolationPolicy>, AppError> {
-    match (parent, child) {
-        (None, None) => Ok(None),
-        (None, Some(child_value)) => Ok(Some(child_value.clone())),
-        (Some(parent_value), None) => Ok(Some(parent_value.clone())),
-        (Some(parent_value), Some(child_value)) => {
-            let required_isolation_tier = match (
-                parent_value.required_isolation_tier,
-                child_value.required_isolation_tier,
-            ) {
-                (Some(parent_tier), Some(child_tier)) if child_tier.rank() < parent_tier.rank() => {
-                    return Err(weakening("isolation.required_isolation_tier"));
-                }
-                (Some(_), Some(child_tier)) => Some(child_tier),
-                (Some(parent_tier), None) => Some(parent_tier),
-                (None, Some(child_tier)) => Some(child_tier),
-                (None, None) => None,
-            };
-            let allow_nested_docker = tighten_bool(
-                "isolation.allow_nested_docker",
-                parent_value.allow_nested_docker,
-                child_value.allow_nested_docker,
-            )?;
-            Ok(Some(IsolationPolicy {
-                required_isolation_tier,
-                allow_nested_docker,
-            }))
-        }
-    }
+    merge_optional_result(parent, child, |parent_value, child_value| {
+        let required_isolation_tier = tighten_required_tier(
+            "isolation.required_isolation_tier",
+            parent_value.required_isolation_tier,
+            child_value.required_isolation_tier,
+        )?;
+        let allow_nested_docker = tighten_bool(
+            "isolation.allow_nested_docker",
+            parent_value.allow_nested_docker,
+            child_value.allow_nested_docker,
+        )?;
+        Ok(IsolationPolicy {
+            required_isolation_tier,
+            allow_nested_docker,
+        })
+    })
 }
 
 fn merge_workspace_mount(
     parent: Option<&WorkspaceMount>,
     child: Option<&WorkspaceMount>,
 ) -> Result<Option<WorkspaceMount>, AppError> {
-    match (parent, child) {
-        (None, None) => Ok(None),
-        (None, Some(child_value)) => Ok(Some(child_value.clone())),
-        (Some(parent_value), None) => Ok(Some(parent_value.clone())),
-        (Some(parent_value), Some(child_value)) => {
-            if parent_value.path != child_value.path {
-                return Err(weakening("filesystem.workspace_mount.path"));
-            }
-            if child_value.mode.strictness() < parent_value.mode.strictness() {
-                return Err(weakening("filesystem.workspace_mount.mode"));
-            }
-            let ephemeral = tighten_bool(
-                "filesystem.workspace_mount.ephemeral",
-                Some(parent_value.ephemeral),
-                Some(child_value.ephemeral),
-            )?
-            .unwrap_or(true);
-            Ok(Some(WorkspaceMount {
-                path: child_value.path.clone(),
-                mode: child_value.mode,
-                ephemeral,
-            }))
+    merge_optional_result(parent, child, |parent_value, child_value| {
+        if parent_value.path != child_value.path {
+            return Err(weakening("filesystem.workspace_mount.path"));
         }
-    }
+        if child_value.mode.strictness() < parent_value.mode.strictness() {
+            return Err(weakening("filesystem.workspace_mount.mode"));
+        }
+        let ephemeral = tighten_bool_value(
+            "filesystem.workspace_mount.ephemeral",
+            parent_value.ephemeral,
+            child_value.ephemeral,
+        )?;
+        Ok(WorkspaceMount {
+            path: child_value.path.clone(),
+            mode: child_value.mode,
+            ephemeral,
+        })
+    })
 }
 
 fn merge_filesystem(
     parent: Option<&FilesystemPolicy>,
     child: Option<&FilesystemPolicy>,
 ) -> Result<Option<FilesystemPolicy>, AppError> {
-    match (parent, child) {
-        (None, None) => Ok(None),
-        (None, Some(child_value)) => Ok(Some(child_value.clone())),
-        (Some(parent_value), None) => Ok(Some(parent_value.clone())),
-        (Some(parent_value), Some(child_value)) => Ok(Some(FilesystemPolicy {
+    merge_optional_result(parent, child, |parent_value, child_value| {
+        Ok(FilesystemPolicy {
             rootfs_read_only: tighten_bool(
                 "filesystem.rootfs_read_only",
                 parent_value.rootfs_read_only,
@@ -316,50 +341,44 @@ fn merge_filesystem(
             )?,
             read_only_mounts: merge_subset(
                 "filesystem.read_only_mounts",
-                parent_value.read_only_mounts.as_ref(),
-                child_value.read_only_mounts.as_ref(),
+                parent_value.read_only_mounts.as_deref(),
+                child_value.read_only_mounts.as_deref(),
             )?,
             denied_host_paths: merge_union(
-                parent_value.denied_host_paths.as_ref(),
-                child_value.denied_host_paths.as_ref(),
+                parent_value.denied_host_paths.as_deref(),
+                child_value.denied_host_paths.as_deref(),
             ),
-        })),
-    }
+        })
+    })
 }
 
 fn merge_network(
     parent: Option<&NetworkPolicy>,
     child: Option<&NetworkPolicy>,
 ) -> Result<Option<NetworkPolicy>, AppError> {
-    match (parent, child) {
-        (None, None) => Ok(None),
-        (None, Some(child_value)) => Ok(Some(child_value.clone())),
-        (Some(parent_value), None) => Ok(Some(parent_value.clone())),
-        (Some(parent_value), Some(child_value)) => Ok(Some(NetworkPolicy {
+    merge_optional_result(parent, child, |parent_value, child_value| {
+        Ok(NetworkPolicy {
             default: child_value.default.or(parent_value.default),
             egress_allowlist: merge_subset(
                 "network.egress_allowlist",
-                parent_value.egress_allowlist.as_ref(),
-                child_value.egress_allowlist.as_ref(),
+                parent_value.egress_allowlist.as_deref(),
+                child_value.egress_allowlist.as_deref(),
             )?,
             secret_proxy_bindings: merge_subset(
                 "network.secret_proxy_bindings",
-                parent_value.secret_proxy_bindings.as_ref(),
-                child_value.secret_proxy_bindings.as_ref(),
+                parent_value.secret_proxy_bindings.as_deref(),
+                child_value.secret_proxy_bindings.as_deref(),
             )?,
-        })),
-    }
+        })
+    })
 }
 
 fn merge_resources(
     parent: Option<&ResourcesPolicy>,
     child: Option<&ResourcesPolicy>,
 ) -> Result<Option<ResourcesPolicy>, AppError> {
-    match (parent, child) {
-        (None, None) => Ok(None),
-        (None, Some(child_value)) => Ok(Some(child_value.clone())),
-        (Some(parent_value), None) => Ok(Some(parent_value.clone())),
-        (Some(parent_value), Some(child_value)) => Ok(Some(ResourcesPolicy {
+    merge_optional_result(parent, child, |parent_value, child_value| {
+        Ok(ResourcesPolicy {
             cpu_cores: tighten_scalar(
                 "resources.cpu_cores",
                 parent_value.cpu_cores,
@@ -395,36 +414,37 @@ fn merge_resources(
                 parent_value.human_wait_timeout_sec,
                 child_value.human_wait_timeout_sec,
             )?,
-        })),
-    }
+        })
+    })
 }
 
 fn merge_approvals(
     parent: Option<&ApprovalsPolicy>,
     child: Option<&ApprovalsPolicy>,
 ) -> Option<ApprovalsPolicy> {
-    match (parent, child) {
-        (None, None) => None,
-        (None, Some(child_value)) => Some(child_value.clone()),
-        (Some(parent_value), None) => Some(parent_value.clone()),
-        (Some(parent_value), Some(child_value)) => Some(ApprovalsPolicy {
-            require_human_for: merge_union(
-                parent_value.require_human_for.as_ref(),
-                child_value.require_human_for.as_ref(),
-            ),
-        }),
+    merge_optional(parent, child, |parent_value, child_value| ApprovalsPolicy {
+        require_human_for: merge_union(
+            parent_value.require_human_for.as_deref(),
+            child_value.require_human_for.as_deref(),
+        ),
+    })
+}
+
+fn validate_policy_version(version: u32) -> Result<(), AppError> {
+    if version != SANDBOX_POLICY_VERSION {
+        return Err(AppError::unprocessable(
+            "UNSUPPORTED_SANDBOX_POLICY_VERSION",
+            format!("only SandboxPolicy version {SANDBOX_POLICY_VERSION} is supported"),
+        ));
     }
+    Ok(())
 }
 
 impl SandboxPolicy {
     /// Merges `child` on top of `self` as a strengthening floor.
     pub fn merge_floor(&self, child: &Self) -> Result<Self, AppError> {
-        if self.version != SANDBOX_POLICY_VERSION || child.version != SANDBOX_POLICY_VERSION {
-            return Err(AppError::unprocessable(
-                "UNSUPPORTED_SANDBOX_POLICY_VERSION",
-                "only SandboxPolicy version 1 is supported",
-            ));
-        }
+        validate_policy_version(self.version)?;
+        validate_policy_version(child.version)?;
         Ok(Self {
             version: SANDBOX_POLICY_VERSION,
             isolation: merge_isolation(self.isolation.as_ref(), child.isolation.as_ref())?,
@@ -443,11 +463,9 @@ impl SandboxPolicy {
     /// Folds policy layers in order (`parent_organization`, `organization`,
     /// `project`, `agent`).
     pub fn merge_floor_layers(layers: &[Self]) -> Result<Self, AppError> {
-        let mut merged = Self::default();
-        for layer in layers {
-            merged = merged.merge_floor(layer)?;
-        }
-        Ok(merged)
+        layers
+            .iter()
+            .try_fold(Self::default(), |merged, layer| merged.merge_floor(layer))
     }
 }
 
@@ -739,6 +757,46 @@ mod tests {
                     Some(2048)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn unsupported_policy_version_is_rejected_for_parent_and_child() {
+        for merged in [
+            SandboxPolicy {
+                version: 2,
+                ..base_policy()
+            }
+            .merge_floor(&base_policy()),
+            base_policy().merge_floor(&SandboxPolicy {
+                version: 2,
+                ..base_policy()
+            }),
+        ] {
+            assert!(merged.is_err());
+            if let Err(error) = merged {
+                assert_eq!(error.http_status(), 422);
+                assert_eq!(error.code(), "UNSUPPORTED_SANDBOX_POLICY_VERSION");
+                assert_eq!(error.message(), "only SandboxPolicy version 1 is supported");
+            }
+        }
+    }
+
+    #[test]
+    fn one_sided_merge_preserves_all_sections() {
+        let default_policy = SandboxPolicy::default();
+        let base = base_policy();
+
+        let parent_default = default_policy.merge_floor(&base);
+        assert!(parent_default.is_ok());
+        if let Ok(merged) = parent_default {
+            assert_eq!(merged, base);
+        }
+
+        let child_default = base.merge_floor(&default_policy);
+        assert!(child_default.is_ok());
+        if let Ok(merged) = child_default {
+            assert_eq!(merged, base);
         }
     }
 
