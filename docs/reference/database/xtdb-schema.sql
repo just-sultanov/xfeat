@@ -286,7 +286,7 @@ INSERT INTO approvals RECORDS {
 };
 
 -- memory_entries: scope IN ('run','task','project','organization'); kind IN ('fact','decision','procedure','constraint','lesson')
--- status IN ('candidate','active','superseded','archived') in XTDB (physical deletion is performed via ERASE; accounting of deleted entries is in PG erasure_tombstones);
+-- status IN ('candidate','active','superseded','archived') in XTDB (ERASE gives immediate logical absence from current, history and prior AS OF visibility, not immediate physical destruction: superseded object-store files remain until XTDB GC via garbageCollector.blocksToKeep/garbageLifetime or per-organization prefix cleanup, owned by XF-43/XF-9; accounting of erased entries is in PG erasure_tombstones);
 -- `erased` is a projection-only status in PG projection_memory_entries.status, not an XTDB memory_entries status
 -- acl_visibility IN ('organization_members','project_members','team_scoped','explicit_members')
 INSERT INTO memory_entries RECORDS {
