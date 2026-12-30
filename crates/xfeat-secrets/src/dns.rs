@@ -66,27 +66,44 @@ pub fn is_global_ip(ip: IpAddr) -> bool {
     }
 }
 
+const FORBIDDEN_IPV4_PREFIXES: &[([u8; 4], u32)] = &[
+    ([0, 0, 0, 0], 8),       // unspecified / "this network"
+    ([10, 0, 0, 0], 8),      // private
+    ([100, 64, 0, 0], 10),   // CGNAT
+    ([127, 0, 0, 0], 8),     // loopback
+    ([169, 254, 0, 0], 16),  // link-local
+    ([172, 16, 0, 0], 12),   // private
+    ([192, 0, 0, 0], 24),    // reserved
+    ([192, 0, 2, 0], 24),    // documentation
+    ([192, 88, 99, 0], 24),  // 6to4 relay anycast
+    ([192, 168, 0, 0], 16),  // private
+    ([198, 18, 0, 0], 15),   // benchmark
+    ([198, 51, 100, 0], 24), // documentation
+    ([203, 0, 113, 0], 24),  // documentation
+    ([224, 0, 0, 0], 4),     // multicast
+    ([240, 0, 0, 0], 4),     // reserved / broadcast
+];
+
+const FORBIDDEN_IPV6_PREFIXES: &[([u16; 8], u32)] = &[
+    ([0, 0, 0, 0, 0, 0xffff, 0, 0], 96),           // IPv4-mapped IPv6
+    ([0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96),      // NAT64 well-known
+    ([0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0], 48), // NAT64 local-use
+    ([0x0100, 0, 0, 0, 0, 0, 0, 0], 64),           // discard-only
+    ([0x2001, 0, 0, 0, 0, 0, 0, 0], 32),           // Teredo
+    ([0x2001, 0x0010, 0, 0, 0, 0, 0, 0], 28),      // ORCHID
+    ([0x2001, 0x0020, 0, 0, 0, 0, 0, 0], 28),      // ORCHIDv2
+    ([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32),      // documentation
+    ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),           // 6to4
+    ([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20),           // documentation (RFC 9637)
+    ([0xfc00, 0, 0, 0, 0, 0, 0, 0], 7),            // unique local (0xfe00 mask)
+    ([0xfe80, 0, 0, 0, 0, 0, 0, 0], 10),           // link-local (0xffc0 mask)
+    ([0xfec0, 0, 0, 0, 0, 0, 0, 0], 10),           // site-local (0xffc0 mask)
+];
+
 fn is_global_ipv4(ip: Ipv4Addr) -> bool {
-    if ip.is_unspecified()
-        || ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_private()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || ip.is_documentation()
-    {
-        return false;
-    }
-    let octets = ip.octets();
-    !(octets[0] == 0
-        || octets[0] >= 240
-        || in_ipv4_prefix(ip, [100, 64, 0, 0], 10)
-        || in_ipv4_prefix(ip, [192, 0, 0, 0], 24)
-        || in_ipv4_prefix(ip, [192, 0, 2, 0], 24)
-        || in_ipv4_prefix(ip, [192, 88, 99, 0], 24)
-        || in_ipv4_prefix(ip, [198, 18, 0, 0], 15)
-        || in_ipv4_prefix(ip, [198, 51, 100, 0], 24)
-        || in_ipv4_prefix(ip, [203, 0, 113, 0], 24))
+    !FORBIDDEN_IPV4_PREFIXES
+        .iter()
+        .any(|(network, prefix_length)| in_ipv4_prefix(ip, *network, *prefix_length))
 }
 
 fn is_global_ipv6(ip: Ipv6Addr) -> bool {
@@ -98,25 +115,9 @@ fn is_global_ipv6(ip: Ipv6Addr) -> bool {
     if (value >> 125) != 0b001 {
         return false;
     }
-    let forbidden_prefixes: &[([u16; 8], u32)] = &[
-        ([0, 0, 0, 0, 0, 0xffff, 0, 0], 96),           // IPv4-mapped IPv6
-        ([0x0064, 0xff9b, 0, 0, 0, 0, 0, 0], 96),      // NAT64 well-known
-        ([0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0], 48), // NAT64 local-use
-        ([0x0100, 0, 0, 0, 0, 0, 0, 0], 64),           // discard-only
-        ([0x2001, 0, 0, 0, 0, 0, 0, 0], 32),           // Teredo
-        ([0x2001, 0x0010, 0, 0, 0, 0, 0, 0], 28),      // ORCHID
-        ([0x2001, 0x0020, 0, 0, 0, 0, 0, 0], 28),      // ORCHIDv2
-        ([0x2001, 0x0db8, 0, 0, 0, 0, 0, 0], 32),      // documentation
-        ([0x2002, 0, 0, 0, 0, 0, 0, 0], 16),           // 6to4
-        ([0x3fff, 0, 0, 0, 0, 0, 0, 0], 20),           // documentation (RFC 9637)
-    ];
-    for (prefix, length) in forbidden_prefixes {
-        if in_ipv6_prefix(ip, *prefix, *length) {
-            return false;
-        }
-    }
-    let first = ip.segments()[0];
-    !((first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 || (first & 0xffc0) == 0xfec0)
+    !FORBIDDEN_IPV6_PREFIXES
+        .iter()
+        .any(|(network, prefix_length)| in_ipv6_prefix(ip, *network, *prefix_length))
 }
 
 fn in_ipv4_prefix(ip: Ipv4Addr, network: [u8; 4], prefix_length: u32) -> bool {
@@ -214,6 +215,138 @@ mod tests {
         }
         for allowed in ["2606:4700:4700::1111", "2001:4860:4860::8888"] {
             assert!(is_global_ip(ipv6(allowed)?), "{allowed} must be global");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ipv4_filter_boundaries_match_prefix_table_exactly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cases = [
+            // 0.0.0.0/8
+            ("0.255.255.255", false),
+            ("1.0.0.0", true),
+            // 10.0.0.0/8
+            ("9.255.255.255", true),
+            ("10.0.0.0", false),
+            ("10.255.255.255", false),
+            ("11.0.0.0", true),
+            // 100.64.0.0/10
+            ("100.63.255.255", true),
+            ("100.64.0.0", false),
+            ("100.127.255.255", false),
+            ("100.128.0.0", true),
+            // 127.0.0.0/8
+            ("126.255.255.255", true),
+            ("127.0.0.0", false),
+            ("127.255.255.255", false),
+            ("128.0.0.0", true),
+            // 169.254.0.0/16
+            ("169.253.255.255", true),
+            ("169.254.0.0", false),
+            ("169.254.255.255", false),
+            ("169.255.0.0", true),
+            // 172.16.0.0/12
+            ("172.15.255.255", true),
+            ("172.16.0.0", false),
+            ("172.31.255.255", false),
+            ("172.32.0.0", true),
+            // 192.0.0.0/24 and 192.0.2.0/24
+            ("192.0.0.0", false),
+            ("192.0.0.255", false),
+            ("192.0.1.0", true),
+            ("192.0.2.0", false),
+            ("192.0.2.255", false),
+            ("192.0.3.0", true),
+            // 192.88.99.0/24
+            ("192.88.98.255", true),
+            ("192.88.99.0", false),
+            ("192.88.99.255", false),
+            ("192.88.100.0", true),
+            // 192.168.0.0/16
+            ("192.167.255.255", true),
+            ("192.168.0.0", false),
+            ("192.168.255.255", false),
+            ("192.169.0.0", true),
+            // 198.18.0.0/15
+            ("198.17.255.255", true),
+            ("198.18.0.0", false),
+            ("198.19.255.255", false),
+            ("198.20.0.0", true),
+            // 198.51.100.0/24
+            ("198.51.99.255", true),
+            ("198.51.100.0", false),
+            ("198.51.100.255", false),
+            ("198.51.101.0", true),
+            // 203.0.113.0/24
+            ("203.0.112.255", true),
+            ("203.0.113.0", false),
+            ("203.0.113.255", false),
+            ("203.0.114.0", true),
+            // 224.0.0.0/4 and 240.0.0.0/4
+            ("223.255.255.255", true),
+            ("224.0.0.0", false),
+            ("239.255.255.255", false),
+            ("240.0.0.0", false),
+            ("255.255.255.255", false),
+        ];
+        for (address, expected_global) in cases {
+            assert_eq!(
+                is_global_ip(ipv4(address)?),
+                expected_global,
+                "{address} global expectation mismatch"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ipv6_filter_boundaries_match_prefix_table_exactly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cases = [
+            // Global unicast gate (2000::/3)
+            ("1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("2000::1", true),
+            ("3ffe::1", true),
+            ("4000::1", false),
+            // 3fff::/20
+            ("3ffe::", true),
+            ("3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("3fff:1000::", true),
+            // 2001::/32 Teredo
+            ("2001:0000:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("2001:0001::1", true),
+            // 2001:10::/28 ORCHID and 2001:20::/28 ORCHIDv2
+            ("2001:000f::", true),
+            ("2001:0010::", false),
+            ("2001:001f:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("2001:0020::", false),
+            ("2001:002f:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("2001:0030::", true),
+            // 2001:db8::/32 documentation
+            ("2001:0db8::", false),
+            ("2001:0db8:ffff:ffff:ffff:ffff:ffff:ffff", false),
+            ("2001:0db9::", true),
+            // 2002::/16 6to4
+            ("2002:a9fe:a9fe::1", false),
+            ("2003::1", true),
+            // Mapped, NAT64, discard-only
+            ("::ffff:8.8.8.8", false),
+            ("64:ff9b::a9fe:a9fe", false),
+            ("64:ff9b:1::1", false),
+            ("100::1", false),
+            // ULA, link-local, site-local
+            ("fc00::1", false),
+            ("fd00:ec2::254", false),
+            ("fe80::1", false),
+            ("fec0::1", false),
+        ];
+        for (address, expected_global) in cases {
+            assert_eq!(
+                is_global_ip(ipv6(address)?),
+                expected_global,
+                "{address} global expectation mismatch"
+            );
         }
         Ok(())
     }

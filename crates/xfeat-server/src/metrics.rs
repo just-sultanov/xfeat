@@ -9,21 +9,64 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 #[derive(Debug, Default)]
+struct AtomicCounter(AtomicU64);
+
+impl AtomicCounter {
+    fn add(&self, count: u64) {
+        self.0.fetch_add(count, Ordering::Relaxed);
+    }
+
+    fn inc(&self) {
+        self.add(1);
+    }
+
+    fn load(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Default)]
+struct AtomicGauge(AtomicU64);
+
+impl AtomicGauge {
+    fn set_bool(&self, value: bool) {
+        self.0.store(u64::from(value), Ordering::Relaxed);
+    }
+
+    fn load(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Default)]
+struct AtomicSignedGauge(AtomicI64);
+
+impl AtomicSignedGauge {
+    fn set(&self, value: i64) {
+        self.0.store(value, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> i64 {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Default)]
 struct MetricsInner {
-    leader_acquires_total: AtomicU64,
-    leader_renews_total: AtomicU64,
-    leader_is_leader: AtomicU64,
-    leader_lease_epoch: AtomicI64,
-    projector_events_applied_total: AtomicU64,
-    projector_transactions_applied_total: AtomicU64,
-    projector_batches_applied_total: AtomicU64,
-    projector_erased_skip_total: AtomicU64,
-    projector_dead_letter_total: AtomicU64,
-    projector_serialization_retries_total: AtomicU64,
-    projector_blocked_total: AtomicU64,
-    reconciler_passes_total: AtomicU64,
-    reconciler_dead_letter_replays_total: AtomicU64,
-    reconciler_mismatches_total: AtomicU64,
+    leader_acquires_total: AtomicCounter,
+    leader_renews_total: AtomicCounter,
+    leader_is_leader: AtomicGauge,
+    leader_lease_epoch: AtomicSignedGauge,
+    projector_events_applied_total: AtomicCounter,
+    projector_transactions_applied_total: AtomicCounter,
+    projector_batches_applied_total: AtomicCounter,
+    projector_erased_skip_total: AtomicCounter,
+    projector_dead_letter_total: AtomicCounter,
+    projector_serialization_retries_total: AtomicCounter,
+    projector_blocked_total: AtomicCounter,
+    reconciler_passes_total: AtomicCounter,
+    reconciler_dead_letter_replays_total: AtomicCounter,
+    reconciler_mismatches_total: AtomicCounter,
 }
 
 /// Shared atomic counters for the leader, Projector and Reconciler loops.
@@ -38,204 +81,200 @@ impl Metrics {
     }
 
     pub fn inc_leader_acquire(&self) {
-        self.inner
-            .leader_acquires_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.leader_acquires_total.inc();
     }
 
     pub fn inc_leader_renew(&self) {
-        self.inner
-            .leader_renews_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.leader_renews_total.inc();
     }
 
     pub fn set_leader_state(&self, is_leader: bool, epoch: Option<i64>) {
-        self.inner
-            .leader_is_leader
-            .store(u64::from(is_leader), Ordering::Relaxed);
+        self.inner.leader_is_leader.set_bool(is_leader);
         if let Some(epoch) = epoch {
-            self.inner
-                .leader_lease_epoch
-                .store(epoch, Ordering::Relaxed);
+            self.inner.leader_lease_epoch.set(epoch);
         }
     }
 
     pub fn add_events_applied(&self, count: u64) {
-        self.inner
-            .projector_events_applied_total
-            .fetch_add(count, Ordering::Relaxed);
+        self.inner.projector_events_applied_total.add(count);
     }
 
     pub fn add_transactions_applied(&self, count: u64) {
-        self.inner
-            .projector_transactions_applied_total
-            .fetch_add(count, Ordering::Relaxed);
+        self.inner.projector_transactions_applied_total.add(count);
     }
 
     pub fn inc_batches_applied(&self) {
-        self.inner
-            .projector_batches_applied_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.projector_batches_applied_total.inc();
     }
 
     pub fn add_erased_skip(&self, count: u64) {
-        self.inner
-            .projector_erased_skip_total
-            .fetch_add(count, Ordering::Relaxed);
+        self.inner.projector_erased_skip_total.add(count);
     }
 
     pub fn add_dead_letter(&self, count: u64) {
-        self.inner
-            .projector_dead_letter_total
-            .fetch_add(count, Ordering::Relaxed);
+        self.inner.projector_dead_letter_total.add(count);
     }
 
     pub fn inc_serialization_retry(&self) {
-        self.inner
-            .projector_serialization_retries_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.projector_serialization_retries_total.inc();
     }
 
     pub fn inc_blocked(&self) {
-        self.inner
-            .projector_blocked_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.projector_blocked_total.inc();
     }
 
     pub fn inc_reconciler_pass(&self) {
-        self.inner
-            .reconciler_passes_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.reconciler_passes_total.inc();
     }
 
     pub fn inc_reconciler_replay(&self) {
-        self.inner
-            .reconciler_dead_letter_replays_total
-            .fetch_add(1, Ordering::Relaxed);
+        self.inner.reconciler_dead_letter_replays_total.inc();
     }
 
     pub fn add_reconciler_mismatches(&self, count: u64) {
-        self.inner
-            .reconciler_mismatches_total
-            .fetch_add(count, Ordering::Relaxed);
+        self.inner.reconciler_mismatches_total.add(count);
     }
 
     pub fn erased_skip_total(&self) -> u64 {
-        self.inner
-            .projector_erased_skip_total
-            .load(Ordering::Relaxed)
+        self.inner.projector_erased_skip_total.load()
     }
 
     pub fn dead_letter_total(&self) -> u64 {
-        self.inner
-            .projector_dead_letter_total
-            .load(Ordering::Relaxed)
+        self.inner.projector_dead_letter_total.load()
     }
 
     pub fn serialization_retries_total(&self) -> u64 {
-        self.inner
-            .projector_serialization_retries_total
-            .load(Ordering::Relaxed)
+        self.inner.projector_serialization_retries_total.load()
     }
 
     pub fn render(&self) -> String {
         let mut output = String::new();
-        macro_rules! counter {
-            ($name:literal, $help:literal, $field:ident) => {
-                let _ = writeln!(output, "# HELP {} {}", $name, $help);
-                let _ = writeln!(output, "# TYPE {} counter", $name);
-                let _ = writeln!(
-                    output,
-                    "{} {}",
-                    $name,
-                    self.inner.$field.load(Ordering::Relaxed)
-                );
-            };
-        }
-        macro_rules! gauge {
-            ($name:literal, $help:literal, $field:ident) => {
-                let _ = writeln!(output, "# HELP {} {}", $name, $help);
-                let _ = writeln!(output, "# TYPE {} gauge", $name);
-                let _ = writeln!(
-                    output,
-                    "{} {}",
-                    $name,
-                    self.inner.$field.load(Ordering::Relaxed)
-                );
-            };
-        }
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_leader_acquires_total",
             "Successful Control Plane leader lease acquisitions.",
-            leader_acquires_total
+            SampleKind::Counter,
+            self.inner.leader_acquires_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_leader_renews_total",
             "Successful Control Plane leader lease renewals.",
-            leader_renews_total
+            SampleKind::Counter,
+            self.inner.leader_renews_total.load(),
         );
-        gauge!(
+        write_sample(
+            &mut output,
             "xfeat_leader_is_leader",
             "1 when this replica currently holds a valid leader lease.",
-            leader_is_leader
+            SampleKind::Gauge,
+            self.inner.leader_is_leader.load(),
         );
-        gauge!(
+        write_sample(
+            &mut output,
             "xfeat_leader_lease_epoch",
             "Last observed leader_leases epoch.",
-            leader_lease_epoch
+            SampleKind::Gauge,
+            self.inner.leader_lease_epoch.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_projector_events_applied_total",
             "Domain events applied to PostgreSQL projections.",
-            projector_events_applied_total
+            SampleKind::Counter,
+            self.inner.projector_events_applied_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_projector_transactions_applied_total",
             "XTDB transactions applied to PostgreSQL projections.",
-            projector_transactions_applied_total
+            SampleKind::Counter,
+            self.inner.projector_transactions_applied_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_projector_batches_applied_total",
             "Projector PG transactions committed.",
-            projector_batches_applied_total
+            SampleKind::Counter,
+            self.inner.projector_batches_applied_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_projector_erased_skip_total",
             "Projector events safely skipped because the entity was erased.",
-            projector_erased_skip_total
+            SampleKind::Counter,
+            self.inner.projector_erased_skip_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_projector_dead_letter_total",
             "Projector poison events quarantined in projector_dead_letter.",
-            projector_dead_letter_total
+            SampleKind::Counter,
+            self.inner.projector_dead_letter_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_projector_serialization_retries_total",
             "Projector whole-transaction retries on 40001/40P01.",
-            projector_serialization_retries_total
+            SampleKind::Counter,
+            self.inner.projector_serialization_retries_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_projector_blocked_total",
             "Projector passes that found or recorded a blocked transaction.",
-            projector_blocked_total
+            SampleKind::Counter,
+            self.inner.projector_blocked_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_reconciler_passes_total",
             "Reconciler passes executed.",
-            reconciler_passes_total
+            SampleKind::Counter,
+            self.inner.reconciler_passes_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_reconciler_dead_letter_replays_total",
             "Successful dead-letter replays driven by the Reconciler.",
-            reconciler_dead_letter_replays_total
+            SampleKind::Counter,
+            self.inner.reconciler_dead_letter_replays_total.load(),
         );
-        counter!(
+        write_sample(
+            &mut output,
             "xfeat_reconciler_mismatches_total",
             "Projection mismatches detected by the Reconciler.",
-            reconciler_mismatches_total
+            SampleKind::Counter,
+            self.inner.reconciler_mismatches_total.load(),
         );
         output
     }
+}
+
+enum SampleKind {
+    Counter,
+    Gauge,
+}
+
+impl SampleKind {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Counter => "counter",
+            Self::Gauge => "gauge",
+        }
+    }
+}
+
+fn write_sample(
+    output: &mut String,
+    name: &str,
+    help: &str,
+    kind: SampleKind,
+    value: impl std::fmt::Display,
+) {
+    let _ = writeln!(output, "# HELP {name} {help}");
+    let _ = writeln!(output, "# TYPE {name} {}", kind.label());
+    let _ = writeln!(output, "{name} {value}");
 }
 
 #[cfg(test)]
@@ -252,5 +291,95 @@ mod tests {
         assert!(rendered.contains("xfeat_leader_is_leader 1"));
         assert!(rendered.contains("xfeat_leader_lease_epoch 4"));
         assert!(rendered.contains("# TYPE xfeat_projector_dead_letter_total counter"));
+    }
+
+    #[test]
+    fn render_matches_exact_fresh_metrics_sequence() {
+        let metrics = Metrics::new();
+        let expected = concat!(
+            "# HELP xfeat_leader_acquires_total Successful Control Plane leader lease acquisitions.\n",
+            "# TYPE xfeat_leader_acquires_total counter\n",
+            "xfeat_leader_acquires_total 0\n",
+            "# HELP xfeat_leader_renews_total Successful Control Plane leader lease renewals.\n",
+            "# TYPE xfeat_leader_renews_total counter\n",
+            "xfeat_leader_renews_total 0\n",
+            "# HELP xfeat_leader_is_leader 1 when this replica currently holds a valid leader lease.\n",
+            "# TYPE xfeat_leader_is_leader gauge\n",
+            "xfeat_leader_is_leader 0\n",
+            "# HELP xfeat_leader_lease_epoch Last observed leader_leases epoch.\n",
+            "# TYPE xfeat_leader_lease_epoch gauge\n",
+            "xfeat_leader_lease_epoch 0\n",
+            "# HELP xfeat_projector_events_applied_total Domain events applied to PostgreSQL projections.\n",
+            "# TYPE xfeat_projector_events_applied_total counter\n",
+            "xfeat_projector_events_applied_total 0\n",
+            "# HELP xfeat_projector_transactions_applied_total XTDB transactions applied to PostgreSQL projections.\n",
+            "# TYPE xfeat_projector_transactions_applied_total counter\n",
+            "xfeat_projector_transactions_applied_total 0\n",
+            "# HELP xfeat_projector_batches_applied_total Projector PG transactions committed.\n",
+            "# TYPE xfeat_projector_batches_applied_total counter\n",
+            "xfeat_projector_batches_applied_total 0\n",
+            "# HELP xfeat_projector_erased_skip_total Projector events safely skipped because the entity was erased.\n",
+            "# TYPE xfeat_projector_erased_skip_total counter\n",
+            "xfeat_projector_erased_skip_total 0\n",
+            "# HELP xfeat_projector_dead_letter_total Projector poison events quarantined in projector_dead_letter.\n",
+            "# TYPE xfeat_projector_dead_letter_total counter\n",
+            "xfeat_projector_dead_letter_total 0\n",
+            "# HELP xfeat_projector_serialization_retries_total Projector whole-transaction retries on 40001/40P01.\n",
+            "# TYPE xfeat_projector_serialization_retries_total counter\n",
+            "xfeat_projector_serialization_retries_total 0\n",
+            "# HELP xfeat_projector_blocked_total Projector passes that found or recorded a blocked transaction.\n",
+            "# TYPE xfeat_projector_blocked_total counter\n",
+            "xfeat_projector_blocked_total 0\n",
+            "# HELP xfeat_reconciler_passes_total Reconciler passes executed.\n",
+            "# TYPE xfeat_reconciler_passes_total counter\n",
+            "xfeat_reconciler_passes_total 0\n",
+            "# HELP xfeat_reconciler_dead_letter_replays_total Successful dead-letter replays driven by the Reconciler.\n",
+            "# TYPE xfeat_reconciler_dead_letter_replays_total counter\n",
+            "xfeat_reconciler_dead_letter_replays_total 0\n",
+            "# HELP xfeat_reconciler_mismatches_total Projection mismatches detected by the Reconciler.\n",
+            "# TYPE xfeat_reconciler_mismatches_total counter\n",
+            "xfeat_reconciler_mismatches_total 0\n",
+        );
+        assert_eq!(metrics.render(), expected);
+    }
+
+    #[test]
+    fn counter_and_gauge_wrappers_accumulate_and_store() {
+        let counter = AtomicCounter::default();
+        counter.add(2);
+        counter.inc();
+        assert_eq!(counter.load(), 3);
+
+        let gauge = AtomicGauge::default();
+        gauge.set_bool(true);
+        assert_eq!(gauge.load(), 1);
+        gauge.set_bool(false);
+        assert_eq!(gauge.load(), 0);
+
+        let signed_gauge = AtomicSignedGauge::default();
+        signed_gauge.set(-7);
+        assert_eq!(signed_gauge.load(), -7);
+    }
+
+    #[test]
+    fn set_leader_state_preserves_epoch_when_epoch_is_none() {
+        let metrics = Metrics::new();
+        metrics.set_leader_state(true, Some(9));
+        metrics.set_leader_state(false, None);
+        let rendered = metrics.render();
+        assert!(rendered.contains("xfeat_leader_is_leader 0\n"));
+        assert!(rendered.contains("xfeat_leader_lease_epoch 9\n"));
+        metrics.set_leader_state(true, Some(12));
+        let rendered = metrics.render();
+        assert!(rendered.contains("xfeat_leader_is_leader 1\n"));
+        assert!(rendered.contains("xfeat_leader_lease_epoch 12\n"));
+    }
+
+    #[test]
+    fn render_formats_negative_leader_lease_epoch() {
+        let metrics = Metrics::new();
+        metrics.set_leader_state(true, Some(-3));
+        let rendered = metrics.render();
+        assert!(rendered.contains("xfeat_leader_lease_epoch -3\n"));
     }
 }

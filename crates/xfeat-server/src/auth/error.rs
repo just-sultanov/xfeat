@@ -1,5 +1,6 @@
 //! Authentication errors mapped to the unified API error envelope.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
@@ -161,22 +162,27 @@ impl From<AuthError> for AppError {
     }
 }
 
+const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
+const SQLSTATE_INVALID_PARAMETER_VALUE: &str = "22023";
+
+fn sqlstate(error: &sqlx::Error) -> Option<Cow<'_, str>> {
+    error
+        .as_database_error()
+        .and_then(|database_error| database_error.code())
+}
+
 impl From<sqlx::Error> for AuthError {
     fn from(error: sqlx::Error) -> Self {
-        if let Some(code) = error
-            .as_database_error()
-            .and_then(|database_error| database_error.code())
-        {
-            if code == "42501" {
-                return Self::forbidden("AUTH_DENIED", "authentication operation was denied")
-                    .with_reason(error.to_string());
+        match sqlstate(&error).as_deref() {
+            Some(SQLSTATE_INSUFFICIENT_PRIVILEGE) => {
+                Self::forbidden("AUTH_DENIED", "authentication operation was denied")
+                    .with_reason(error.to_string())
             }
-            if code == "22023" {
-                return Self::validation("invalid authentication input")
-                    .with_reason(error.to_string());
+            Some(SQLSTATE_INVALID_PARAMETER_VALUE) => {
+                Self::validation("invalid authentication input").with_reason(error.to_string())
             }
+            _ => Self::unavailable(error.to_string()),
         }
-        Self::unavailable(error.to_string())
     }
 }
 
@@ -202,8 +208,125 @@ impl From<serde_json::Error> for AuthError {
 }
 
 pub fn is_sqlstate_denied(error: &sqlx::Error) -> bool {
-    error
-        .as_database_error()
-        .and_then(|database_error| database_error.code())
-        .is_some_and(|code| code == "42501")
+    sqlstate(error).is_some_and(|code| code == SQLSTATE_INSUFFICIENT_PRIVILEGE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::error::DatabaseError;
+    use sqlx::error::ErrorKind;
+
+    #[derive(Debug)]
+    struct StubDatabaseError {
+        code: Option<String>,
+    }
+
+    impl fmt::Display for StubDatabaseError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "stub database failure")
+        }
+    }
+
+    impl Error for StubDatabaseError {}
+
+    impl DatabaseError for StubDatabaseError {
+        fn code(&self) -> Option<Cow<'_, str>> {
+            self.code.as_deref().map(Cow::Borrowed)
+        }
+
+        fn message(&self) -> &str {
+            "stub database failure"
+        }
+
+        fn kind(&self) -> ErrorKind {
+            ErrorKind::Other
+        }
+
+        fn as_error(&self) -> &(dyn Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn Error + Send + Sync + 'static> {
+            self
+        }
+    }
+
+    fn database_error(code: Option<&str>) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(StubDatabaseError {
+            code: code.map(str::to_string),
+        }))
+    }
+
+    #[test]
+    fn insufficient_privilege_maps_to_forbidden() {
+        let error = AuthError::from(database_error(Some("42501")));
+        assert_eq!(error.status(), 403);
+        assert_eq!(error.code(), "AUTH_DENIED");
+        assert_eq!(error.message(), "authentication operation was denied");
+        assert!(!error.retryable());
+        assert!(
+            error
+                .reason()
+                .is_some_and(|reason| reason.contains("stub database failure"))
+        );
+        assert!(is_sqlstate_denied(&database_error(Some("42501"))));
+    }
+
+    #[test]
+    fn invalid_parameter_value_maps_to_validation() {
+        let error = AuthError::from(database_error(Some("22023")));
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "VALIDATION_FAILED");
+        assert_eq!(error.message(), "invalid authentication input");
+        assert!(!error.retryable());
+        assert!(
+            error
+                .reason()
+                .is_some_and(|reason| reason.contains("stub database failure"))
+        );
+    }
+
+    #[test]
+    fn unknown_or_missing_sqlstate_maps_to_unavailable() {
+        for code in [Some("99999"), None] {
+            let error = AuthError::from(database_error(code));
+            assert_eq!(error.status(), 503);
+            assert_eq!(error.code(), "UNAVAILABLE");
+            assert_eq!(error.message(), "authentication service unavailable");
+            assert!(error.retryable());
+        }
+    }
+
+    #[test]
+    fn only_insufficient_privilege_is_sqlstate_denied() {
+        assert!(is_sqlstate_denied(&database_error(Some("42501"))));
+        assert!(!is_sqlstate_denied(&database_error(Some("22023"))));
+        assert!(!is_sqlstate_denied(&database_error(Some("99999"))));
+        assert!(!is_sqlstate_denied(&database_error(None)));
+        let non_database = sqlx::Error::PoolClosed;
+        assert!(!is_sqlstate_denied(&non_database));
+    }
+
+    #[test]
+    fn pg_error_reuses_database_mapping_and_non_database_is_unavailable() {
+        let database = AuthError::from(PgError::Database(database_error(Some("42501"))));
+        assert_eq!(database.status(), 403);
+        assert_eq!(database.code(), "AUTH_DENIED");
+        assert!(!database.retryable());
+        assert!(
+            database
+                .reason()
+                .is_some_and(|reason| reason.contains("stub database failure"))
+        );
+
+        let non_database = AuthError::from(PgError::InvalidTenantContext);
+        assert_eq!(non_database.status(), 503);
+        assert_eq!(non_database.code(), "UNAVAILABLE");
+        assert!(non_database.retryable());
+    }
 }

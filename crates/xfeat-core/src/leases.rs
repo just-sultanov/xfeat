@@ -14,6 +14,14 @@ pub const RUN_LEASE_HEARTBEAT_SECONDS: u64 = 6;
 /// Two-phase `ClaimRun` reservation TTL.
 pub const CLAIM_TTL_SECONDS: u64 = 15;
 
+const _: () = {
+    assert!(LEADER_LEASE_HEARTBEAT_SECONDS < LEADER_LEASE_TTL_SECONDS);
+    assert!(RUN_LEASE_HEARTBEAT_SECONDS < RUN_LEASE_TTL_SECONDS);
+    assert!(LEADER_LEASE_TTL_SECONDS != RUN_LEASE_TTL_SECONDS);
+    assert!(LEADER_LEASE_HEARTBEAT_SECONDS != RUN_LEASE_HEARTBEAT_SECONDS);
+    assert!(CLAIM_TTL_SECONDS == 15);
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

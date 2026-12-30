@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::s3::{S3Client, S3Error, S3Response};
+use crate::tenant_context::hex_encode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -213,7 +214,7 @@ impl ErasureLedger {
     }
 
     pub fn manifest_key(organization_id: Uuid, event_id: &str) -> String {
-        format!("organizations/{organization_id}/erasure/segments/{event_id}.json.sig.json")
+        manifest_key_for_segment(&Self::segment_key(organization_id, event_id))
     }
 
     /// Appends a stage event idempotently: if the deterministic event object
@@ -226,43 +227,68 @@ impl ErasureLedger {
         payload.validate()?;
         let segment_key = Self::segment_key(payload.organization_id, &payload.event_id);
         let manifest_key = Self::manifest_key(payload.organization_id, &payload.event_id);
-        if let Some(response) = self
-            .s3
-            .get_object_in_bucket_optional(self.s3.bucket(), &segment_key, None)
+        if let Some(existing) = self
+            .load_existing_event(payload, &segment_key, &manifest_key)
             .await?
         {
-            let version_id = version_id_from(&response, &segment_key)?;
-            let event = decode_event(&response.body)?;
-            if event.payload != *payload {
-                return Err(S3Error::Protocol(format!(
-                    "existing ledger event {} has different payload",
-                    payload.event_id
-                )));
-            }
-            let receipt = self
-                .verify_stored_event(&event, &version_id, &segment_key, &manifest_key)
-                .await?;
-            return Ok((event, receipt));
+            return Ok(existing);
         }
+        self.publish_segment_and_manifest(payload, &segment_key, &manifest_key)
+            .await
+    }
 
+    async fn load_existing_event(
+        &self,
+        payload: &LedgerEventPayload,
+        segment_key: &str,
+        manifest_key: &str,
+    ) -> Result<Option<(LedgerEvent, LedgerReceipt)>, S3Error> {
+        let Some(response) = self
+            .s3
+            .get_object_in_bucket_optional(self.s3.bucket(), segment_key, None)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let version_id = version_id_from(&response, segment_key)?;
+        let event = decode_event(&response.body)?;
+        if event.payload != *payload {
+            return Err(S3Error::Protocol(format!(
+                "existing ledger event {} has different payload",
+                payload.event_id
+            )));
+        }
+        let receipt = self
+            .verify_stored_event(&event, &version_id, segment_key, manifest_key)
+            .await?;
+        Ok(Some((event, receipt)))
+    }
+
+    async fn publish_segment_and_manifest(
+        &self,
+        payload: &LedgerEventPayload,
+        segment_key: &str,
+        manifest_key: &str,
+    ) -> Result<(LedgerEvent, LedgerReceipt), S3Error> {
         let payload_bytes = serde_json::to_vec(payload)
             .map_err(|error| S3Error::Protocol(format!("serialize payload: {error}")))?;
-        let payload_checksum = sha256_hex(&payload_bytes);
+        let payload_checksum_sha256 = sha256_hex(&payload_bytes);
         let event = LedgerEvent {
             payload: payload.clone(),
-            checksum_sha256: payload_checksum.clone(),
+            checksum_sha256: payload_checksum_sha256.clone(),
         };
         let segment_bytes = serde_json::to_vec(&event)
             .map_err(|error| S3Error::Protocol(format!("serialize event: {error}")))?;
         let segment_sha256 = sha256_hex(&segment_bytes);
         let signature = self.signing_key.sign(&segment_bytes);
+        let signature_hex = hex_encode(&signature.to_bytes());
         let manifest = SignedSegmentManifest {
             schema_version: 1,
             event_id: payload.event_id.clone(),
             key_id: self.key_id.clone(),
             segment_sha256: segment_sha256.clone(),
-            payload_checksum_sha256: payload_checksum,
-            signature_ed25519_hex: hex_encode(&signature.to_bytes()),
+            payload_checksum_sha256,
+            signature_ed25519_hex: signature_hex.clone(),
         };
         let manifest_bytes = serde_json::to_vec(&manifest)
             .map_err(|error| S3Error::Protocol(format!("serialize manifest: {error}")))?;
@@ -273,55 +299,78 @@ impl ErasureLedger {
             ("x-amz-object-lock-retain-until-date", retain_until.as_str()),
             ("x-amz-object-lock-legal-hold", "ON"),
         ];
-        let segment_put = self
-            .s3
-            .put_object(&segment_key, &segment_bytes, &headers)
+        self.put_worm_object(segment_key, &segment_bytes, &headers)
             .await?;
-        if !(200..300).contains(&segment_put.status) {
-            return Err(S3Error::Http {
-                status: segment_put.status,
-                body: segment_put.body_text(),
-            });
-        }
-        let manifest_put = self
-            .s3
-            .put_object(&manifest_key, &manifest_bytes, &headers)
+        self.put_worm_object(manifest_key, &manifest_bytes, &headers)
             .await?;
-        if !(200..300).contains(&manifest_put.status) {
-            return Err(S3Error::Http {
-                status: manifest_put.status,
-                body: manifest_put.body_text(),
-            });
-        }
+        self.read_after_write(
+            payload,
+            segment_key,
+            manifest_key,
+            &segment_sha256,
+            &signature_hex,
+        )
+        .await
+    }
 
+    async fn put_worm_object(
+        &self,
+        key: &str,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> Result<(), S3Error> {
+        let response = self.s3.put_object(key, body, headers).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(S3Error::Http {
+                status: response.status,
+                body: response.body_text(),
+            });
+        }
+        Ok(())
+    }
+
+    async fn read_after_write(
+        &self,
+        payload: &LedgerEventPayload,
+        segment_key: &str,
+        manifest_key: &str,
+        segment_sha256: &str,
+        signature_hex: &str,
+    ) -> Result<(LedgerEvent, LedgerReceipt), S3Error> {
         // Read-after-write verification: fetch both objects back from WORM and
         // verify checksum, manifest and Ed25519 signature before returning.
-        let segment_get = self.s3.get_object(&segment_key).await?;
-        let manifest_get = self.s3.get_object(&manifest_key).await?;
-        verify_segment_bytes(
+        let segment_get = self.s3.get_object(segment_key).await?;
+        let manifest_get = self.s3.get_object(manifest_key).await?;
+        let verified_segment = verify_segment_bytes(
             &segment_get.body,
             &manifest_get.body,
             &self.signing_key.verifying_key(),
             &self.key_id,
         )
         .map_err(|error| S3Error::Protocol(error.to_string()))?;
-        let stored_event = decode_event(&segment_get.body)?;
+        let stored_event = verified_segment.event;
         if stored_event.payload != *payload {
             return Err(S3Error::Protocol(
                 "read-after-write returned a different ledger payload".to_string(),
             ));
         }
-        let segment_version_id = version_id_from(&segment_get, &segment_key)?;
-        let manifest_version_id = version_id_from(&manifest_get, &manifest_key)?;
-        let receipt = build_receipt(
-            &stored_event.payload,
-            &segment_key,
-            &segment_version_id,
-            &manifest_key,
-            &manifest_version_id,
-            &segment_sha256,
-            &hex_encode(&signature.to_bytes()),
-        )?;
+        let segment_version_id = version_id_from(&segment_get, segment_key)?;
+        let manifest_version_id = version_id_from(&manifest_get, manifest_key)?;
+        let stored_segment = StoredSegment {
+            object: StoredObject {
+                key: segment_key,
+                version_id: &segment_version_id,
+            },
+            sha256: segment_sha256,
+        };
+        let stored_manifest = StoredManifest {
+            object: StoredObject {
+                key: manifest_key,
+                version_id: &manifest_version_id,
+            },
+            signature_hex,
+        };
+        let receipt = build_receipt(&stored_event, &stored_segment, &stored_manifest)?;
         Ok((stored_event, receipt))
     }
 
@@ -333,30 +382,33 @@ impl ErasureLedger {
         manifest_key: &str,
     ) -> Result<LedgerReceipt, S3Error> {
         let manifest_get = self.s3.get_object(manifest_key).await?;
-        let manifest: SignedSegmentManifest = serde_json::from_slice(&manifest_get.body)
-            .map_err(|error| S3Error::Protocol(format!("parse manifest: {error}")))?;
+        let manifest = parse_manifest(&manifest_get.body)?;
         let segment_get = self
             .s3
             .get_object_in_bucket(self.s3.bucket(), segment_key, Some(segment_version_id))
             .await?;
-        verify_event_and_manifest(
+        let verified_segment = verify_manifest_and_segment(
             &segment_get.body,
             &manifest,
             &self.signing_key.verifying_key(),
             &self.key_id,
-        )
-        .map_err(|error| S3Error::Protocol(error.to_string()))?;
+        )?;
         let manifest_version_id = version_id_from(&manifest_get, manifest_key)?;
-        let segment_sha256 = sha256_hex(&segment_get.body);
-        build_receipt(
-            &event.payload,
-            segment_key,
-            segment_version_id,
-            manifest_key,
-            &manifest_version_id,
-            &segment_sha256,
-            &manifest.signature_ed25519_hex,
-        )
+        let stored_segment = StoredSegment {
+            object: StoredObject {
+                key: segment_key,
+                version_id: segment_version_id,
+            },
+            sha256: &verified_segment.segment_sha256,
+        };
+        let stored_manifest = StoredManifest {
+            object: StoredObject {
+                key: manifest_key,
+                version_id: &manifest_version_id,
+            },
+            signature_hex: &manifest.signature_ed25519_hex,
+        };
+        build_receipt(event, &stored_segment, &stored_manifest)
     }
 
     /// Lists and verifies every ledger event under `prefix` (default full
@@ -366,42 +418,54 @@ impl ErasureLedger {
         prefix: &str,
     ) -> Result<Vec<(LedgerEvent, LedgerReceipt)>, VerifyError> {
         let listed = self.s3.list_objects(prefix).await?;
-        let mut events = Vec::new();
+        let mut events = Vec::with_capacity(listed.keys.len());
         for key in listed.keys {
-            if !key.contains("/erasure/segments/")
-                || !key.ends_with(".json")
-                || key.ends_with(".sig.json")
-            {
+            if !is_segment_key(&key) {
                 continue;
             }
             let segment_get = self.s3.get_object(&key).await?;
-            let manifest_key = format!("{key}.sig.json");
+            let manifest_key = manifest_key_for_segment(&key);
             let manifest_get = self.s3.get_object(&manifest_key).await?;
-            verify_segment_bytes(
+            let manifest = parse_manifest(&manifest_get.body)
+                .map_err(|error| VerifyError::Signature(error.to_string()))?;
+            let verified_segment = verify_event_and_manifest(
                 &segment_get.body,
-                &manifest_get.body,
+                &manifest,
                 &self.signing_key.verifying_key(),
                 &self.key_id,
-            )
-            .map_err(|error| VerifyError::Signature(error.to_string()))?;
-            let event = decode_event(&segment_get.body)?;
+            )?;
+            let event = verified_segment.event;
             let segment_version_id = version_id_from(&segment_get, &key)
                 .map_err(|error| VerifyError::Header(error.to_string()))?;
             let manifest_version_id = version_id_from(&manifest_get, &manifest_key)
                 .map_err(|error| VerifyError::Header(error.to_string()))?;
-            let receipt = build_receipt(
-                &event.payload,
-                &key,
-                &segment_version_id,
-                &manifest_key,
-                &manifest_version_id,
-                &sha256_hex(&segment_get.body),
-                &manifest_signature_hex(&manifest_get.body)?,
-            )?;
+            let stored_segment = StoredSegment {
+                object: StoredObject {
+                    key: &key,
+                    version_id: &segment_version_id,
+                },
+                sha256: &verified_segment.segment_sha256,
+            };
+            let stored_manifest = StoredManifest {
+                object: StoredObject {
+                    key: &manifest_key,
+                    version_id: &manifest_version_id,
+                },
+                signature_hex: &manifest.signature_ed25519_hex,
+            };
+            let receipt = build_receipt(&event, &stored_segment, &stored_manifest)?;
             events.push((event, receipt));
         }
-        events
-            .sort_by_key(|(event, _)| (event.payload.recorded_at, event.payload.event_id.clone()));
+        events.sort_by(|(left_event, _), (right_event, _)| {
+            (
+                left_event.payload.recorded_at,
+                left_event.payload.event_id.as_str(),
+            )
+                .cmp(&(
+                    right_event.payload.recorded_at,
+                    right_event.payload.event_id.as_str(),
+                ))
+        });
         Ok(events)
     }
 }
@@ -422,10 +486,22 @@ fn decode_event(segment_bytes: &[u8]) -> Result<LedgerEvent, S3Error> {
     Ok(event)
 }
 
-fn manifest_signature_hex(manifest_bytes: &[u8]) -> Result<String, S3Error> {
-    let manifest: SignedSegmentManifest = serde_json::from_slice(manifest_bytes)
-        .map_err(|error| S3Error::Protocol(format!("parse manifest: {error}")))?;
-    Ok(manifest.signature_ed25519_hex)
+fn is_segment_key(key: &str) -> bool {
+    key.contains("/erasure/segments/") && key.ends_with(".json") && !key.ends_with(".sig.json")
+}
+
+fn manifest_key_for_segment(segment_key: &str) -> String {
+    format!("{segment_key}.sig.json")
+}
+
+fn parse_manifest(manifest_bytes: &[u8]) -> Result<SignedSegmentManifest, S3Error> {
+    serde_json::from_slice(manifest_bytes)
+        .map_err(|error| S3Error::Protocol(format!("parse manifest: {error}")))
+}
+
+struct VerifiedSegment {
+    event: LedgerEvent,
+    segment_sha256: String,
 }
 
 fn verify_segment_bytes(
@@ -433,9 +509,27 @@ fn verify_segment_bytes(
     manifest_bytes: &[u8],
     verifying_key: &VerifyingKey,
     expected_key_id: &str,
-) -> Result<LedgerEvent, S3Error> {
-    let manifest: SignedSegmentManifest = serde_json::from_slice(manifest_bytes)
-        .map_err(|error| S3Error::Protocol(format!("parse manifest: {error}")))?;
+) -> Result<VerifiedSegment, S3Error> {
+    let manifest = parse_manifest(manifest_bytes)?;
+    verify_manifest_and_segment(segment_bytes, &manifest, verifying_key, expected_key_id)
+}
+
+fn verify_event_and_manifest(
+    segment_bytes: &[u8],
+    manifest: &SignedSegmentManifest,
+    verifying_key: &VerifyingKey,
+    expected_key_id: &str,
+) -> Result<VerifiedSegment, VerifyError> {
+    verify_manifest_and_segment(segment_bytes, manifest, verifying_key, expected_key_id)
+        .map_err(|error| VerifyError::Signature(error.to_string()))
+}
+
+fn verify_manifest_and_segment(
+    segment_bytes: &[u8],
+    manifest: &SignedSegmentManifest,
+    verifying_key: &VerifyingKey,
+    expected_key_id: &str,
+) -> Result<VerifiedSegment, S3Error> {
     if manifest.key_id != expected_key_id {
         return Err(S3Error::Protocol(format!(
             "manifest key_id {} does not match pinned key_id {expected_key_id}",
@@ -462,65 +556,43 @@ fn verify_segment_bytes(
     verifying_key
         .verify(segment_bytes, &signature)
         .map_err(|_| S3Error::Protocol("Ed25519 signature verification failed".to_string()))?;
-    Ok(event)
+    Ok(VerifiedSegment {
+        event,
+        segment_sha256,
+    })
 }
 
-fn verify_event_and_manifest(
-    segment_bytes: &[u8],
-    manifest: &SignedSegmentManifest,
-    verifying_key: &VerifyingKey,
-    expected_key_id: &str,
-) -> Result<(), VerifyError> {
-    if manifest.key_id != expected_key_id {
-        return Err(VerifyError::Signature(format!(
-            "manifest key_id {} does not match pinned key_id {expected_key_id}",
-            manifest.key_id
-        )));
-    }
-    let event =
-        decode_event(segment_bytes).map_err(|error| VerifyError::Signature(error.to_string()))?;
-    if sha256_hex(segment_bytes) != manifest.segment_sha256 {
-        return Err(VerifyError::Signature(
-            "segment sha256 mismatch".to_string(),
-        ));
-    }
-    if event.payload.event_id != manifest.event_id
-        || event.checksum_sha256 != manifest.payload_checksum_sha256
-    {
-        return Err(VerifyError::Signature(
-            "manifest metadata mismatch".to_string(),
-        ));
-    }
-    let signature_bytes = decode_hex(&manifest.signature_ed25519_hex)
-        .map_err(|error| VerifyError::Signature(error.to_string()))?;
-    let signature = Signature::from_slice(&signature_bytes)
-        .map_err(|_| VerifyError::Signature("invalid signature encoding".to_string()))?;
-    verifying_key
-        .verify(segment_bytes, &signature)
-        .map_err(|_| VerifyError::Signature("Ed25519 verification failed".to_string()))?;
-    Ok(())
+struct StoredObject<'a> {
+    key: &'a str,
+    version_id: &'a str,
+}
+
+struct StoredSegment<'a> {
+    object: StoredObject<'a>,
+    sha256: &'a str,
+}
+
+struct StoredManifest<'a> {
+    object: StoredObject<'a>,
+    signature_hex: &'a str,
 }
 
 fn build_receipt(
-    payload: &LedgerEventPayload,
-    segment_key: &str,
-    segment_version_id: &str,
-    manifest_key: &str,
-    manifest_version_id: &str,
-    segment_sha256: &str,
-    signature_hex: &str,
+    event: &LedgerEvent,
+    segment: &StoredSegment<'_>,
+    manifest: &StoredManifest<'_>,
 ) -> Result<LedgerReceipt, S3Error> {
     let body = ReceiptBody {
         schema_version: 1,
-        event_id: payload.event_id.clone(),
-        organization_id: payload.organization_id,
-        segment_key: segment_key.to_string(),
-        segment_version_id: segment_version_id.to_string(),
-        manifest_key: manifest_key.to_string(),
-        manifest_version_id: manifest_version_id.to_string(),
-        segment_sha256: segment_sha256.to_string(),
-        payload_checksum_sha256: payload_checksum(payload)?,
-        signature_ed25519_hex: signature_hex.to_string(),
+        event_id: event.payload.event_id.clone(),
+        organization_id: event.payload.organization_id,
+        segment_key: segment.object.key.to_string(),
+        segment_version_id: segment.object.version_id.to_string(),
+        manifest_key: manifest.object.key.to_string(),
+        manifest_version_id: manifest.object.version_id.to_string(),
+        segment_sha256: segment.sha256.to_string(),
+        payload_checksum_sha256: event.checksum_sha256.clone(),
+        signature_ed25519_hex: manifest.signature_hex.to_string(),
     };
     let body_bytes = serde_json::to_vec(&body)
         .map_err(|error| S3Error::Protocol(format!("serialize receipt: {error}")))?;
@@ -529,12 +601,6 @@ fn build_receipt(
         body,
         receipt_sha256,
     })
-}
-
-fn payload_checksum(payload: &LedgerEventPayload) -> Result<String, S3Error> {
-    let bytes = serde_json::to_vec(payload)
-        .map_err(|error| S3Error::Protocol(format!("serialize payload: {error}")))?;
-    Ok(sha256_hex(&bytes))
 }
 
 fn version_id_from(response: &S3Response, key: &str) -> Result<String, S3Error> {
@@ -553,26 +619,16 @@ fn sha256_hex(data: &[u8]) -> String {
     hex_encode(&hasher.finalize())
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push_str(&format!("{byte:02x}"));
-    }
-    output
-}
-
 fn decode_hex(value: &str) -> Result<Vec<u8>, S3Error> {
     if !value.len().is_multiple_of(2) {
         return Err(S3Error::Protocol("hex string has odd length".to_string()));
     }
-    let mut bytes = Vec::with_capacity(value.len() / 2);
     let raw = value.as_bytes();
-    let mut index = 0;
-    while index < raw.len() {
-        let high = hex_nibble(raw[index])?;
-        let low = hex_nibble(raw[index + 1])?;
+    let mut bytes = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.as_chunks::<2>().0 {
+        let high = hex_nibble(pair[0])?;
+        let low = hex_nibble(pair[1])?;
         bytes.push((high << 4) | low);
-        index += 2;
     }
     Ok(bytes)
 }
@@ -666,5 +722,94 @@ mod tests {
                 assert!(verifying_key.verify(b"tampered", &sig).is_err());
             }
         }
+    }
+
+    #[test]
+    fn decode_hex_rejects_odd_length_and_invalid_characters() {
+        match decode_hex("abc") {
+            Err(S3Error::Protocol(message)) => assert_eq!(message, "hex string has odd length"),
+            other => panic!("expected protocol error, got {other:?}"),
+        }
+        match decode_hex("0g") {
+            Err(S3Error::Protocol(message)) => {
+                assert_eq!(message, "invalid hex character: g");
+            }
+            other => panic!("expected protocol error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn receipt_digest_and_serialization_are_stable() {
+        let organization_id = Uuid::nil();
+        let event_id = "event-1";
+        let segment_key =
+            "organizations/00000000-0000-0000-0000-000000000000/erasure/segments/event-1.json";
+        let manifest_key = "organizations/00000000-0000-0000-0000-000000000000/erasure/segments/event-1.json.sig.json";
+        let segment_sha256 = "aa".repeat(32);
+        let payload_checksum_sha256 = "bb".repeat(32);
+        let signature_hex = "cc".repeat(64);
+        let event = LedgerEvent {
+            payload: LedgerEventPayload {
+                schema_version: 1,
+                event_id: event_id.to_string(),
+                erasure_request_id: Uuid::nil(),
+                organization_id,
+                stage: LedgerStage::Requested,
+                subject_kind: "user_pii".to_string(),
+                target_ids: vec![Uuid::nil()],
+                organization_member_ids: vec![Uuid::nil()],
+                erasure_tx_id: None,
+                recorded_at: DateTime::<Utc>::UNIX_EPOCH,
+            },
+            checksum_sha256: payload_checksum_sha256.clone(),
+        };
+        let stored_segment = StoredSegment {
+            object: StoredObject {
+                key: segment_key,
+                version_id: "segment-version-1",
+            },
+            sha256: &segment_sha256,
+        };
+        let stored_manifest = StoredManifest {
+            object: StoredObject {
+                key: manifest_key,
+                version_id: "manifest-version-1",
+            },
+            signature_hex: &signature_hex,
+        };
+        let Ok(receipt) = build_receipt(&event, &stored_segment, &stored_manifest) else {
+            panic!("build_receipt failed");
+        };
+        assert_eq!(
+            receipt.receipt_sha256,
+            "9261046751ff49752abba59bf5dbc897422d0c5e5833436fb3d8c0153019cc6b"
+        );
+        assert_eq!(
+            receipt.receipt_sha256_hex(),
+            "9261046751ff49752abba59bf5dbc897422d0c5e5833436fb3d8c0153019cc6b"
+        );
+        assert_eq!(receipt.body.schema_version, 1);
+        assert_eq!(receipt.body.event_id, event_id);
+        assert_eq!(receipt.body.organization_id, organization_id);
+        assert_eq!(receipt.body.segment_key, segment_key);
+        assert_eq!(receipt.body.segment_version_id, "segment-version-1");
+        assert_eq!(receipt.body.manifest_key, manifest_key);
+        assert_eq!(receipt.body.manifest_version_id, "manifest-version-1");
+        assert_eq!(receipt.body.segment_sha256, segment_sha256);
+        assert_eq!(
+            receipt.body.payload_checksum_sha256,
+            payload_checksum_sha256
+        );
+        assert_eq!(receipt.body.signature_ed25519_hex, signature_hex);
+        let expected_body = r#"{"schema_version":1,"event_id":"event-1","organization_id":"00000000-0000-0000-0000-000000000000","segment_key":"organizations/00000000-0000-0000-0000-000000000000/erasure/segments/event-1.json","segment_version_id":"segment-version-1","manifest_key":"organizations/00000000-0000-0000-0000-000000000000/erasure/segments/event-1.json.sig.json","manifest_version_id":"manifest-version-1","segment_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","payload_checksum_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","signature_ed25519_hex":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}"#;
+        let Ok(body_bytes) = serde_json::to_vec(&receipt.body) else {
+            panic!("serialize receipt body failed");
+        };
+        assert_eq!(String::from_utf8_lossy(&body_bytes), expected_body);
+        let expected_receipt = r#"{"schema_version":1,"event_id":"event-1","organization_id":"00000000-0000-0000-0000-000000000000","segment_key":"organizations/00000000-0000-0000-0000-000000000000/erasure/segments/event-1.json","segment_version_id":"segment-version-1","manifest_key":"organizations/00000000-0000-0000-0000-000000000000/erasure/segments/event-1.json.sig.json","manifest_version_id":"manifest-version-1","segment_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","payload_checksum_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","signature_ed25519_hex":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","receipt_sha256":"9261046751ff49752abba59bf5dbc897422d0c5e5833436fb3d8c0153019cc6b"}"#;
+        let Ok(receipt_bytes) = serde_json::to_vec(&receipt) else {
+            panic!("serialize receipt failed");
+        };
+        assert_eq!(String::from_utf8_lossy(&receipt_bytes), expected_receipt);
     }
 }

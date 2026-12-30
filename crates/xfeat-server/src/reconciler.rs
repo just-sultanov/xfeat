@@ -10,6 +10,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::Mutex;
+use tokio_postgres::Row;
 use uuid::Uuid;
 use xfeat_core::OrganizationId;
 use xfeat_pg::{TenantPrincipal, TenantSigner, TenantTx};
@@ -94,6 +95,49 @@ struct ProjectionOrganizationState {
     projects: HashSet<Uuid>,
     tasks: HashSet<Uuid>,
     runs: HashSet<Uuid>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompareOutcome {
+    compared: u64,
+    xtdb_checksum: String,
+    postgres_checksum: String,
+    mismatches: Vec<ReconcileMismatch>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntityKind {
+    Project,
+    Task,
+    Run,
+}
+
+impl EntityKind {
+    const ALL: [Self; 3] = [Self::Project, Self::Task, Self::Run];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Task => "task",
+            Self::Run => "run",
+        }
+    }
+
+    fn xtdb_table(self) -> &'static str {
+        match self {
+            Self::Project => "projects",
+            Self::Task => "tasks",
+            Self::Run => "runs",
+        }
+    }
+
+    fn pg_ids(self, pg_state: &ProjectionOrganizationState) -> &HashSet<Uuid> {
+        match self {
+            Self::Project => &pg_state.projects,
+            Self::Task => &pg_state.tasks,
+            Self::Run => &pg_state.runs,
+        }
+    }
 }
 
 pub struct Reconciler {
@@ -250,36 +294,27 @@ impl Reconciler {
         client: &XtdbClient,
         pg_state: &ProjectionOrganizationState,
         touched: &HashMap<String, HashSet<Uuid>>,
-    ) -> Result<(u64, u64, String, String, Vec<ReconcileMismatch>), ProjectorError> {
+    ) -> Result<CompareOutcome, ProjectorError> {
         let mut xtdb_all: HashMap<String, HashSet<Uuid>> = HashMap::new();
-        xtdb_all.insert(
-            "project".to_string(),
-            Self::xtdb_current_ids(client, "projects").await?,
-        );
-        xtdb_all.insert(
-            "task".to_string(),
-            Self::xtdb_current_ids(client, "tasks").await?,
-        );
-        xtdb_all.insert(
-            "run".to_string(),
-            Self::xtdb_current_ids(client, "runs").await?,
-        );
+        for kind in EntityKind::ALL {
+            xtdb_all.insert(
+                kind.as_str().to_string(),
+                Self::xtdb_current_ids(client, kind.xtdb_table()).await?,
+            );
+        }
 
         let mut compared = 0_u64;
         let mut xtdb_entries = Vec::new();
         let mut pg_entries = Vec::new();
         let mut mismatches = Vec::new();
 
-        for entity_type in ["project", "task", "run"] {
+        for kind in EntityKind::ALL {
+            let entity_type = kind.as_str();
             let Some(touched_ids) = touched.get(entity_type) else {
                 continue;
             };
             let current_ids = xtdb_all.get(entity_type);
-            let pg_ids = match entity_type {
-                "project" => &pg_state.projects,
-                "task" => &pg_state.tasks,
-                _ => &pg_state.runs,
-            };
+            let pg_ids = kind.pg_ids(pg_state);
             for id in touched_ids {
                 let exists_in_xtdb = current_ids.is_some_and(|ids| ids.contains(id));
                 let exists_in_pg = pg_ids.contains(id);
@@ -300,14 +335,26 @@ impl Reconciler {
             }
         }
         let xtdb_checksum = Self::checksum(xtdb_entries);
-        let pg_checksum = Self::checksum(pg_entries);
-        Ok((
+        let postgres_checksum = Self::checksum(pg_entries);
+        Ok(CompareOutcome {
             compared,
-            mismatches.len() as u64,
             xtdb_checksum,
-            pg_checksum,
+            postgres_checksum,
             mismatches,
-        ))
+        })
+    }
+
+    fn parse_entity_event_row(row: &Row) -> Result<(String, Uuid), ProjectorError> {
+        let entity_type: String = row
+            .try_get("entity_type")
+            .map_err(|error| ProjectorError::Invalid(format!("reading entity_type: {error}")))?;
+        let entity_id_text: String = row
+            .try_get("entity_id")
+            .map_err(|error| ProjectorError::Invalid(format!("reading entity_id: {error}")))?;
+        let entity_id = Uuid::parse_str(&entity_id_text).map_err(|error| {
+            ProjectorError::Invalid(format!("invalid entity_id '{entity_id_text}': {error}"))
+        })?;
+        Ok((entity_type, entity_id))
     }
 
     async fn window_touched_entities(
@@ -328,15 +375,7 @@ impl Reconciler {
         let mut touched: HashMap<String, HashSet<Uuid>> = HashMap::new();
         let events = rows.len() as u64;
         for row in rows {
-            let entity_type: String = row.try_get("entity_type").map_err(|error| {
-                ProjectorError::Invalid(format!("reading entity_type: {error}"))
-            })?;
-            let entity_id_text: String = row
-                .try_get("entity_id")
-                .map_err(|error| ProjectorError::Invalid(format!("reading entity_id: {error}")))?;
-            let entity_id = Uuid::parse_str(&entity_id_text).map_err(|error| {
-                ProjectorError::Invalid(format!("invalid entity_id '{entity_id_text}': {error}"))
-            })?;
+            let (entity_type, entity_id) = Self::parse_entity_event_row(&row)?;
             touched.entry(entity_type).or_default().insert(entity_id);
         }
         Ok((events, touched))
@@ -355,16 +394,24 @@ impl Reconciler {
         let client = self.router.client_for(organization.id).await?;
         let (window_events, touched) = Self::window_touched_entities(&client, since).await?;
         let pg_state = self.load_projection_state(organization.id).await?;
-        let (compared, _mismatch_count, xtdb_checksum, postgres_checksum, mismatches) =
-            Self::compare_touched_entities(&client, &pg_state, &touched).await?;
+        let outcome = Self::compare_touched_entities(&client, &pg_state, &touched).await?;
         Ok(WindowReconcileCheck {
             organization_id: organization.id,
             window_events,
-            compared_entities: compared,
-            xtdb_checksum,
-            postgres_checksum,
-            mismatches,
+            compared_entities: outcome.compared,
+            xtdb_checksum: outcome.xtdb_checksum,
+            postgres_checksum: outcome.postgres_checksum,
+            mismatches: outcome.mismatches,
         })
+    }
+
+    async fn reconcile_cutoff(&self) -> Result<DateTime<Utc>, ProjectorError> {
+        let cutoff: DateTime<Utc> =
+            sqlx::query_scalar("SELECT now() - ($1::BIGINT * interval '1 second')")
+                .bind(i64::try_from(self.config.window.as_secs()).unwrap_or(i64::MAX))
+                .fetch_one(&self.projector_pg)
+                .await?;
+        Ok(cutoff)
     }
 
     /// Replays degraded organizations through the Projector and compares a
@@ -390,12 +437,7 @@ impl Reconciler {
             }
         }
 
-        let since: DateTime<Utc> =
-            sqlx::query_scalar("SELECT now() - ($1::BIGINT * interval '1 second')")
-                .bind(i64::try_from(self.config.window.as_secs()).unwrap_or(i64::MAX))
-                .fetch_one(&self.projector_pg)
-                .await?;
-
+        let since = self.reconcile_cutoff().await?;
         let organizations = self.load_organizations().await?;
         for organization in organizations {
             match self
@@ -471,84 +513,111 @@ impl Reconciler {
         let mut touched: HashMap<String, HashSet<Uuid>> = HashMap::new();
         let events = rows.len() as u64;
         for row in rows {
-            let entity_type: String = row.try_get("entity_type").map_err(|error| {
-                ProjectorError::Invalid(format!("reading entity_type: {error}"))
-            })?;
-            let entity_id_text: String = row
-                .try_get("entity_id")
-                .map_err(|error| ProjectorError::Invalid(format!("reading entity_id: {error}")))?;
-            let entity_id = Uuid::parse_str(&entity_id_text).map_err(|error| {
-                ProjectorError::Invalid(format!("invalid entity_id '{entity_id_text}': {error}"))
-            })?;
+            let (entity_type, entity_id) = Self::parse_entity_event_row(&row)?;
             touched.entry(entity_type).or_default().insert(entity_id);
         }
         Ok((Some(section_end), events, touched))
     }
 
+    async fn reconcile_organization_daily(
+        &self,
+        organization: &OrganizationRow,
+        cutoff: DateTime<Utc>,
+    ) -> Result<DailyReconcileReport, ProjectorError> {
+        self.router.register_organization(
+            organization.id,
+            &organization.xtdb_cluster_id,
+            &organization.xtdb_database_name,
+        )?;
+        let client = self.router.client_for(organization.id).await?;
+        let pg_state = self.load_projection_state(organization.id).await?;
+        let mut sections = 0_u64;
+        let mut compared = 0_u64;
+        let mut mismatches = Vec::new();
+        loop {
+            let cursor = {
+                let cursors = self.daily_cursor.lock().await;
+                cursors.get(&organization.id).copied().unwrap_or(-1)
+            };
+            let (section_end, events, touched) =
+                Self::daily_section_events(&client, cursor, self.config.daily_section_txs, cutoff)
+                    .await?;
+            let Some(section_end) = section_end else {
+                break;
+            };
+            sections = sections.saturating_add(1);
+            if events > 0 {
+                let outcome = Self::compare_touched_entities(&client, &pg_state, &touched).await?;
+                compared = compared.saturating_add(outcome.compared);
+                mismatches.extend(outcome.mismatches);
+            }
+            let mut cursors = self.daily_cursor.lock().await;
+            cursors.insert(organization.id, section_end);
+        }
+        if !mismatches.is_empty() {
+            self.metrics
+                .add_reconciler_mismatches(mismatches.len() as u64);
+        }
+        Ok(DailyReconcileReport {
+            organization_id: organization.id,
+            sections,
+            compared_entities: compared,
+            mismatches,
+        })
+    }
+
     /// The daily pass walks historical transaction ranges older than the 24 h
     /// window section by section using a per-organization tx_id cursor.
     pub async fn run_daily_pass(&self) -> Result<DailyReconcilerReport, ProjectorError> {
-        let cutoff: DateTime<Utc> =
-            sqlx::query_scalar("SELECT now() - ($1::BIGINT * interval '1 second')")
-                .bind(i64::try_from(self.config.window.as_secs()).unwrap_or(i64::MAX))
-                .fetch_one(&self.projector_pg)
-                .await?;
+        let cutoff = self.reconcile_cutoff().await?;
         let organizations = self.load_organizations().await?;
         let mut report = DailyReconcilerReport::default();
         for organization in organizations {
-            let result: Result<DailyReconcileReport, ProjectorError> = async {
-                self.router.register_organization(
-                    organization.id,
-                    &organization.xtdb_cluster_id,
-                    &organization.xtdb_database_name,
-                )?;
-                let client = self.router.client_for(organization.id).await?;
-                let pg_state = self.load_projection_state(organization.id).await?;
-                let mut sections = 0_u64;
-                let mut compared = 0_u64;
-                let mut mismatches = Vec::new();
-                loop {
-                    let cursor = {
-                        let cursors = self.daily_cursor.lock().await;
-                        cursors.get(&organization.id).copied().unwrap_or(-1)
-                    };
-                    let (section_end, events, touched) = Self::daily_section_events(
-                        &client,
-                        cursor,
-                        self.config.daily_section_txs,
-                        cutoff,
-                    )
-                    .await?;
-                    let Some(section_end) = section_end else {
-                        break;
-                    };
-                    sections = sections.saturating_add(1);
-                    if events > 0 {
-                        let (section_compared, _, _, _, section_mismatches) =
-                            Self::compare_touched_entities(&client, &pg_state, &touched).await?;
-                        compared = compared.saturating_add(section_compared);
-                        mismatches.extend(section_mismatches);
-                    }
-                    let mut cursors = self.daily_cursor.lock().await;
-                    cursors.insert(organization.id, section_end);
-                }
-                if !mismatches.is_empty() {
-                    self.metrics
-                        .add_reconciler_mismatches(mismatches.len() as u64);
-                }
-                Ok(DailyReconcileReport {
-                    organization_id: organization.id,
-                    sections,
-                    compared_entities: compared,
-                    mismatches,
-                })
-            }
-            .await;
-            match result {
+            match self
+                .reconcile_organization_daily(&organization, cutoff)
+                .await
+            {
                 Ok(organization_report) => report.organizations.push(organization_report),
                 Err(error) => report.errors.push((organization.id, error.to_string())),
             }
         }
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_kind_maps_entity_types_and_tables_in_order() {
+        let entity_types: Vec<&str> = EntityKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        assert_eq!(entity_types, vec!["project", "task", "run"]);
+        let tables: Vec<&str> = EntityKind::ALL
+            .iter()
+            .map(|kind| kind.xtdb_table())
+            .collect();
+        assert_eq!(tables, vec!["projects", "tasks", "runs"]);
+    }
+
+    #[test]
+    fn entity_kind_selects_matching_projection_ids() {
+        let project_id = Uuid::from_u128(1);
+        let task_id = Uuid::from_u128(2);
+        let run_id = Uuid::from_u128(3);
+        let pg_state = ProjectionOrganizationState {
+            projects: HashSet::from([project_id]),
+            tasks: HashSet::from([task_id]),
+            runs: HashSet::from([run_id]),
+        };
+        assert_eq!(
+            EntityKind::Project.pg_ids(&pg_state),
+            &HashSet::from([project_id])
+        );
+        assert_eq!(
+            EntityKind::Task.pg_ids(&pg_state),
+            &HashSet::from([task_id])
+        );
+        assert_eq!(EntityKind::Run.pg_ids(&pg_state), &HashSet::from([run_id]));
     }
 }

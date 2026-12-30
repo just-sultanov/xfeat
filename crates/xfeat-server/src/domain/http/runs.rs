@@ -18,12 +18,13 @@ use xfeat_pg::TenantPrincipal;
 use super::agents_tasks::{fetch_agent, fetch_task, require_can_write_project};
 use super::projects::fetch_project;
 use super::{
-    RecordTable, audit_ip_hmac, execute_domain_mutation_http, find_record_organization_in_table,
-    json_response, load_context_snapshot, load_organization_snapshot, map_policy_error,
-    map_xtdb_error, optional_uuid_literal, organization_sandbox_policy, parse_bool_text,
-    parse_json_body, parse_json_or_null, parse_json_text, parse_optional_i64_text,
-    parse_optional_uuid_text, parse_sandbox_policy, parse_uuid_text, policy_floor, row_i64,
-    row_opt_string_array, row_opt_text, row_text, sql_literal, uuid_literal, xtdb_client_for,
+    DomainMutation, RecordTable, audit_ip_hmac, execute_domain_mutation_http,
+    find_record_organization_in_table, json_response, load_context_snapshot,
+    load_organization_snapshot, map_policy_error, map_xtdb_error, optional_uuid_literal,
+    organization_sandbox_policy, parse_bool_text, parse_json_body, parse_json_or_null,
+    parse_json_text, parse_optional_i64_text, parse_optional_uuid_text, parse_sandbox_policy,
+    parse_uuid_text, policy_floor, row_i64, row_opt_string_array, row_opt_text, row_text,
+    sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::list_user_organizations;
@@ -351,25 +352,26 @@ pub(super) async fn create_task_run(
         audit_ip_hmac(&service, &peer),
         json!({ "task_id": task_id, "execution_mode": execution_mode }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "POST",
-        &format!("/v1/tasks/{task_id}/runs"),
-        &headers,
-        &body,
-        "run",
-        run_id,
-        201,
-        &response_body,
-        "RUN_CONFLICT",
-        "run mutation conflicted",
+    let path = format!("/v1/tasks/{task_id}/runs");
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "POST",
+        path: &path,
+        headers: &headers,
+        request_body: &body,
+        entity_type: "run",
+        entity_id: run_id,
+        response_status: 201,
+        response_body: &response_body,
+        conflict_code: "RUN_CONFLICT",
+        conflict_message: "run mutation conflicted",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -620,25 +622,26 @@ pub(super) async fn cancel_run(
         json!({ "previous_status": current.status, "fencing_token": resulting_fencing_token })
             .to_string(),
     )];
-    let response = execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "POST",
-        &format!("/v1/runs/{run_id}/cancel"),
-        &headers,
-        &[],
-        "run",
-        run_id,
-        200,
-        &response_body,
-        "RUN_CANCEL_CONFLICT",
-        "run changed concurrently before cancellation",
+    let path = format!("/v1/runs/{run_id}/cancel");
+    let response = execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "POST",
+        path: &path,
+        headers: &headers,
+        request_body: &[],
+        entity_type: "run",
+        entity_id: run_id,
+        response_status: 200,
+        response_body: &response_body,
+        conflict_code: "RUN_CANCEL_CONFLICT",
+        conflict_message: "run changed concurrently before cancellation",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await?;
     if let Some(tx_id) = response
         .headers()
@@ -817,25 +820,26 @@ pub(super) async fn replay_run(
         audit_ip_hmac(&service, &peer),
         json!({ "replay_of_run_id": run_id, "replay_mode": replay_mode }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "POST",
-        &format!("/v1/runs/{run_id}/replay"),
-        &headers,
-        &body,
-        "run",
-        new_run_id,
-        201,
-        &response_body,
-        "RUN_REPLAY_CONFLICT",
-        "run replay conflicted",
+    let path = format!("/v1/runs/{run_id}/replay");
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "POST",
+        path: &path,
+        headers: &headers,
+        request_body: &body,
+        entity_type: "run",
+        entity_id: new_run_id,
+        response_status: 201,
+        response_body: &response_body,
+        conflict_code: "RUN_REPLAY_CONFLICT",
+        conflict_message: "run replay conflicted",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 

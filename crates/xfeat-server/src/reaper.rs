@@ -132,6 +132,110 @@ struct QueueRow {
     lease_expired: bool,
 }
 
+impl QueueRow {
+    fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, ReaperError> {
+        Ok(Self {
+            run_id: row.try_get("run_id")?,
+            queue_status: row.try_get("status")?,
+            attempt: row.try_get("attempt")?,
+            max_attempts: row.try_get("max_attempts")?,
+            queue_fencing_token: row.try_get("fencing_token")?,
+            task_id: row.try_get("task_id")?,
+            claim_expired: row.try_get("claim_expired")?,
+            human_wait_expired: row.try_get("human_wait_expired")?,
+            cancel_requested: row.try_get("cancel_requested")?,
+            lease_expires_at: row.try_get("lease_expires_at")?,
+            lease_expired: row.try_get("lease_expired")?,
+        })
+    }
+}
+
+struct EventPayload<'a> {
+    transition_id: Uuid,
+    from_status: &'a str,
+    to_status: &'a str,
+    fencing_token: i64,
+    cause: &'a str,
+    attempt_before: i32,
+    attempt_after: i32,
+    backoff_seconds: Option<u64>,
+    dead_letter: bool,
+    resume_count_incremented: bool,
+    attempt_incremented: bool,
+}
+
+impl EventPayload<'_> {
+    fn to_json_string(&self) -> String {
+        json!({
+            "transition_id": self.transition_id,
+            "from_status": self.from_status,
+            "to_status": self.to_status,
+            "fencing_token": self.fencing_token,
+            "cause": self.cause,
+            "attempt_before": self.attempt_before,
+            "attempt": self.attempt_after,
+            "backoff_seconds": self.backoff_seconds,
+            "dead_letter": self.dead_letter,
+            "resume_count_incremented": self.resume_count_incremented,
+            "attempt_incremented": self.attempt_incremented,
+        })
+        .to_string()
+    }
+}
+
+struct TransitionRequest<'a> {
+    client: &'a XtdbClient,
+    organization_id: Uuid,
+    run_id: Uuid,
+    task_id: Uuid,
+    previous_status: &'a str,
+    previous_token: i64,
+    to_status: &'a str,
+    task_failed: bool,
+    cause: &'a str,
+    attempt_before: i32,
+    attempt_after: i32,
+    backoff_seconds: Option<u64>,
+    dead_letter: bool,
+    attempt_incremented: bool,
+}
+
+struct QueueUpdate<'a> {
+    fence: &'a LeaderFence,
+    organization_core_id: OrganizationId,
+    organization_id: Uuid,
+    run_id: Uuid,
+    status: &'a str,
+    fencing_token: i64,
+    queue_version_tx_id: i64,
+    attempt: Option<i32>,
+    visible_at_seconds: Option<f64>,
+    human_wait_expires_at_seconds: Option<f64>,
+    increment_resume_count: bool,
+    expected_status_in: &'a [&'a str],
+    delete_lease: bool,
+}
+
+struct TransitionPlan<'a> {
+    to_status: String,
+    task_failed: bool,
+    attempt_after: Option<i32>,
+    backoff: Option<u64>,
+    dead_letter: bool,
+    attempt_incremented: bool,
+    cause: &'a str,
+    expected_status_in: &'a [&'a str],
+}
+
+struct RowReconcile<'a> {
+    fence: &'a LeaderFence,
+    organization: &'a OrganizationRow,
+    organization_core_id: OrganizationId,
+    client: &'a XtdbClient,
+    row: &'a QueueRow,
+    state: &'a XtdbRunState,
+}
+
 pub struct LeaseReaper {
     router: Arc<XtdbTenantRouter>,
     projector_pg: PgPool,
@@ -232,8 +336,7 @@ impl LeaseReaper {
         organization_id: Uuid,
         fence: &LeaderFence,
     ) -> Result<Vec<QueueRow>, ReaperError> {
-        let organization_core_id = OrganizationId::from_uuid(organization_id)
-            .map_err(|error| ReaperError::Invalid(error.to_string()))?;
+        let organization_core_id = organization_core_id(organization_id)?;
         let mut tx = self.begin_tx(organization_core_id, fence).await?;
         let rows = sqlx::query(
             "SELECT q.run_id, CAST(q.status AS VARCHAR) AS status, q.attempt, q.max_attempts, \
@@ -255,20 +358,8 @@ impl LeaseReaper {
         .fetch_all(&mut *tx)
         .await?;
         let mut result = Vec::with_capacity(rows.len());
-        for row in rows {
-            result.push(QueueRow {
-                run_id: row.try_get("run_id")?,
-                queue_status: row.try_get("status")?,
-                attempt: row.try_get("attempt")?,
-                max_attempts: row.try_get("max_attempts")?,
-                queue_fencing_token: row.try_get("fencing_token")?,
-                task_id: row.try_get("task_id")?,
-                claim_expired: row.try_get("claim_expired")?,
-                human_wait_expired: row.try_get("human_wait_expired")?,
-                cancel_requested: row.try_get("cancel_requested")?,
-                lease_expires_at: row.try_get("lease_expires_at")?,
-                lease_expired: row.try_get("lease_expired")?,
-            });
+        for row in &rows {
+            result.push(QueueRow::from_row(row)?);
         }
         let _ = tx.rollback().await;
         Ok(result)
@@ -293,8 +384,7 @@ impl LeaseReaper {
         let status: String = row.try_get("status")?;
         let fencing_token: i64 = row.try_get("fencing_token")?;
         let task_id_text: String = row.try_get("task_id")?;
-        let task_id = Uuid::parse_str(&task_id_text)
-            .map_err(|error| ReaperError::Invalid(format!("invalid task_id: {error}")))?;
+        let task_id = parse_xtdb_uuid(&task_id_text, "task_id")?;
         Ok(Some(XtdbRunState {
             status,
             fencing_token,
@@ -325,6 +415,11 @@ impl LeaseReaper {
         Ok(Some((event_type, payload)))
     }
 
+    async fn latest_payload(client: &XtdbClient, run_id: Uuid) -> Result<Value, ReaperError> {
+        let latest = Self::latest_run_event(client, run_id).await?;
+        Ok(latest.map(|(_, payload)| payload).unwrap_or(Value::Null))
+    }
+
     async fn pending_approval_ids(
         client: &XtdbClient,
         run_id: Uuid,
@@ -339,9 +434,7 @@ impl LeaseReaper {
         let mut ids = Vec::new();
         for row in rows {
             let text: String = row.try_get("id")?;
-            let id = Uuid::parse_str(&text)
-                .map_err(|error| ReaperError::Invalid(format!("invalid approval id: {error}")))?;
-            ids.push(id);
+            ids.push(parse_xtdb_uuid(&text, "approval id")?);
         }
         Ok(ids)
     }
@@ -359,36 +452,6 @@ impl LeaseReaper {
         Ok(row.try_get("tx_id")?)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn event_payload(
-        transition_id: Uuid,
-        from_status: &str,
-        to_status: &str,
-        fencing_token: i64,
-        cause: &str,
-        attempt_before: i32,
-        attempt_after: i32,
-        backoff_seconds: Option<u64>,
-        dead_letter: bool,
-        resume_count_incremented: bool,
-        attempt_incremented: bool,
-    ) -> String {
-        json!({
-            "transition_id": transition_id,
-            "from_status": from_status,
-            "to_status": to_status,
-            "fencing_token": fencing_token,
-            "cause": cause,
-            "attempt_before": attempt_before,
-            "attempt": attempt_after,
-            "backoff_seconds": backoff_seconds,
-            "dead_letter": dead_letter,
-            "resume_count_incremented": resume_count_incremented,
-            "attempt_incremented": attempt_incremented,
-        })
-        .to_string()
-    }
-
     async fn bump_queued_token_for_expired_claim(
         &self,
         client: &XtdbClient,
@@ -396,24 +459,23 @@ impl LeaseReaper {
         run_id: Uuid,
         previous_token: i64,
     ) -> Result<i64, ReaperError> {
-        let new_token = previous_token
-            .checked_add(1)
-            .ok_or_else(|| ReaperError::Invalid("fencing_token overflow".into()))?;
+        let new_token = next_fencing_token(previous_token)?;
         let transition_id = Uuid::now_v7();
-        let journal_id = format!("{run_id}:{transition_id}");
-        let payload = Self::event_payload(
+        let journal_id = transition_journal_id(run_id, transition_id);
+        let payload = EventPayload {
             transition_id,
-            "queued",
-            "queued",
-            new_token,
-            "claim_expired",
-            0,
-            0,
-            None,
-            false,
-            false,
-            false,
-        );
+            from_status: "queued",
+            to_status: "queued",
+            fencing_token: new_token,
+            cause: "claim_expired",
+            attempt_before: 0,
+            attempt_after: 0,
+            backoff_seconds: None,
+            dead_letter: false,
+            resume_count_incremented: false,
+            attempt_incremented: false,
+        }
+        .to_json_string();
         let response = json!({
             "status": "queued",
             "fencing_token": new_token,
@@ -426,29 +488,18 @@ impl LeaseReaper {
             run = uuid_literal(run_id),
             prev = previous_token,
             new = new_token,
-            journal = journal_id.replace('\'', "''"),
+            journal = sql_string_literal(&journal_id),
             organization = uuid_literal(organization_id),
             transition = transition_id,
-            response = response.replace('\'', "''"),
+            response = sql_string_literal(&response),
         );
-        let events = vec![DomainEventInput {
-            entity_type: "run".into(),
-            entity_id: run_id,
-            event_type: "run.claim_expired".into(),
-            actor_type: REAPER_ACTOR.into(),
-            actor_id: None,
-            payload: payload.clone(),
-        }];
-        let audits = vec![AuditEventInput {
-            actor_type: REAPER_ACTOR.into(),
-            actor_id: None,
-            action: "run.claim_reconcile".into(),
-            resource_type: "run".into(),
-            resource_id: Some(run_id),
-            decision: "allow".into(),
-            client_ip_hmac: REAPER_IP_HMAC.into(),
-            metadata: payload,
-        }];
+        let events = vec![reaper_event(
+            "run",
+            run_id,
+            "run.claim_expired".into(),
+            payload.clone(),
+        )];
+        let audits = vec![reaper_audit("run.claim_reconcile".into(), run_id, payload)];
         xfeat_xtdb::execute_domain_operation(
             client,
             organization_id,
@@ -460,110 +511,86 @@ impl LeaseReaper {
         Ok(new_token)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn transition_xtdb_from_active(
         &self,
-        client: &XtdbClient,
-        organization_id: Uuid,
-        run_id: Uuid,
-        task_id: Uuid,
-        previous_status: &str,
-        previous_token: i64,
-        to_status: &str,
-        task_failed: bool,
-        cause: &str,
-        attempt_before: i32,
-        attempt_after: i32,
-        backoff_seconds: Option<u64>,
-        dead_letter: bool,
-        attempt_incremented: bool,
+        request: TransitionRequest<'_>,
     ) -> Result<i64, ReaperError> {
-        let new_token = previous_token
-            .checked_add(1)
-            .ok_or_else(|| ReaperError::Invalid("fencing_token overflow".into()))?;
+        let new_token = next_fencing_token(request.previous_token)?;
         let transition_id = Uuid::now_v7();
-        let journal_id = format!("{run_id}:{transition_id}");
-        let payload = Self::event_payload(
+        let journal_id = transition_journal_id(request.run_id, transition_id);
+        let payload = EventPayload {
             transition_id,
-            previous_status,
-            to_status,
-            new_token,
-            cause,
-            attempt_before,
-            attempt_after,
-            backoff_seconds,
-            dead_letter,
-            false,
-            attempt_incremented,
-        );
+            from_status: request.previous_status,
+            to_status: request.to_status,
+            fencing_token: new_token,
+            cause: request.cause,
+            attempt_before: request.attempt_before,
+            attempt_after: request.attempt_after,
+            backoff_seconds: request.backoff_seconds,
+            dead_letter: request.dead_letter,
+            resume_count_incremented: false,
+            attempt_incremented: request.attempt_incremented,
+        }
+        .to_json_string();
         let response = json!({
-            "status": to_status,
+            "status": request.to_status,
             "fencing_token": new_token,
         })
         .to_string();
         let mut domain_sql = format!(
             "ASSERT EXISTS (SELECT 1 FROM runs WHERE _id = {run} AND status = '{from}' AND fencing_token = {prev}::BIGINT), 'reaper fencing mismatch'; \
              UPDATE runs SET status = '{to}', fencing_token = {new}::BIGINT, assigned_node_id = NULL, selected_sandbox_runtime = NULL WHERE _id = {run}; ",
-            run = uuid_literal(run_id),
-            from = previous_status.replace('\'', "''"),
-            prev = previous_token,
-            to = to_status.replace('\'', "''"),
+            run = uuid_literal(request.run_id),
+            from = sql_string_literal(request.previous_status),
+            prev = request.previous_token,
+            to = sql_string_literal(request.to_status),
             new = new_token,
         );
-        if task_failed {
+        if request.task_failed {
             domain_sql.push_str(&format!(
                 "UPDATE tasks SET status = 'failed' WHERE _id = {}; ",
-                uuid_literal(task_id),
+                uuid_literal(request.task_id),
             ));
         }
         domain_sql.push_str(&format!(
             "INSERT INTO run_transitions RECORDS {{ _id: '{journal}', organization_id: {organization}, run_id: {run}, transition_id: '{transition}', from_status: '{from}', to_status: '{to}', resulting_fencing_token: {new}::BIGINT, response: '{response}' }};",
-            journal = journal_id.replace('\'', "''"),
-            organization = uuid_literal(organization_id),
-            run = uuid_literal(run_id),
+            journal = sql_string_literal(&journal_id),
+            organization = uuid_literal(request.organization_id),
+            run = uuid_literal(request.run_id),
             transition = transition_id,
-            from = previous_status.replace('\'', "''"),
-            to = to_status.replace('\'', "''"),
+            from = sql_string_literal(request.previous_status),
+            to = sql_string_literal(request.to_status),
             new = new_token,
-            response = response.replace('\'', "''"),
+            response = sql_string_literal(&response),
         ));
-        let event_type = match to_status {
+        let event_type = match request.to_status {
             "queued" => "run.requeued".to_string(),
             "timed_out" => "run.timed_out".to_string(),
             "cancelled" => "run.cancelled".to_string(),
             other => format!("run.{other}"),
         };
-        let mut events = vec![DomainEventInput {
-            entity_type: "run".into(),
-            entity_id: run_id,
+        let mut events = vec![reaper_event(
+            "run",
+            request.run_id,
             event_type,
-            actor_type: REAPER_ACTOR.into(),
-            actor_id: None,
-            payload: payload.clone(),
-        }];
-        if task_failed {
-            events.push(DomainEventInput {
-                entity_type: "task".into(),
-                entity_id: task_id,
-                event_type: "task.failed".into(),
-                actor_type: REAPER_ACTOR.into(),
-                actor_id: None,
-                payload: payload.clone(),
-            });
+            payload.clone(),
+        )];
+        if request.task_failed {
+            events.push(reaper_event(
+                "task",
+                request.task_id,
+                "task.failed".into(),
+                payload.clone(),
+            ));
         }
-        let audits = vec![AuditEventInput {
-            actor_type: REAPER_ACTOR.into(),
-            actor_id: None,
-            action: format!("run.transition.{to_status}"),
-            resource_type: "run".into(),
-            resource_id: Some(run_id),
-            decision: "allow".into(),
-            client_ip_hmac: REAPER_IP_HMAC.into(),
-            metadata: payload,
-        }];
+        let audits = vec![reaper_audit(
+            format!("run.transition.{}", request.to_status),
+            request.run_id,
+            payload,
+        )];
         xfeat_xtdb::execute_domain_operation(
-            client,
-            organization_id,
+            request.client,
+            request.organization_id,
             &domain_sql,
             &events,
             &audits,
@@ -581,25 +608,23 @@ impl LeaseReaper {
         attempt: i32,
     ) -> Result<Option<i64>, ReaperError> {
         let pending_ids = Self::pending_approval_ids(client, run_id).await?;
-        let new_token = state
-            .fencing_token
-            .checked_add(1)
-            .ok_or_else(|| ReaperError::Invalid("fencing_token overflow".into()))?;
+        let new_token = next_fencing_token(state.fencing_token)?;
         let transition_id = Uuid::now_v7();
-        let journal_id = format!("{run_id}:{transition_id}");
-        let payload = Self::event_payload(
+        let journal_id = transition_journal_id(run_id, transition_id);
+        let payload = EventPayload {
             transition_id,
-            "waiting_human",
-            "timed_out",
-            new_token,
-            "human_wait_expired",
-            attempt,
-            attempt,
-            None,
-            false,
-            false,
-            false,
-        );
+            from_status: "waiting_human",
+            to_status: "timed_out",
+            fencing_token: new_token,
+            cause: "human_wait_expired",
+            attempt_before: attempt,
+            attempt_after: attempt,
+            backoff_seconds: None,
+            dead_letter: false,
+            resume_count_incremented: false,
+            attempt_incremented: false,
+        }
+        .to_json_string();
         let response = json!({
             "status": "timed_out",
             "fencing_token": new_token,
@@ -615,49 +640,28 @@ impl LeaseReaper {
             prev = state.fencing_token,
             new = new_token,
             task = uuid_literal(state.task_id),
-            journal = journal_id.replace('\'', "''"),
+            journal = sql_string_literal(&journal_id),
             organization = uuid_literal(organization_id),
             transition = transition_id,
-            response = response.replace('\'', "''"),
+            response = sql_string_literal(&response),
         );
         let mut events = vec![
-            DomainEventInput {
-                entity_type: "run".into(),
-                entity_id: run_id,
-                event_type: "run.timed_out".into(),
-                actor_type: REAPER_ACTOR.into(),
-                actor_id: None,
-                payload: payload.clone(),
-            },
-            DomainEventInput {
-                entity_type: "task".into(),
-                entity_id: state.task_id,
-                event_type: "task.failed".into(),
-                actor_type: REAPER_ACTOR.into(),
-                actor_id: None,
-                payload: payload.clone(),
-            },
+            reaper_event("run", run_id, "run.timed_out".into(), payload.clone()),
+            reaper_event("task", state.task_id, "task.failed".into(), payload.clone()),
         ];
         for approval_id in pending_ids {
-            events.push(DomainEventInput {
-                entity_type: "approval".into(),
-                entity_id: approval_id,
-                event_type: "approval.expired".into(),
-                actor_type: REAPER_ACTOR.into(),
-                actor_id: None,
-                payload: payload.clone(),
-            });
+            events.push(reaper_event(
+                "approval",
+                approval_id,
+                "approval.expired".into(),
+                payload.clone(),
+            ));
         }
-        let audits = vec![AuditEventInput {
-            actor_type: REAPER_ACTOR.into(),
-            actor_id: None,
-            action: "run.human_wait_expired".into(),
-            resource_type: "run".into(),
-            resource_id: Some(run_id),
-            decision: "allow".into(),
-            client_ip_hmac: REAPER_IP_HMAC.into(),
-            metadata: payload,
-        }];
+        let audits = vec![reaper_audit(
+            "run.human_wait_expired".into(),
+            run_id,
+            payload,
+        )];
         match xfeat_xtdb::execute_domain_operation(
             client,
             organization_id,
@@ -673,24 +677,10 @@ impl LeaseReaper {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn update_queue_pg(
-        &self,
-        fence: &LeaderFence,
-        organization_core_id: OrganizationId,
-        organization_id: Uuid,
-        run_id: Uuid,
-        status: &str,
-        fencing_token: i64,
-        queue_version_tx_id: i64,
-        attempt: Option<i32>,
-        visible_at_seconds: Option<f64>,
-        human_wait_expires_at_seconds: Option<f64>,
-        increment_resume_count: bool,
-        expected_status_in: &[&str],
-        delete_lease: bool,
-    ) -> Result<bool, ReaperError> {
-        let mut tx = self.begin_tx(organization_core_id, fence).await?;
+    async fn update_queue_pg(&self, update: QueueUpdate<'_>) -> Result<bool, ReaperError> {
+        let mut tx = self
+            .begin_tx(update.organization_core_id, update.fence)
+            .await?;
         let result = sqlx::query(
             "UPDATE run_queue SET \
                status = $3, \
@@ -709,17 +699,18 @@ impl LeaseReaper {
                AND status = ANY($10) \
                AND fencing_token <= $4::BIGINT",
         )
-        .bind(organization_id)
-        .bind(run_id)
-        .bind(status)
-        .bind(fencing_token)
-        .bind(queue_version_tx_id)
-        .bind(attempt)
-        .bind(visible_at_seconds)
-        .bind(increment_resume_count)
-        .bind(human_wait_expires_at_seconds)
+        .bind(update.organization_id)
+        .bind(update.run_id)
+        .bind(update.status)
+        .bind(update.fencing_token)
+        .bind(update.queue_version_tx_id)
+        .bind(update.attempt)
+        .bind(update.visible_at_seconds)
+        .bind(update.increment_resume_count)
+        .bind(update.human_wait_expires_at_seconds)
         .bind(
-            expected_status_in
+            update
+                .expected_status_in
                 .iter()
                 .map(|value| (*value).to_string())
                 .collect::<Vec<_>>(),
@@ -727,14 +718,14 @@ impl LeaseReaper {
         .execute(&mut *tx)
         .await?;
         let updated = result.rows_affected() > 0;
-        if delete_lease && updated {
+        if update.delete_lease && updated {
             sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
-                .bind(organization_id)
-                .bind(run_id)
+                .bind(update.organization_id)
+                .bind(update.run_id)
                 .execute(&mut *tx)
                 .await?;
         }
-        if let Err(error) = verify_leader_epoch(tx.connection(), fence).await {
+        if let Err(error) = verify_leader_epoch(tx.connection(), update.fence).await {
             let _ = tx.rollback().await;
             return Err(error.into());
         }
@@ -754,381 +745,367 @@ impl LeaseReaper {
         let Some(state) = Self::fetch_run_state(client, row.run_id).await? else {
             return Ok(());
         };
-        let timeout = Self::human_wait_timeout_seconds(&organization.policy);
+        let context = RowReconcile {
+            fence,
+            organization,
+            organization_core_id,
+            client,
+            row,
+            state: &state,
+        };
         match state.status.as_str() {
-            "queued" => {
-                if row.queue_status == "claiming" && !row.claim_expired {
-                    return Ok(());
-                }
-                if row.queue_status == "claiming"
-                    && row.claim_expired
-                    && state.fencing_token == row.queue_fencing_token
-                {
-                    // Failure point 1->2: bump the XTDB fencing token so a
-                    // delayed Phase 2 commit receives an ASSERT rejection.
-                    let new_token = self
-                        .bump_queued_token_for_expired_claim(
-                            client,
-                            organization.id,
-                            row.run_id,
-                            state.fencing_token,
-                        )
-                        .await?;
-                    let tx_id = Self::xtdb_max_tx_id(client).await?;
-                    self.update_queue_pg(
-                        fence,
-                        organization_core_id,
-                        organization.id,
-                        row.run_id,
-                        "ready",
-                        new_token,
-                        tx_id,
-                        None,
-                        None,
-                        None,
-                        false,
-                        &["claiming"],
-                        true,
-                    )
-                    .await?;
-                    report.claims_expired_with_token_bump += 1;
-                    return Ok(());
-                }
-                let has_lease = row.lease_expires_at.is_some();
-                let needs_sync = row.queue_status != "ready"
-                    || row.queue_fencing_token != state.fencing_token
-                    || has_lease;
-                if !needs_sync {
-                    return Ok(());
-                }
-                let latest = Self::latest_run_event(client, row.run_id).await?;
-                let payload = latest
-                    .as_ref()
-                    .map(|(_, payload)| payload.clone())
-                    .unwrap_or(Value::Null);
-                let resume_flag = payload
-                    .get("resume_count_incremented")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let attempt_flag = payload
-                    .get("attempt_incremented")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let backoff = payload.get("backoff_seconds").and_then(Value::as_u64);
-                let stale_phase = matches!(
-                    row.queue_status.as_str(),
-                    "claiming" | "leased" | "paused_waiting_human"
-                );
-                let increment_resume = stale_phase && resume_flag;
-                let attempt_update = if stale_phase && attempt_flag {
-                    Some(row.attempt.saturating_add(1))
-                } else {
-                    None
-                };
-                let backoff_f64 = if stale_phase && attempt_flag {
-                    backoff.map(|seconds| seconds as f64).or_else(|| {
-                        let next = row.attempt.saturating_add(1);
-                        let exponent = u32::try_from(next.saturating_sub(1)).ok()?;
-                        let factor = if exponent >= 63 {
-                            u64::MAX
-                        } else {
-                            1_u64 << exponent
-                        };
-                        Some((5_u64.saturating_mul(factor)) as f64)
-                    })
-                } else {
-                    None
-                };
-                let tx_id = Self::xtdb_max_tx_id(client).await?;
-                let updated = self
-                    .update_queue_pg(
-                        fence,
-                        organization_core_id,
-                        organization.id,
-                        row.run_id,
-                        "ready",
-                        state.fencing_token,
-                        tx_id,
-                        attempt_update,
-                        backoff_f64,
-                        None,
-                        increment_resume,
-                        &["ready", "claiming", "leased", "paused_waiting_human"],
-                        true,
-                    )
-                    .await?;
-                if updated {
-                    report.queued_synchronized += 1;
-                }
-            }
-            "leased" | "running" => {
-                if row.queue_status == "claiming" && !row.claim_expired {
-                    return Ok(());
-                }
-                if row.queue_status == "leased"
-                    && row.lease_expires_at.is_some()
-                    && !row.lease_expired
-                {
-                    return Ok(());
-                }
-                if row.queue_status == "ready" || row.queue_status == "paused_waiting_human" {
-                    return Ok(());
-                }
-                if row.queue_status == "claiming" && row.claim_expired {
-                    // Failure point 2->3: claiming expired while XTDB already
-                    // committed leased/running.
-                    let (to_status, task_failed, attempt_after, backoff, dead_letter, attempt_inc) =
-                        if state.status == "running" {
-                            let disposition = classify_failure(
-                                FailureKind::Infrastructure,
-                                false,
-                                u32::try_from(row.attempt).unwrap_or(0),
-                                u32::try_from(row.max_attempts).unwrap_or(1),
-                            )
-                            .map_err(|error| ReaperError::Invalid(error.message().to_string()))?;
-                            let to = disposition.run_status.as_str();
-                            let task_failed = disposition.task_status == TaskStatus::Failed;
-                            (
-                                to.to_string(),
-                                task_failed,
-                                Some(disposition.next_attempt as i32),
-                                disposition.backoff_seconds,
-                                disposition.run_queue_status.as_str() == "dead_letter",
-                                true,
-                            )
-                        } else {
-                            ("queued".to_string(), false, None, None, false, false)
-                        };
-                    let new_token = self
-                        .transition_xtdb_from_active(
-                            client,
-                            organization.id,
-                            row.run_id,
-                            row.task_id,
-                            &state.status,
-                            state.fencing_token,
-                            &to_status,
-                            task_failed,
-                            "claim_expired",
-                            row.attempt,
-                            attempt_after.unwrap_or(row.attempt),
-                            backoff,
-                            dead_letter,
-                            attempt_inc,
-                        )
-                        .await?;
-                    let tx_id = Self::xtdb_max_tx_id(client).await?;
-                    let queue_status = match to_status.as_str() {
-                        "queued" => "ready",
-                        "timed_out" if dead_letter => "dead_letter",
-                        "timed_out" => "completed",
-                        "cancelled" => "completed",
-                        _ => "completed",
-                    };
-                    self.update_queue_pg(
-                        fence,
-                        organization_core_id,
-                        organization.id,
-                        row.run_id,
-                        queue_status,
-                        new_token,
-                        tx_id,
-                        attempt_after,
-                        backoff.map(|seconds| seconds as f64),
-                        None,
-                        false,
-                        &["claiming", "leased"],
-                        true,
-                    )
-                    .await?;
-                    report.leases_reaped += 1;
-                    return Ok(());
-                }
-                if row.queue_status == "leased"
-                    && (row.lease_expires_at.is_none() || row.lease_expired)
-                {
-                    // Failure point 3: XTDB -> PG order with one XTDB
-                    // transaction before deleting run_leases / updating queue.
-                    let (to_status, task_failed, attempt_after, backoff, dead_letter, attempt_inc) =
-                        if row.cancel_requested {
-                            ("cancelled".to_string(), false, None, None, false, false)
-                        } else {
-                            let disposition = classify_failure(
-                                FailureKind::Infrastructure,
-                                false,
-                                u32::try_from(row.attempt).unwrap_or(0),
-                                u32::try_from(row.max_attempts).unwrap_or(1),
-                            )
-                            .map_err(|error| ReaperError::Invalid(error.message().to_string()))?;
-                            (
-                                disposition.run_status.as_str().to_string(),
-                                disposition.task_status == TaskStatus::Failed,
-                                Some(disposition.next_attempt as i32),
-                                disposition.backoff_seconds,
-                                disposition.run_queue_status.as_str() == "dead_letter",
-                                true,
-                            )
-                        };
-                    let new_token = self
-                        .transition_xtdb_from_active(
-                            client,
-                            organization.id,
-                            row.run_id,
-                            row.task_id,
-                            &state.status,
-                            state.fencing_token,
-                            &to_status,
-                            task_failed,
-                            if row.cancel_requested {
-                                "cancel_requested"
-                            } else {
-                                "lease_expired"
-                            },
-                            row.attempt,
-                            attempt_after.unwrap_or(row.attempt),
-                            backoff,
-                            dead_letter,
-                            attempt_inc,
-                        )
-                        .await?;
-                    let tx_id = Self::xtdb_max_tx_id(client).await?;
-                    let queue_status = match to_status.as_str() {
-                        "queued" => "ready",
-                        "timed_out" if dead_letter => "dead_letter",
-                        "timed_out" => "completed",
-                        _ => "completed",
-                    };
-                    self.update_queue_pg(
-                        fence,
-                        organization_core_id,
-                        organization.id,
-                        row.run_id,
-                        queue_status,
-                        new_token,
-                        tx_id,
-                        attempt_after,
-                        backoff.map(|seconds| seconds as f64),
-                        None,
-                        false,
-                        &["leased"],
-                        true,
-                    )
-                    .await?;
-                    report.leases_reaped += 1;
-                }
-            }
-            "waiting_human" => {
-                if row.queue_status == "paused_waiting_human" && row.human_wait_expired {
-                    let expired = self
-                        .expire_human_wait_xtdb(
-                            client,
-                            organization.id,
-                            row.run_id,
-                            &state,
-                            row.attempt,
-                        )
-                        .await?;
-                    let Some(new_token) = expired else {
-                        return Ok(());
-                    };
-                    let tx_id = Self::xtdb_max_tx_id(client).await?;
-                    self.update_queue_pg(
-                        fence,
-                        organization_core_id,
-                        organization.id,
-                        row.run_id,
-                        "completed",
-                        new_token,
-                        tx_id,
-                        None,
-                        None,
-                        None,
-                        false,
-                        &["paused_waiting_human"],
-                        true,
-                    )
-                    .await?;
-                    report.human_waits_expired += 1;
-                    return Ok(());
-                }
-                let needs_close = row.queue_status != "paused_waiting_human"
-                    || row.queue_fencing_token != state.fencing_token
-                    || row.lease_expires_at.is_some();
-                if !needs_close {
-                    return Ok(());
-                }
-                let tx_id = Self::xtdb_max_tx_id(client).await?;
-                let updated = self
-                    .update_queue_pg(
-                        fence,
-                        organization_core_id,
-                        organization.id,
-                        row.run_id,
-                        "paused_waiting_human",
-                        state.fencing_token,
-                        tx_id,
-                        None,
-                        None,
-                        Some(timeout as f64),
-                        false,
-                        &["ready", "claiming", "leased", "paused_waiting_human"],
-                        true,
-                    )
-                    .await?;
-                if updated {
-                    report.terminal_closed += 1;
-                }
-            }
+            "queued" => self.reconcile_queued(&context, report).await,
+            "leased" | "running" => self.reconcile_active(&context, report).await,
+            "waiting_human" => self.reconcile_waiting_human(&context, report).await,
             "succeeded" | "failed" | "cancelled" | "timed_out" => {
-                let latest = Self::latest_run_event(client, row.run_id).await?;
-                let payload = latest
-                    .as_ref()
-                    .map(|(_, payload)| payload.clone())
-                    .unwrap_or(Value::Null);
-                let event_attempt = payload
-                    .get("attempt")
-                    .and_then(Value::as_i64)
-                    .and_then(|value| i32::try_from(value).ok());
-                let effective_attempt = event_attempt.unwrap_or(row.attempt);
-                let queue_status = if state.status == "timed_out" {
-                    if effective_attempt >= row.max_attempts {
-                        "dead_letter"
-                    } else {
-                        "completed"
-                    }
-                } else {
-                    "completed"
-                };
-                let needs_close = row.queue_status != queue_status
-                    || row.queue_fencing_token != state.fencing_token
-                    || row.lease_expires_at.is_some()
-                    || row.queue_status == "paused_waiting_human";
-                if !needs_close {
-                    return Ok(());
-                }
-                let tx_id = Self::xtdb_max_tx_id(client).await?;
-                let updated = self
-                    .update_queue_pg(
-                        fence,
-                        organization_core_id,
-                        organization.id,
-                        row.run_id,
-                        queue_status,
-                        state.fencing_token,
-                        tx_id,
-                        event_attempt,
-                        None,
-                        None,
-                        false,
-                        &["ready", "claiming", "leased", "paused_waiting_human"],
-                        true,
-                    )
-                    .await?;
-                if updated {
-                    report.terminal_closed += 1;
-                }
+                self.reconcile_terminal(&context, report).await
             }
-            _ => {}
+            // Unknown XTDB run states are left untouched.
+            _ => Ok(()),
+        }
+    }
+
+    async fn reconcile_queued(
+        &self,
+        context: &RowReconcile<'_>,
+        report: &mut ReaperReport,
+    ) -> Result<(), ReaperError> {
+        let row = context.row;
+        let state = context.state;
+        let organization = context.organization;
+        if row.queue_status == "claiming" && !row.claim_expired {
+            return Ok(());
+        }
+        if row.queue_status == "claiming"
+            && row.claim_expired
+            && state.fencing_token == row.queue_fencing_token
+        {
+            // Failure point 1->2: bump the XTDB fencing token so a
+            // delayed Phase 2 commit receives an ASSERT rejection.
+            let new_token = self
+                .bump_queued_token_for_expired_claim(
+                    context.client,
+                    organization.id,
+                    row.run_id,
+                    state.fencing_token,
+                )
+                .await?;
+            let tx_id = Self::xtdb_max_tx_id(context.client).await?;
+            self.update_queue_pg(QueueUpdate {
+                fence: context.fence,
+                organization_core_id: context.organization_core_id,
+                organization_id: organization.id,
+                run_id: row.run_id,
+                status: "ready",
+                fencing_token: new_token,
+                queue_version_tx_id: tx_id,
+                attempt: None,
+                visible_at_seconds: None,
+                human_wait_expires_at_seconds: None,
+                increment_resume_count: false,
+                expected_status_in: &["claiming"],
+                delete_lease: true,
+            })
+            .await?;
+            report.claims_expired_with_token_bump += 1;
+            return Ok(());
+        }
+        let has_lease = row.lease_expires_at.is_some();
+        let needs_sync = row.queue_status != "ready"
+            || row.queue_fencing_token != state.fencing_token
+            || has_lease;
+        if !needs_sync {
+            return Ok(());
+        }
+        let payload = Self::latest_payload(context.client, row.run_id).await?;
+        let resume_flag = payload
+            .get("resume_count_incremented")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let attempt_flag = payload
+            .get("attempt_incremented")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let backoff = payload.get("backoff_seconds").and_then(Value::as_u64);
+        let stale_phase = matches!(
+            row.queue_status.as_str(),
+            "claiming" | "leased" | "paused_waiting_human"
+        );
+        let increment_resume = stale_phase && resume_flag;
+        let attempt_update = if stale_phase && attempt_flag {
+            Some(row.attempt.saturating_add(1))
+        } else {
+            None
+        };
+        let backoff_f64 = if stale_phase && attempt_flag {
+            backoff.map(|seconds| seconds as f64).or_else(|| {
+                let next = row.attempt.saturating_add(1);
+                let exponent = u32::try_from(next.saturating_sub(1)).ok()?;
+                let factor = if exponent >= 63 {
+                    u64::MAX
+                } else {
+                    1_u64 << exponent
+                };
+                Some((5_u64.saturating_mul(factor)) as f64)
+            })
+        } else {
+            None
+        };
+        let tx_id = Self::xtdb_max_tx_id(context.client).await?;
+        let updated = self
+            .update_queue_pg(QueueUpdate {
+                fence: context.fence,
+                organization_core_id: context.organization_core_id,
+                organization_id: organization.id,
+                run_id: row.run_id,
+                status: "ready",
+                fencing_token: state.fencing_token,
+                queue_version_tx_id: tx_id,
+                attempt: attempt_update,
+                visible_at_seconds: backoff_f64,
+                human_wait_expires_at_seconds: None,
+                increment_resume_count: increment_resume,
+                expected_status_in: &["ready", "claiming", "leased", "paused_waiting_human"],
+                delete_lease: true,
+            })
+            .await?;
+        if updated {
+            report.queued_synchronized += 1;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_active(
+        &self,
+        context: &RowReconcile<'_>,
+        report: &mut ReaperReport,
+    ) -> Result<(), ReaperError> {
+        let row = context.row;
+        let state = context.state;
+        if row.queue_status == "claiming" && !row.claim_expired {
+            return Ok(());
+        }
+        if row.queue_status == "leased" && row.lease_expires_at.is_some() && !row.lease_expired {
+            return Ok(());
+        }
+        if row.queue_status == "ready" || row.queue_status == "paused_waiting_human" {
+            return Ok(());
+        }
+        if row.queue_status == "claiming" && row.claim_expired {
+            // Failure point 2->3: claiming expired while XTDB already
+            // committed leased/running.
+            let plan = if state.status == "running" {
+                build_infrastructure_transition_plan(row, "claim_expired", &["claiming", "leased"])?
+            } else {
+                TransitionPlan {
+                    to_status: "queued".to_string(),
+                    task_failed: false,
+                    attempt_after: None,
+                    backoff: None,
+                    dead_letter: false,
+                    attempt_incremented: false,
+                    cause: "claim_expired",
+                    expected_status_in: &["claiming", "leased"],
+                }
+            };
+            self.apply_active_transition(context, plan, report).await?;
+            return Ok(());
+        }
+        if row.queue_status == "leased" && (row.lease_expires_at.is_none() || row.lease_expired) {
+            // Failure point 3: XTDB -> PG order with one XTDB
+            // transaction before deleting run_leases / updating queue.
+            let plan = if row.cancel_requested {
+                TransitionPlan {
+                    to_status: "cancelled".to_string(),
+                    task_failed: false,
+                    attempt_after: None,
+                    backoff: None,
+                    dead_letter: false,
+                    attempt_incremented: false,
+                    cause: "cancel_requested",
+                    expected_status_in: &["leased"],
+                }
+            } else {
+                build_infrastructure_transition_plan(row, "lease_expired", &["leased"])?
+            };
+            self.apply_active_transition(context, plan, report).await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_active_transition(
+        &self,
+        context: &RowReconcile<'_>,
+        plan: TransitionPlan<'_>,
+        report: &mut ReaperReport,
+    ) -> Result<(), ReaperError> {
+        let row = context.row;
+        let state = context.state;
+        let new_token = self
+            .transition_xtdb_from_active(TransitionRequest {
+                client: context.client,
+                organization_id: context.organization.id,
+                run_id: row.run_id,
+                task_id: row.task_id,
+                previous_status: &state.status,
+                previous_token: state.fencing_token,
+                to_status: &plan.to_status,
+                task_failed: plan.task_failed,
+                cause: plan.cause,
+                attempt_before: row.attempt,
+                attempt_after: plan.attempt_after.unwrap_or(row.attempt),
+                backoff_seconds: plan.backoff,
+                dead_letter: plan.dead_letter,
+                attempt_incremented: plan.attempt_incremented,
+            })
+            .await?;
+        let tx_id = Self::xtdb_max_tx_id(context.client).await?;
+        let queue_status = match plan.to_status.as_str() {
+            "queued" => "ready",
+            "timed_out" if plan.dead_letter => "dead_letter",
+            "timed_out" => "completed",
+            _ => "completed",
+        };
+        self.update_queue_pg(QueueUpdate {
+            fence: context.fence,
+            organization_core_id: context.organization_core_id,
+            organization_id: context.organization.id,
+            run_id: row.run_id,
+            status: queue_status,
+            fencing_token: new_token,
+            queue_version_tx_id: tx_id,
+            attempt: plan.attempt_after,
+            visible_at_seconds: plan.backoff.map(|seconds| seconds as f64),
+            human_wait_expires_at_seconds: None,
+            increment_resume_count: false,
+            expected_status_in: plan.expected_status_in,
+            delete_lease: true,
+        })
+        .await?;
+        report.leases_reaped += 1;
+        Ok(())
+    }
+
+    async fn reconcile_waiting_human(
+        &self,
+        context: &RowReconcile<'_>,
+        report: &mut ReaperReport,
+    ) -> Result<(), ReaperError> {
+        let row = context.row;
+        let state = context.state;
+        let timeout = Self::human_wait_timeout_seconds(&context.organization.policy);
+        if row.queue_status == "paused_waiting_human" && row.human_wait_expired {
+            let expired = self
+                .expire_human_wait_xtdb(
+                    context.client,
+                    context.organization.id,
+                    row.run_id,
+                    state,
+                    row.attempt,
+                )
+                .await?;
+            let Some(new_token) = expired else {
+                return Ok(());
+            };
+            let tx_id = Self::xtdb_max_tx_id(context.client).await?;
+            self.update_queue_pg(QueueUpdate {
+                fence: context.fence,
+                organization_core_id: context.organization_core_id,
+                organization_id: context.organization.id,
+                run_id: row.run_id,
+                status: "completed",
+                fencing_token: new_token,
+                queue_version_tx_id: tx_id,
+                attempt: None,
+                visible_at_seconds: None,
+                human_wait_expires_at_seconds: None,
+                increment_resume_count: false,
+                expected_status_in: &["paused_waiting_human"],
+                delete_lease: true,
+            })
+            .await?;
+            report.human_waits_expired += 1;
+            return Ok(());
+        }
+        let needs_close = row.queue_status != "paused_waiting_human"
+            || row.queue_fencing_token != state.fencing_token
+            || row.lease_expires_at.is_some();
+        if !needs_close {
+            return Ok(());
+        }
+        let tx_id = Self::xtdb_max_tx_id(context.client).await?;
+        let updated = self
+            .update_queue_pg(QueueUpdate {
+                fence: context.fence,
+                organization_core_id: context.organization_core_id,
+                organization_id: context.organization.id,
+                run_id: row.run_id,
+                status: "paused_waiting_human",
+                fencing_token: state.fencing_token,
+                queue_version_tx_id: tx_id,
+                attempt: None,
+                visible_at_seconds: None,
+                human_wait_expires_at_seconds: Some(timeout as f64),
+                increment_resume_count: false,
+                expected_status_in: &["ready", "claiming", "leased", "paused_waiting_human"],
+                delete_lease: true,
+            })
+            .await?;
+        if updated {
+            report.terminal_closed += 1;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_terminal(
+        &self,
+        context: &RowReconcile<'_>,
+        report: &mut ReaperReport,
+    ) -> Result<(), ReaperError> {
+        let row = context.row;
+        let state = context.state;
+        let payload = Self::latest_payload(context.client, row.run_id).await?;
+        let event_attempt = payload
+            .get("attempt")
+            .and_then(Value::as_i64)
+            .and_then(|value| i32::try_from(value).ok());
+        let effective_attempt = event_attempt.unwrap_or(row.attempt);
+        let queue_status = if state.status == "timed_out" {
+            if effective_attempt >= row.max_attempts {
+                "dead_letter"
+            } else {
+                "completed"
+            }
+        } else {
+            "completed"
+        };
+        let needs_close = row.queue_status != queue_status
+            || row.queue_fencing_token != state.fencing_token
+            || row.lease_expires_at.is_some()
+            || row.queue_status == "paused_waiting_human";
+        if !needs_close {
+            return Ok(());
+        }
+        let tx_id = Self::xtdb_max_tx_id(context.client).await?;
+        let updated = self
+            .update_queue_pg(QueueUpdate {
+                fence: context.fence,
+                organization_core_id: context.organization_core_id,
+                organization_id: context.organization.id,
+                run_id: row.run_id,
+                status: queue_status,
+                fencing_token: state.fencing_token,
+                queue_version_tx_id: tx_id,
+                attempt: event_attempt,
+                visible_at_seconds: None,
+                human_wait_expires_at_seconds: None,
+                increment_resume_count: false,
+                expected_status_in: &["ready", "claiming", "leased", "paused_waiting_human"],
+                delete_lease: true,
+            })
+            .await?;
+        if updated {
+            report.terminal_closed += 1;
         }
         Ok(())
     }
@@ -1139,8 +1116,7 @@ impl LeaseReaper {
         organization: &OrganizationRow,
         report: &mut ReaperReport,
     ) -> Result<(), ReaperError> {
-        let organization_core_id = OrganizationId::from_uuid(organization.id)
-            .map_err(|error| ReaperError::Invalid(error.to_string()))?;
+        let organization_core_id = organization_core_id(organization.id)?;
         self.router
             .register_organization(
                 organization.id,
@@ -1191,4 +1167,230 @@ impl LeaseReaper {
 
 fn uuid_literal(value: Uuid) -> String {
     format!("UUID '{value}'")
+}
+
+fn sql_string_literal(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+fn transition_journal_id(run_id: Uuid, transition_id: Uuid) -> String {
+    format!("{run_id}:{transition_id}")
+}
+
+fn next_fencing_token(previous: i64) -> Result<i64, ReaperError> {
+    previous
+        .checked_add(1)
+        .ok_or_else(|| ReaperError::Invalid("fencing_token overflow".into()))
+}
+
+fn parse_xtdb_uuid(text: &str, field_label: &str) -> Result<Uuid, ReaperError> {
+    Uuid::parse_str(text)
+        .map_err(|error| ReaperError::Invalid(format!("invalid {field_label}: {error}")))
+}
+
+fn build_infrastructure_transition_plan<'a>(
+    row: &QueueRow,
+    cause: &'a str,
+    expected_status_in: &'a [&'a str],
+) -> Result<TransitionPlan<'a>, ReaperError> {
+    let disposition = classify_failure(
+        FailureKind::Infrastructure,
+        false,
+        u32::try_from(row.attempt).unwrap_or(0),
+        u32::try_from(row.max_attempts).unwrap_or(1),
+    )
+    .map_err(|error| ReaperError::Invalid(error.message().to_string()))?;
+    Ok(TransitionPlan {
+        to_status: disposition.run_status.as_str().to_string(),
+        task_failed: disposition.task_status == TaskStatus::Failed,
+        attempt_after: Some(disposition.next_attempt as i32),
+        backoff: disposition.backoff_seconds,
+        dead_letter: disposition.run_queue_status.as_str() == "dead_letter",
+        attempt_incremented: true,
+        cause,
+        expected_status_in,
+    })
+}
+
+fn organization_core_id(organization_id: Uuid) -> Result<OrganizationId, ReaperError> {
+    OrganizationId::from_uuid(organization_id)
+        .map_err(|error| ReaperError::Invalid(error.to_string()))
+}
+
+fn reaper_event(
+    entity_type: &str,
+    entity_id: Uuid,
+    event_type: String,
+    payload: String,
+) -> DomainEventInput {
+    DomainEventInput {
+        entity_type: entity_type.into(),
+        entity_id,
+        event_type,
+        actor_type: REAPER_ACTOR.into(),
+        actor_id: None,
+        payload,
+    }
+}
+
+fn reaper_audit(action: String, run_id: Uuid, payload: String) -> AuditEventInput {
+    AuditEventInput {
+        actor_type: REAPER_ACTOR.into(),
+        actor_id: None,
+        action,
+        resource_type: "run".into(),
+        resource_id: Some(run_id),
+        decision: "allow".into(),
+        client_ip_hmac: REAPER_IP_HMAC.into(),
+        metadata: payload,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_fencing_token_increments() {
+        let Ok(token) = next_fencing_token(41) else {
+            panic!("incrementing a non-maximum token must succeed");
+        };
+        assert_eq!(token, 42);
+    }
+
+    #[test]
+    fn next_fencing_token_reports_overflow() {
+        let Err(ReaperError::Invalid(reason)) = next_fencing_token(i64::MAX) else {
+            panic!("overflow must return an invalid state error");
+        };
+        assert_eq!(reason, "fencing_token overflow");
+    }
+
+    #[test]
+    fn parse_xtdb_uuid_parses_valid_and_reports_labeled_errors() {
+        let valid = Uuid::from_u128(13);
+        let Ok(task_id) = parse_xtdb_uuid(&valid.to_string(), "task_id") else {
+            panic!("valid task UUID must parse");
+        };
+        assert_eq!(task_id, valid);
+        let Ok(approval_id) = parse_xtdb_uuid(&valid.to_string(), "approval id") else {
+            panic!("valid approval UUID must parse");
+        };
+        assert_eq!(approval_id, valid);
+
+        let Err(ReaperError::Invalid(task_reason)) = parse_xtdb_uuid("not-a-uuid", "task_id")
+        else {
+            panic!("invalid task UUID must return an invalid state error");
+        };
+        assert!(task_reason.starts_with("invalid task_id: "));
+
+        let Err(ReaperError::Invalid(approval_reason)) =
+            parse_xtdb_uuid("not-a-uuid", "approval id")
+        else {
+            panic!("invalid approval UUID must return an invalid state error");
+        };
+        assert!(approval_reason.starts_with("invalid approval id: "));
+    }
+
+    #[test]
+    fn sql_string_literal_escapes_single_quotes() {
+        assert_eq!(sql_string_literal("plain"), "plain");
+        assert_eq!(sql_string_literal("it's"), "it''s");
+        assert_eq!(sql_string_literal("a'b''c"), "a''b''''c");
+    }
+
+    #[test]
+    fn transition_journal_id_joins_run_and_transition() {
+        let run_id = Uuid::from_u128(1);
+        let transition_id = Uuid::from_u128(2);
+        assert_eq!(
+            transition_journal_id(run_id, transition_id),
+            "00000000-0000-0000-0000-000000000001:00000000-0000-0000-0000-000000000002"
+        );
+    }
+
+    #[test]
+    fn event_payload_serializes_exact_keys_and_values() {
+        let transition_id = Uuid::from_u128(7);
+        let payload = EventPayload {
+            transition_id,
+            from_status: "leased",
+            to_status: "timed_out",
+            fencing_token: 9,
+            cause: "lease_expired",
+            attempt_before: 2,
+            attempt_after: 3,
+            backoff_seconds: Some(5),
+            dead_letter: true,
+            resume_count_incremented: false,
+            attempt_incremented: true,
+        };
+        let serialized = payload.to_json_string();
+        let Ok(value) = serde_json::from_str::<Value>(&serialized) else {
+            panic!("event payload must be valid JSON");
+        };
+        assert_eq!(
+            value,
+            json!({
+                "transition_id": transition_id.to_string(),
+                "from_status": "leased",
+                "to_status": "timed_out",
+                "fencing_token": 9,
+                "cause": "lease_expired",
+                "attempt_before": 2,
+                "attempt": 3,
+                "backoff_seconds": 5,
+                "dead_letter": true,
+                "resume_count_incremented": false,
+                "attempt_incremented": true,
+            })
+        );
+    }
+
+    #[test]
+    fn event_payload_serializes_null_backoff_seconds() {
+        let payload = EventPayload {
+            transition_id: Uuid::from_u128(8),
+            from_status: "queued",
+            to_status: "queued",
+            fencing_token: 1,
+            cause: "claim_expired",
+            attempt_before: 0,
+            attempt_after: 0,
+            backoff_seconds: None,
+            dead_letter: false,
+            resume_count_incremented: false,
+            attempt_incremented: false,
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&payload.to_json_string()) else {
+            panic!("event payload must be valid JSON");
+        };
+        assert_eq!(value.get("backoff_seconds"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn reaper_event_pins_reaper_actor() {
+        let entity_id = Uuid::from_u128(11);
+        let event = reaper_event("run", entity_id, "run.requeued".into(), "{}".into());
+        assert_eq!(event.entity_type, "run");
+        assert_eq!(event.entity_id, entity_id);
+        assert_eq!(event.event_type, "run.requeued");
+        assert_eq!(event.actor_type, REAPER_ACTOR);
+        assert_eq!(event.actor_id, None);
+        assert_eq!(event.payload, "{}");
+    }
+
+    #[test]
+    fn reaper_audit_pins_reaper_actor_and_resource() {
+        let run_id = Uuid::from_u128(12);
+        let audit = reaper_audit("run.transition.timed_out".into(), run_id, "{}".into());
+        assert_eq!(audit.actor_type, REAPER_ACTOR);
+        assert_eq!(audit.actor_id, None);
+        assert_eq!(audit.action, "run.transition.timed_out");
+        assert_eq!(audit.resource_type, "run");
+        assert_eq!(audit.resource_id, Some(run_id));
+        assert_eq!(audit.decision, "allow");
+        assert_eq!(audit.client_ip_hmac, REAPER_IP_HMAC);
+        assert_eq!(audit.metadata, "{}");
+    }
 }

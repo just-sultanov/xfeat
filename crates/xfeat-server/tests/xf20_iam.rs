@@ -16,11 +16,12 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
-use xfeat_pg::{PgPools, PgPoolsConfig, TenantSigner};
+use xfeat_core::{OrganizationId, UserId};
+use xfeat_pg::{PgPools, PgPoolsConfig, TenantPrincipal, TenantSigner};
 use xfeat_server::auth::password::PasswordHasher;
 use xfeat_server::{
-    AuthMode, AuthService, AuthServiceConfig, BootstrapIdempotencyStart, HttpReply, IamService,
-    RateLimitPolicy, SessionConfig, begin_bootstrap_pg_idempotency,
+    AuthContext, AuthError, AuthMode, AuthService, AuthServiceConfig, BootstrapIdempotencyStart,
+    HttpReply, IamService, RateLimitPolicy, SessionConfig, begin_bootstrap_pg_idempotency,
     finish_bootstrap_pg_idempotency, spawn_api_server,
 };
 
@@ -522,6 +523,282 @@ async fn seed_fixture(
         admin_id,
         secret2,
     })
+}
+
+async fn load_auth_context(
+    pools: &PgPools,
+    signing: &TenantSigner,
+    organization_id: Uuid,
+    user_id: Uuid,
+) -> TestResult<Result<AuthContext, AuthError>> {
+    let organization = OrganizationId::from_uuid(organization_id)
+        .map_err(|error| test_error(error.to_string()))?;
+    let user = UserId::from_uuid(user_id).map_err(|error| test_error(error.to_string()))?;
+    let mut tenant_tx = pools
+        .begin_tenant_tx(
+            organization,
+            TenantPrincipal::InteractiveUser(user),
+            signing,
+        )
+        .await?;
+    let loaded = AuthContext::load(tenant_tx.connection(), user, organization).await;
+    tenant_tx.rollback().await?;
+    Ok(loaded)
+}
+
+fn auth_load_error(result: Result<AuthContext, AuthError>) -> TestResult<AuthError> {
+    match result {
+        Err(error) => Ok(error),
+        Ok(_) => Err(test_error("expected AuthContext::load to fail")),
+    }
+}
+
+fn assert_not_organization_member(
+    result: Result<AuthContext, AuthError>,
+    expected_message: &str,
+) -> TestResult {
+    let error = auth_load_error(result)?;
+    assert_eq!(error.status(), 403);
+    assert_eq!(error.code(), "NOT_ORGANIZATION_MEMBER");
+    assert_eq!(error.message(), expected_message);
+    assert_eq!(error.reason(), None);
+    Ok(())
+}
+
+async fn verify_auth_context_load_fails_closed(
+    owner_pool: PgPool,
+    superuser: PgPool,
+    pools: Arc<PgPools>,
+    signing: Arc<TenantSigner>,
+) -> TestResult {
+    reset_database(&owner_pool).await?;
+
+    let organization_id = Uuid::now_v7();
+    let organization_database = format!(
+        "organization_{}",
+        organization_id.to_string().replace('-', "_")
+    );
+    sqlx::query(
+        "INSERT INTO xtdb_clusters \
+         (id, isolation_mode, log_backend, pgwire_dsn_secret_name, max_databases, is_active) \
+         VALUES ('xf20-shared', 'shared_cluster', 'kafka', 'xf20-dsn', 100, true)",
+    )
+    .execute(&owner_pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO organizations \
+         (id, slug, display_name, xtdb_isolation_mode, xtdb_cluster_id, xtdb_database_name, \
+          provisioning_status, policy) \
+         VALUES ($1, 'xf20-auth-context', 'XF-20 Auth Context', 'shared_cluster', \
+                 'xf20-shared', $2, 'active', '{}'::jsonb)",
+    )
+    .bind(organization_id)
+    .bind(&organization_database)
+    .execute(&owner_pool)
+    .await?;
+
+    let login_names = [
+        "missing-profile@example.com",
+        "erased-profile@example.com",
+        "erased-profile-full@example.com",
+        "missing-membership@example.com",
+        "invalid-project-role@example.com",
+        "missing-membership-invalid-project-role@example.com",
+    ];
+    let mut user_ids = Vec::with_capacity(login_names.len());
+    for login in login_names {
+        let user_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO users (id, oidc_issuer, oidc_subject, is_disabled) \
+             VALUES ($1, 'local', $2, false)",
+        )
+        .bind(user_id)
+        .bind(login)
+        .execute(&owner_pool)
+        .await?;
+        user_ids.push(user_id);
+    }
+    let [
+        missing_profile_user,
+        erased_profile_user,
+        erased_full_profile_user,
+        missing_membership_user,
+        invalid_project_role_user,
+        missing_membership_invalid_project_role_user,
+    ] = user_ids.as_slice()
+    else {
+        return Err(test_error("expected six seeded users"));
+    };
+    let missing_profile_user = *missing_profile_user;
+    let erased_profile_user = *erased_profile_user;
+    let erased_full_profile_user = *erased_full_profile_user;
+    let missing_membership_user = *missing_membership_user;
+    let invalid_project_role_user = *invalid_project_role_user;
+    let missing_membership_invalid_project_role_user =
+        *missing_membership_invalid_project_role_user;
+
+    sqlx::query(
+        "INSERT INTO organization_user_profiles \
+         (organization_id, user_id, organization_member_id, email, display_name, \
+          pseudonym_salt, is_erased) \
+         VALUES ($1, $2, NULL, NULL, NULL, NULL, true)",
+    )
+    .bind(organization_id)
+    .bind(erased_profile_user)
+    .execute(&superuser)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO organization_user_profiles \
+         (organization_id, user_id, organization_member_id, email, display_name, \
+          pseudonym_salt, is_erased) \
+         VALUES ($1, $2, $3, 'erased-profile-full@example.com', 'Erased Full', $4, true)",
+    )
+    .bind(organization_id)
+    .bind(erased_full_profile_user)
+    .bind(Uuid::now_v7())
+    .bind(vec![0x22_u8; 32])
+    .execute(&superuser)
+    .await?;
+
+    for (user_id, email) in [
+        (missing_membership_user, "missing-membership@example.com"),
+        (
+            invalid_project_role_user,
+            "invalid-project-role@example.com",
+        ),
+        (
+            missing_membership_invalid_project_role_user,
+            "missing-membership-invalid-project-role@example.com",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO organization_user_profiles \
+             (organization_id, user_id, organization_member_id, email, display_name, \
+              pseudonym_salt, is_erased) \
+             VALUES ($1, $2, $3, $4, $5, $6, false)",
+        )
+        .bind(organization_id)
+        .bind(user_id)
+        .bind(Uuid::now_v7())
+        .bind(email)
+        .bind("Auth Context User")
+        .bind(vec![0x11_u8; 32])
+        .execute(&superuser)
+        .await?;
+    }
+
+    sqlx::query(
+        "INSERT INTO organization_memberships (organization_id, user_id, role) \
+         VALUES ($1, $2, 'organization_member')",
+    )
+    .bind(organization_id)
+    .bind(invalid_project_role_user)
+    .execute(&superuser)
+    .await?;
+
+    // The schema CHECK forbids invalid stored project roles; within one
+    // transaction relax it, seed the fail-closed fixtures, and re-add it as
+    // NOT VALID so failures roll back the DDL and new writes stay checked.
+    let mut schema_tx = superuser.begin().await?;
+    sqlx::query(
+        "ALTER TABLE organization_membership_projects \
+         DROP CONSTRAINT organization_membership_projects_project_role_check",
+    )
+    .execute(&mut *schema_tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO organization_membership_projects \
+         (organization_id, user_id, project_id, project_role) \
+         VALUES ($1, $2, $3, 'project_owner')",
+    )
+    .bind(organization_id)
+    .bind(invalid_project_role_user)
+    .bind(Uuid::now_v7())
+    .execute(&mut *schema_tx)
+    .await?;
+    sqlx::query("SET LOCAL session_replication_role = replica")
+        .execute(&mut *schema_tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO organization_membership_projects \
+         (organization_id, user_id, project_id, project_role) \
+         VALUES ($1, $2, $3, 'project_owner')",
+    )
+    .bind(organization_id)
+    .bind(missing_membership_invalid_project_role_user)
+    .bind(Uuid::now_v7())
+    .execute(&mut *schema_tx)
+    .await?;
+    sqlx::query("SET LOCAL session_replication_role = origin")
+        .execute(&mut *schema_tx)
+        .await?;
+    sqlx::query(
+        "ALTER TABLE organization_membership_projects \
+         ADD CONSTRAINT organization_membership_projects_project_role_check \
+         CHECK (project_role IN ('project_admin', 'project_member', 'project_viewer')) NOT VALID",
+    )
+    .execute(&mut *schema_tx)
+    .await?;
+    schema_tx.commit().await?;
+
+    let profile_message = "the authenticated user has no active profile in this organization";
+    let membership_message = "the authenticated user has no active membership in this organization";
+
+    assert_not_organization_member(
+        load_auth_context(&pools, &signing, organization_id, missing_profile_user).await?,
+        profile_message,
+    )?;
+    assert_not_organization_member(
+        load_auth_context(&pools, &signing, organization_id, erased_profile_user).await?,
+        profile_message,
+    )?;
+    assert_not_organization_member(
+        load_auth_context(&pools, &signing, organization_id, erased_full_profile_user).await?,
+        profile_message,
+    )?;
+    assert_not_organization_member(
+        load_auth_context(&pools, &signing, organization_id, missing_membership_user).await?,
+        membership_message,
+    )?;
+    assert_not_organization_member(
+        load_auth_context(
+            &pools,
+            &signing,
+            organization_id,
+            missing_membership_invalid_project_role_user,
+        )
+        .await?,
+        membership_message,
+    )?;
+
+    let invalid_role_error = auth_load_error(
+        load_auth_context(&pools, &signing, organization_id, invalid_project_role_user).await?,
+    )?;
+    assert_eq!(invalid_role_error.status(), 500);
+    assert_eq!(invalid_role_error.code(), "INTERNAL_ERROR");
+    assert_eq!(invalid_role_error.message(), "authentication service error");
+    assert_eq!(
+        invalid_role_error.reason(),
+        Some("unexpected project role 'project_owner'")
+    );
+
+    let mut cleanup_tx = superuser.begin().await?;
+    sqlx::query(
+        "DELETE FROM organization_membership_projects \
+         WHERE organization_id = $1 AND project_role = 'project_owner'",
+    )
+    .bind(organization_id)
+    .execute(&mut *cleanup_tx)
+    .await?;
+    sqlx::query(
+        "ALTER TABLE organization_membership_projects \
+         VALIDATE CONSTRAINT organization_membership_projects_project_role_check",
+    )
+    .execute(&mut *cleanup_tx)
+    .await?;
+    cleanup_tx.commit().await?;
+    Ok(())
 }
 
 #[ignore = "requires PostgreSQL 19; run mise run spike:xf20:test"]
@@ -1312,6 +1589,13 @@ async fn rbac_iam_idempotency_and_watermark() -> TestResult {
 
     // 12. Clean shutdown.
     server.shutdown().await;
+    verify_auth_context_load_fails_closed(
+        owner_pool.clone(),
+        superuser.clone(),
+        Arc::clone(&pools),
+        Arc::clone(&signing),
+    )
+    .await?;
     Ok(())
 }
 

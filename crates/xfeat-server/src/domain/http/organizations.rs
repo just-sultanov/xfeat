@@ -33,46 +33,37 @@ use crate::idempotency::{
     finish_tenant_pg_idempotency,
 };
 
-type ChildOrganizationRow = (Uuid, String, String, String, Value);
-type InvitationAcceptanceRow = (String, String, Value, Option<DateTime<Utc>>, DateTime<Utc>);
+#[derive(sqlx::FromRow)]
+struct ChildOrganizationRow {
+    id: Uuid,
+    slug: String,
+    display_name: String,
+    provisioning_status: String,
+    parent_policy_floor: Value,
+}
 
-type OrganizationRow = (
-    Uuid,
-    Option<Uuid>,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i32,
-    String,
-    Value,
-    Value,
-);
+#[derive(sqlx::FromRow)]
+struct InvitationAcceptanceRow {
+    invited_email: String,
+    role: String,
+    initial_project_roles: Value,
+    accepted_at: Option<DateTime<Utc>>,
+    expires_at: DateTime<Utc>,
+}
 
-fn organization_view_from_row(row: OrganizationRow) -> OrganizationView {
-    OrganizationView {
-        id: row.0,
-        parent_organization_id: row.1,
-        slug: row.2,
-        display_name: row.3,
-        xtdb_isolation_mode: row.4,
-        xtdb_cluster_id: row.5,
-        xtdb_database_name: row.6,
-        provisioning_status: row.7,
-        retention_days: row.8,
-        active_embedding_model: row.9,
-        parent_policy_floor: row.10,
-        policy: row.11,
-    }
+fn email_local_part(email: &str) -> Option<&str> {
+    email.split_once('@').map(|(local, _)| local)
+}
+
+fn owner_profile_display_name(email: &str) -> String {
+    email_local_part(email).unwrap_or(email).to_string()
 }
 
 pub(super) async fn fetch_organization_view_admin(
     connection: &mut PgConnection,
     organization_id: Uuid,
 ) -> Result<OrganizationView, AuthError> {
-    let row: OrganizationRow = sqlx::query_as(
+    let view = sqlx::query_as::<_, OrganizationView>(
         "SELECT id, parent_organization_id, slug, display_name, xtdb_isolation_mode, \
                 xtdb_cluster_id, xtdb_database_name, provisioning_status, retention_days, \
                 active_embedding_model, parent_policy_floor, policy \
@@ -81,7 +72,7 @@ pub(super) async fn fetch_organization_view_admin(
     .bind(organization_id)
     .fetch_one(connection)
     .await?;
-    Ok(organization_view_from_row(row))
+    Ok(view)
 }
 
 #[derive(Debug, Serialize)]
@@ -198,7 +189,8 @@ pub(super) async fn bootstrap_organization(
     let owner_email = identity.email.clone();
     let owner_display_name = owner_email
         .as_deref()
-        .and_then(|email| email.split_once('@').map(|(local, _)| local.to_string()))
+        .and_then(email_local_part)
+        .map(str::to_string)
         .filter(|value| !value.is_empty())
         .or_else(|| Some(display_name.clone()));
     let input = ProvisionOrganizationInput {
@@ -218,12 +210,21 @@ pub(super) async fn bootstrap_organization(
         &service,
         identity.user_id,
         input,
-        "POST",
-        "/v1/organizations",
-        &headers,
-        &body,
+        ProvisioningRequest {
+            method: "POST",
+            path: "/v1/organizations",
+            headers: &headers,
+            raw_body: &body,
+        },
     )
     .await
+}
+
+struct ProvisioningRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    raw_body: &'a [u8],
 }
 
 pub(super) struct ProvisionOrganizationInput {
@@ -296,6 +297,10 @@ fn is_terminal_provisioning_error(error: &XtdbError) -> bool {
     }
 }
 
+fn preflight_requires_terminal_marking(error: &XtdbError, resuming_existing: bool) -> bool {
+    is_terminal_provisioning_error(error) && resuming_existing
+}
+
 fn provisioning_failure_auth_error(error: &XtdbError) -> AuthError {
     if is_terminal_provisioning_error(error) {
         AuthError::new(
@@ -349,15 +354,37 @@ async fn mark_terminal_provisioning_failure(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn provision_organization(
+struct ProvisioningFailureTarget {
+    organization_id: Uuid,
+    organization_uuid_id: OrganizationId,
+    owner_user_id: UserId,
+}
+
+async fn fail_provisioning(
+    service: &IamService,
+    app_tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    provisioning_target: &ProvisioningFailureTarget,
+    error: &XtdbError,
+    mark_terminal: bool,
+) -> Result<AuthError, AuthError> {
+    if mark_terminal {
+        mark_terminal_provisioning_failure(
+            service,
+            provisioning_target.organization_id,
+            provisioning_target.organization_uuid_id,
+            provisioning_target.owner_user_id,
+        )
+        .await?;
+    }
+    app_tx.rollback().await.map_err(map_sql_error)?;
+    Ok(provisioning_failure_auth_error(error))
+}
+
+async fn provision_organization(
     service: &IamService,
     requester_user_id: UserId,
     input: ProvisionOrganizationInput,
-    method: &str,
-    path: &str,
-    headers: &HeaderMap,
-    raw_body: &[u8],
+    request: ProvisioningRequest<'_>,
 ) -> Result<Response, AuthError> {
     let router = service.xtdb.as_ref().ok_or_else(|| {
         AuthError::unavailable("XTDB tenant router is not configured on this server")
@@ -377,7 +404,7 @@ pub(super) async fn provision_organization(
             "parent_policy_floor must be a valid SandboxPolicy object",
         ));
     }
-    let key = super::idempotency_key_header(headers)?;
+    let key = super::idempotency_key_header(request.headers)?;
     if let Some(key) = key.as_deref() {
         crate::idempotency::validate_idempotency_key(key)?;
     }
@@ -387,10 +414,10 @@ pub(super) async fn provision_organization(
     let pending = match begin_bootstrap_idempotency_for_tx(
         &mut app_tx,
         &principal_id,
-        method,
-        path,
+        request.method,
+        request.path,
         key.as_deref(),
-        raw_body,
+        request.raw_body,
     )
     .await?
     {
@@ -465,22 +492,24 @@ pub(super) async fn provision_organization(
         .map_err(|error| AuthError::validation(error.to_string()))?;
     let organization_uuid_id = OrganizationId::from_uuid(organization_id)
         .map_err(|error| AuthError::internal(error.to_string()))?;
+    let provisioning_target = ProvisioningFailureTarget {
+        organization_id,
+        organization_uuid_id,
+        owner_user_id,
+    };
 
     if let Err(error) = router
         .preflight_provisioning(organization_id, &cluster_id)
         .await
     {
-        if is_terminal_provisioning_error(&error) && resuming_existing {
-            mark_terminal_provisioning_failure(
-                service,
-                organization_id,
-                organization_uuid_id,
-                owner_user_id,
-            )
-            .await?;
-        }
-        app_tx.rollback().await.map_err(map_sql_error)?;
-        return Err(provisioning_failure_auth_error(&error));
+        return Err(fail_provisioning(
+            service,
+            app_tx,
+            &provisioning_target,
+            &error,
+            preflight_requires_terminal_marking(&error, resuming_existing),
+        )
+        .await?);
     }
 
     let mut admin_tx = service.pools.admin().begin().await.map_err(map_sql_error)?;
@@ -579,7 +608,7 @@ pub(super) async fn provision_organization(
             let display_name = input
                 .owner_display_name
                 .clone()
-                .unwrap_or_else(|| email.split('@').next().unwrap_or(&email).to_string());
+                .unwrap_or_else(|| owner_profile_display_name(&email));
             let member_id = Uuid::now_v7();
             let salt = random_bytes(32)?;
             sqlx::query(
@@ -633,33 +662,27 @@ pub(super) async fn provision_organization(
         .provision_organization_database(organization_id, &cluster_id, &initialization_sql)
         .await;
     if let Err(error) = provision_result {
-        if is_terminal_provisioning_error(&error) {
-            mark_terminal_provisioning_failure(
-                service,
-                organization_id,
-                organization_uuid_id,
-                owner_user_id,
-            )
-            .await?;
-        }
-        app_tx.rollback().await.map_err(map_sql_error)?;
-        return Err(provisioning_failure_auth_error(&error));
+        return Err(fail_provisioning(
+            service,
+            app_tx,
+            &provisioning_target,
+            &error,
+            is_terminal_provisioning_error(&error),
+        )
+        .await?);
     }
 
     // Step 4: verify the per-organization storage prefix/topics/paths before
     // marking the organization active.
     if let Err(error) = router.verify_organization_storage_prefix(organization_id, &cluster_id) {
-        if is_terminal_provisioning_error(&error) {
-            mark_terminal_provisioning_failure(
-                service,
-                organization_id,
-                organization_uuid_id,
-                owner_user_id,
-            )
-            .await?;
-        }
-        app_tx.rollback().await.map_err(map_sql_error)?;
-        return Err(provisioning_failure_auth_error(&error));
+        return Err(fail_provisioning(
+            service,
+            app_tx,
+            &provisioning_target,
+            &error,
+            is_terminal_provisioning_error(&error),
+        )
+        .await?);
     }
 
     sqlx::query("UPDATE organizations SET provisioning_status = 'active' WHERE id = $1::UUID")
@@ -761,7 +784,8 @@ pub(super) async fn create_child_organization(
         .or_else(|| {
             owner_email
                 .as_deref()
-                .and_then(|email| email.split_once('@').map(|(local, _)| local.to_string()))
+                .and_then(email_local_part)
+                .map(str::to_string)
         });
     let floor = request.parent_policy_floor.unwrap_or_else(|| json!({}));
     if serde_json::from_value::<SandboxPolicy>(floor.clone()).is_err() {
@@ -782,14 +806,17 @@ pub(super) async fn create_child_organization(
         policy: request.policy.unwrap_or_else(|| json!({})),
         parent_policy_floor: floor,
     };
+    let children_path = format!("/v1/organizations/{parent_uuid}/children");
     provision_organization(
         &service,
         identity.user_id,
         input,
-        "POST",
-        &format!("/v1/organizations/{parent_uuid}/children"),
-        &headers,
-        &body,
+        ProvisioningRequest {
+            method: "POST",
+            path: &children_path,
+            headers: &headers,
+            raw_body: &body,
+        },
     )
     .await
 }
@@ -848,18 +875,14 @@ pub(super) async fn list_child_organizations(
     })?;
     let items = rows
         .into_iter()
-        .map(
-            |(id, slug, display_name, provisioning_status, parent_policy_floor)| {
-                ChildOrganizationView {
-                    id,
-                    parent_organization_id: parent_uuid,
-                    slug,
-                    display_name,
-                    provisioning_status,
-                    parent_policy_floor,
-                }
-            },
-        )
+        .map(|row| ChildOrganizationView {
+            id: row.id,
+            parent_organization_id: parent_uuid,
+            slug: row.slug,
+            display_name: row.display_name,
+            provisioning_status: row.provisioning_status,
+            parent_policy_floor: row.parent_policy_floor,
+        })
         .collect();
     Ok((
         StatusCode::OK,
@@ -876,6 +899,30 @@ pub(super) struct UpdatePolicyFloorRequest {
     child_organization_id: Option<Uuid>,
 }
 
+fn parse_proposed_policy_floor(value: &Value) -> Result<SandboxPolicy, AuthError> {
+    serde_json::from_value(value.clone()).map_err(|error| {
+        AuthError::validation(format!(
+            "parent_policy_floor is not a SandboxPolicy: {error}"
+        ))
+    })
+}
+
+fn parse_stored_policy_floor(value: Value) -> Result<SandboxPolicy, AuthError> {
+    serde_json::from_value(value).map_err(|error| {
+        AuthError::internal(format!("stored parent policy floor is invalid: {error}"))
+    })
+}
+
+fn validate_policy_floor_not_weakened(
+    current: &SandboxPolicy,
+    proposed: &SandboxPolicy,
+) -> Result<(), AuthError> {
+    current
+        .merge_floor(proposed)
+        .map_err(super::map_policy_error)?;
+    Ok(())
+}
+
 /// Accepts either `PATCH /v1/organizations/{child}/policy-floor` (path is the
 /// child organization) or `PATCH /v1/organizations/{parent}/policy-floor` with
 /// `child_organization_id` in the body.
@@ -887,12 +934,7 @@ pub(super) async fn update_child_policy_floor(
 ) -> Result<Response, AuthError> {
     let identity = service.auth.authenticate_mutation(&headers).await?;
     let request: UpdatePolicyFloorRequest = parse_json_body(&body)?;
-    let proposed: SandboxPolicy = serde_json::from_value(request.parent_policy_floor.clone())
-        .map_err(|error| {
-            AuthError::validation(format!(
-                "parent_policy_floor is not a SandboxPolicy: {error}"
-            ))
-        })?;
+    let proposed = parse_proposed_policy_floor(&request.parent_policy_floor)?;
     let proposed_policy = serde_json::to_value(&proposed)?;
 
     let (parent_organization_id, child_uuid) = if let Some(child_uuid) =
@@ -919,16 +961,8 @@ pub(super) async fn update_child_policy_floor(
         let Some((_, current_floor)) = current_row else {
             return Err(AuthError::not_found("child organization not found"));
         };
-        let current: SandboxPolicy = serde_json::from_value(current_floor).map_err(|error| {
-            AuthError::internal(format!("stored parent policy floor is invalid: {error}"))
-        })?;
-        current.merge_floor(&proposed).map_err(|error| {
-            AuthError::new(
-                error.http_status(),
-                error.code().to_string(),
-                error.message().to_string(),
-            )
-        })?;
+        let current = parse_stored_policy_floor(current_floor)?;
+        validate_policy_floor_not_weakened(&current, &proposed)?;
         (parent_id, child_uuid)
     } else {
         let child_uuid = path_uuid;
@@ -956,19 +990,8 @@ pub(super) async fn update_child_policy_floor(
             .unwrap_or_default();
             tx.rollback().await?;
             if let Some((_, current_floor)) = rows.into_iter().next() {
-                let current: SandboxPolicy =
-                    serde_json::from_value(current_floor).map_err(|error| {
-                        AuthError::internal(format!(
-                            "stored parent policy floor is invalid: {error}"
-                        ))
-                    })?;
-                current.merge_floor(&proposed).map_err(|error| {
-                    AuthError::new(
-                        error.http_status(),
-                        error.code().to_string(),
-                        error.message().to_string(),
-                    )
-                })?;
+                let current = parse_stored_policy_floor(current_floor)?;
+                validate_policy_floor_not_weakened(&current, &proposed)?;
                 parent_organization = Some(entry.organization_id);
                 break;
             }
@@ -1006,16 +1029,8 @@ pub(super) async fn update_child_policy_floor(
     let Some((_, current_floor)) = current_row else {
         return Err(AuthError::not_found("child organization not found"));
     };
-    let current: SandboxPolicy = serde_json::from_value(current_floor).map_err(|error| {
-        AuthError::internal(format!("stored parent policy floor is invalid: {error}"))
-    })?;
-    current.merge_floor(&proposed).map_err(|error| {
-        AuthError::new(
-            error.http_status(),
-            error.code().to_string(),
-            error.message().to_string(),
-        )
-    })?;
+    let current = parse_stored_policy_floor(current_floor)?;
+    validate_policy_floor_not_weakened(&current, &proposed)?;
     sqlx::query("SELECT update_child_policy_floor($1::UUID, $2::JSONB)")
         .bind(child_uuid)
         .bind(sqlx::types::Json(&proposed_policy))
@@ -1053,33 +1068,45 @@ pub(super) struct InvitationListResponse {
     items: Vec<InvitationView>,
 }
 
-type InvitationRow = (
-    Uuid,
-    Uuid,
-    String,
-    String,
-    Value,
-    Uuid,
-    DateTime<Utc>,
-    Option<DateTime<Utc>>,
-    Option<Uuid>,
-    DateTime<Utc>,
-);
+#[derive(sqlx::FromRow)]
+struct InvitationRow {
+    id: Uuid,
+    organization_id: Uuid,
+    invited_email: String,
+    role: String,
+    initial_project_roles: Value,
+    invited_by_user_id: Uuid,
+    expires_at: DateTime<Utc>,
+    accepted_at: Option<DateTime<Utc>>,
+    accepted_by_user_id: Option<Uuid>,
+    created_at: DateTime<Utc>,
+}
+
+fn invalid_or_expired_invitation_token() -> AuthError {
+    AuthError::unauthenticated(
+        "INVALID_INVITATION_TOKEN",
+        "invalid or expired invitation token",
+    )
+}
+
+fn parse_invitation_role(raw: &str) -> Result<crate::auth_context::OrganizationRole, AuthError> {
+    crate::auth_context::OrganizationRole::parse(raw)
+        .ok_or_else(|| AuthError::internal(format!("unexpected invitation role '{raw}'")))
+}
 
 fn invitation_view(row: InvitationRow) -> Result<InvitationView, AuthError> {
-    let role = crate::auth_context::OrganizationRole::parse(&row.3)
-        .ok_or_else(|| AuthError::internal(format!("unexpected invitation role '{}'", row.3)))?;
+    let role = parse_invitation_role(&row.role)?;
     Ok(InvitationView {
-        id: row.0,
-        organization_id: row.1,
-        invited_email: row.2,
+        id: row.id,
+        organization_id: row.organization_id,
+        invited_email: row.invited_email,
         role,
-        initial_project_roles: row.4,
-        invited_by_user_id: row.5,
-        expires_at: row.6,
-        accepted_at: row.7,
-        accepted_by_user_id: row.8,
-        created_at: row.9,
+        initial_project_roles: row.initial_project_roles,
+        invited_by_user_id: row.invited_by_user_id,
+        expires_at: row.expires_at,
+        accepted_at: row.accepted_at,
+        accepted_by_user_id: row.accepted_by_user_id,
+        created_at: row.created_at,
     })
 }
 
@@ -1262,10 +1289,7 @@ pub(super) async fn accept_invitation(
     .await
     .map_err(map_sql_error)?;
     let Some((organization_uuid, invitation_id)) = resolved else {
-        return Err(AuthError::unauthenticated(
-            "INVALID_INVITATION_TOKEN",
-            "invalid or expired invitation token",
-        ));
+        return Err(invalid_or_expired_invitation_token());
     };
     let organization_id = parse_organization_uuid(organization_uuid)?;
     let mut tx = service
@@ -1309,18 +1333,18 @@ pub(super) async fn accept_invitation(
     .bind(organization_uuid)
     .fetch_optional(tx.connection())
     .await?;
-    let Some((invited_email, role, initial_projects, accepted_at, expires_at)) = invitation_row
+    let Some(InvitationAcceptanceRow {
+        invited_email,
+        role,
+        initial_project_roles,
+        accepted_at,
+        expires_at,
+    }) = invitation_row
     else {
-        return Err(AuthError::unauthenticated(
-            "INVALID_INVITATION_TOKEN",
-            "invalid or expired invitation token",
-        ));
+        return Err(invalid_or_expired_invitation_token());
     };
     if accepted_at.is_some() || expires_at <= Utc::now() {
-        return Err(AuthError::unauthenticated(
-            "INVALID_INVITATION_TOKEN",
-            "invalid or expired invitation token",
-        ));
+        return Err(invalid_or_expired_invitation_token());
     }
     if identity.mode == crate::AuthMode::Oidc {
         let Some(email) = identity.email.as_deref() else {
@@ -1336,9 +1360,9 @@ pub(super) async fn accept_invitation(
             ));
         }
     }
-    let candidate_role = crate::auth_context::OrganizationRole::parse(&role)
-        .ok_or_else(|| AuthError::internal(format!("unexpected invitation role '{role}'")))?;
-    let project_roles = initial_project_roles_for_acceptance(candidate_role, &initial_projects)?;
+    let candidate_role = parse_invitation_role(&role)?;
+    let project_roles =
+        initial_project_roles_for_acceptance(candidate_role, &initial_project_roles)?;
     let existing_membership: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM organization_memberships \
          WHERE organization_id = $1::UUID AND user_id = $2::UUID)",
@@ -1370,9 +1394,8 @@ pub(super) async fn accept_invitation(
         }
         None => {
             let normalized_email = invited_email.trim().to_lowercase();
-            let display_name = normalized_email
-                .split_once('@')
-                .map(|(local, _)| local.to_string())
+            let display_name = email_local_part(&normalized_email)
+                .map(str::to_string)
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| normalized_email.clone());
             let member_id = Uuid::now_v7();
@@ -1450,4 +1473,155 @@ pub(super) async fn accept_invitation(
     finish_bootstrap_pg_idempotency(tx.connection(), &pending, &reply).await?;
     tx.commit().await?;
     Ok(bootstrap_replay_response(reply, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_local_part_splits_at_first_at_sign() {
+        assert_eq!(email_local_part("alice@example.com"), Some("alice"));
+        assert_eq!(email_local_part("a@b@c"), Some("a"));
+        assert_eq!(email_local_part("@example.com"), Some(""));
+        assert_eq!(email_local_part("no-at-sign"), None);
+    }
+
+    #[test]
+    fn owner_profile_display_name_keeps_no_at_sign_emails() {
+        assert_eq!(owner_profile_display_name("alice@example.com"), "alice");
+        assert_eq!(owner_profile_display_name("no-at-sign"), "no-at-sign");
+    }
+
+    #[test]
+    fn parse_proposed_policy_floor_accepts_empty_object() {
+        let Ok(policy) = parse_proposed_policy_floor(&json!({})) else {
+            panic!("empty object must parse as the default SandboxPolicy");
+        };
+        assert_eq!(policy, SandboxPolicy::default());
+    }
+
+    #[test]
+    fn parse_proposed_policy_floor_reports_validation_error() {
+        let Err(error) = parse_proposed_policy_floor(&json!({"version": "invalid"})) else {
+            panic!("invalid policy must be rejected");
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "VALIDATION_FAILED");
+        assert!(
+            error
+                .message()
+                .starts_with("parent_policy_floor is not a SandboxPolicy: ")
+        );
+    }
+
+    #[test]
+    fn parse_stored_policy_floor_accepts_value_and_reports_internal_error() {
+        let Ok(policy) = parse_stored_policy_floor(json!({})) else {
+            panic!("empty object must parse as the default SandboxPolicy");
+        };
+        assert_eq!(policy, SandboxPolicy::default());
+        let Err(error) = parse_stored_policy_floor(json!({"unknown_field": true})) else {
+            panic!("invalid stored policy must be rejected");
+        };
+        assert_eq!(error.status(), 500);
+        assert_eq!(error.code(), "INTERNAL_ERROR");
+        assert_eq!(error.message(), "authentication service error");
+        let Some(reason) = error.reason() else {
+            panic!("stored policy error must carry a reason");
+        };
+        assert!(reason.starts_with("stored parent policy floor is invalid: "));
+    }
+
+    #[test]
+    fn validate_policy_floor_not_weakened_accepts_tightening_and_rejects_weakening() {
+        let current = SandboxPolicy::default();
+        let proposed = SandboxPolicy {
+            require_attested_sandbox: Some(true),
+            ..SandboxPolicy::default()
+        };
+        assert!(validate_policy_floor_not_weakened(&current, &proposed).is_ok());
+        let current = SandboxPolicy {
+            require_attested_sandbox: Some(true),
+            ..SandboxPolicy::default()
+        };
+        let weaker = SandboxPolicy {
+            require_attested_sandbox: Some(false),
+            ..SandboxPolicy::default()
+        };
+        let Err(error) = validate_policy_floor_not_weakened(&current, &weaker) else {
+            panic!("weaker policy must be rejected");
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "SANDBOX_POLICY_WEAKENING");
+        assert_eq!(
+            error.message(),
+            "child policy weakens parent restriction: require_attested_sandbox"
+        );
+    }
+
+    #[test]
+    fn provisioning_failure_auth_error_maps_terminal_error_to_422() {
+        let xtdb_error = XtdbError::Config("missing node configuration".to_string());
+        let error = provisioning_failure_auth_error(&xtdb_error);
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "ORGANIZATION_PROVISIONING_FAILED");
+        assert_eq!(
+            error.message(),
+            "organization provisioning failed with a terminal error"
+        );
+        let expected_reason = xtdb_error.to_string();
+        assert_eq!(error.reason(), Some(expected_reason.as_str()));
+    }
+
+    #[test]
+    fn provisioning_failure_auth_error_maps_retryable_error_to_503() {
+        let xtdb_error = XtdbError::Pool("pool unavailable".to_string());
+        let error = provisioning_failure_auth_error(&xtdb_error);
+        assert_eq!(error.status(), 503);
+        assert_eq!(error.code(), "UNAVAILABLE");
+        assert_eq!(error.message(), "authentication service unavailable");
+        let Some(reason) = error.reason() else {
+            panic!("retryable provisioning error must carry a reason");
+        };
+        assert!(reason.starts_with("organization provisioning failed with a retryable error: "));
+    }
+
+    #[test]
+    fn preflight_requires_terminal_marking_only_when_resuming() {
+        let terminal_error = XtdbError::Config("missing node configuration".to_string());
+        let retryable_error = XtdbError::Pool("pool unavailable".to_string());
+        assert!(preflight_requires_terminal_marking(&terminal_error, true));
+        assert!(!preflight_requires_terminal_marking(&terminal_error, false));
+        assert!(!preflight_requires_terminal_marking(&retryable_error, true));
+    }
+
+    #[test]
+    fn parse_invitation_role_accepts_known_roles_and_rejects_unknown_roles() {
+        let Ok(role) = parse_invitation_role("organization_owner") else {
+            panic!("known role must parse");
+        };
+        assert_eq!(
+            role,
+            crate::auth_context::OrganizationRole::OrganizationOwner
+        );
+        let Err(error) = parse_invitation_role("unknown_role") else {
+            panic!("unknown role must be rejected");
+        };
+        assert_eq!(error.status(), 500);
+        assert_eq!(error.code(), "INTERNAL_ERROR");
+        assert_eq!(
+            error.reason(),
+            Some("unexpected invitation role 'unknown_role'")
+        );
+    }
+
+    #[test]
+    fn invalid_or_expired_invitation_token_has_expected_envelope() {
+        let error = invalid_or_expired_invitation_token();
+        assert_eq!(error.status(), 401);
+        assert_eq!(error.code(), "INVALID_INVITATION_TOKEN");
+        assert_eq!(error.message(), "invalid or expired invitation token");
+        assert_eq!(error.reason(), None);
+    }
 }

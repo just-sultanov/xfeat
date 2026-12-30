@@ -93,6 +93,22 @@ pub struct LeaderFence {
     pub epoch: i64,
 }
 
+fn same_leadership(current: Option<&LeaderLease>, next: Option<&LeaderLease>) -> bool {
+    match (current, next) {
+        (None, None) => true,
+        (Some(current), Some(next)) => {
+            current.holder_id == next.holder_id
+                && current.epoch == next.epoch
+                && current.lease_expires_at == next.lease_expires_at
+        }
+        _ => false,
+    }
+}
+
+fn ttl_seconds(ttl: Duration) -> i64 {
+    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)
+}
+
 /// Verifies that `fence` is still the active, unexpired leader row using
 /// PostgreSQL time. The `FOR SHARE` row lock serializes with promotion.
 pub async fn verify_leader_epoch(
@@ -210,17 +226,7 @@ impl LeaderLeaseController {
         };
         self.metrics.set_leader_state(is_leader, epoch);
         let _ = self.state_tx.send_if_modified(|current| {
-            if current.is_some() == lease.is_some()
-                && match (current.as_ref(), lease.as_ref()) {
-                    (None, None) => true,
-                    (Some(current), Some(next)) => {
-                        current.holder_id == next.holder_id
-                            && current.epoch == next.epoch
-                            && current.lease_expires_at == next.lease_expires_at
-                    }
-                    _ => false,
-                }
-            {
+            if same_leadership(current.as_ref(), lease.as_ref()) {
                 return false;
             }
             *current = lease;
@@ -243,7 +249,7 @@ impl LeaderLeaseController {
 
     async fn renew(&self, lease: &LeaderLease) -> Result<Option<LeaderLease>, LeaderError> {
         let mut tx = self.begin_lease_tx().await?;
-        let ttl_seconds = i64::try_from(self.ttl.as_secs()).unwrap_or(i64::MAX);
+        let ttl_seconds = ttl_seconds(self.ttl);
         let row: Option<(i64, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "UPDATE leader_leases \
              SET lease_expires_at = now() + ($4::BIGINT * interval '1 second'), \
@@ -267,7 +273,7 @@ impl LeaderLeaseController {
 
     async fn acquire(&self) -> Result<Option<LeaderLease>, LeaderError> {
         let mut tx = self.begin_lease_tx().await?;
-        let ttl_seconds = i64::try_from(self.ttl.as_secs()).unwrap_or(i64::MAX);
+        let ttl_seconds = ttl_seconds(self.ttl);
         let row: Option<(String, i64, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "INSERT INTO leader_leases (lease_name, holder_id, epoch, lease_expires_at, updated_at) \
              VALUES ($1, $2, 1, now() + ($3::BIGINT * interval '1 second'), now()) \
@@ -286,12 +292,9 @@ impl LeaderLeaseController {
         .await
         .map_err(LeaderError::Database)?;
         tx.commit().await.map_err(LeaderError::Database)?;
-        Ok(
-            row.map(|(holder_id, epoch, lease_expires_at, database_now)| {
-                let _ = holder_id;
-                self.build_lease(epoch, lease_expires_at, database_now)
-            }),
-        )
+        Ok(row.map(|(_, epoch, lease_expires_at, database_now)| {
+            self.build_lease(epoch, lease_expires_at, database_now)
+        }))
     }
 
     fn build_lease(
@@ -396,5 +399,47 @@ mod tests {
             "claim TTL is a separate constant with its own name"
         );
         assert!(LEADER_LEASE_HEARTBEAT_INTERVAL < LEADER_LEASE_TTL);
+    }
+
+    fn test_lease(holder_id: &str, epoch: i64, expires_at_second: i64) -> LeaderLease {
+        let Some(lease_expires_at) = DateTime::<Utc>::from_timestamp(expires_at_second, 0) else {
+            panic!("test lease expiry timestamp must be valid");
+        };
+        LeaderLease {
+            lease_name: LEADER_LEASE_NAME.to_string(),
+            holder_id: holder_id.to_string(),
+            epoch,
+            lease_expires_at,
+            confirmed_at: Instant::now(),
+            valid_for: LEADER_LEASE_TTL,
+        }
+    }
+
+    #[test]
+    fn same_leadership_compares_holder_epoch_and_expiry() {
+        let current = test_lease("replica-a", 1, 100);
+        let same = test_lease("replica-a", 1, 100);
+        assert!(same_leadership(None, None));
+        assert!(!same_leadership(Some(&current), None));
+        assert!(!same_leadership(None, Some(&current)));
+        assert!(same_leadership(Some(&current), Some(&same)));
+        assert!(!same_leadership(
+            Some(&current),
+            Some(&test_lease("replica-b", 1, 100))
+        ));
+        assert!(!same_leadership(
+            Some(&current),
+            Some(&test_lease("replica-a", 2, 100))
+        ));
+        assert!(!same_leadership(
+            Some(&current),
+            Some(&test_lease("replica-a", 1, 101))
+        ));
+    }
+
+    #[test]
+    fn ttl_seconds_converts_and_saturates() {
+        assert_eq!(ttl_seconds(LEADER_LEASE_TTL), 15);
+        assert_eq!(ttl_seconds(Duration::from_secs(u64::MAX)), i64::MAX);
     }
 }

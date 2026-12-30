@@ -6,6 +6,14 @@ use rustls_pki_types::{CertificateDer, ServerName};
 
 use crate::EgressError;
 
+#[expect(
+    deprecated,
+    reason = "XF-6 pins the rustls ring provider; post-quantum migration is tracked separately"
+)]
+pub(crate) fn tls13_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Host-side TLS client with certificate and hostname validation.
 #[derive(Debug, Clone)]
 pub struct TlsClient {
@@ -31,9 +39,8 @@ impl TlsClient {
         Self::from_root_store(roots)
     }
 
-    #[allow(deprecated)]
     fn from_root_store(roots: RootCertStore) -> Result<Self, EgressError> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = tls13_provider();
         let config = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| EgressError::Tls(error.to_string()))?

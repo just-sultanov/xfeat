@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use axum::body::Body;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -19,17 +19,18 @@ use uuid::Uuid;
 use super::error::AuthError;
 use super::local::DeviceTokenView;
 use super::service::{
-    AuthService, DeviceTokenIssueRequest, IssuedDeviceTokenResponse, LogoutResponse,
-    PasswordChangeResponse, RefreshResponse, SessionIssued, SessionResponse, WsTicketResponse,
+    AuthService, DeviceTokenIssueRequest, IssuedDeviceTokenResponse, LocalAcceptInvitationResult,
+    LogoutResponse, PasswordChangeResponse, RefreshResponse, SessionIssued, SessionResponse,
+    WsTicketResponse,
 };
 use super::session::{clear_cookie, format_csrf_cookie, format_session_cookie};
+use crate::idempotency::HttpReply;
 
 pub const MAX_REQUEST_BODY_BYTES: usize = 1_048_576;
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
-        let status =
-            StatusCode::from_u16(self.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status = status_code(self.status());
         let mut response = Json(self.to_app_error()).into_response();
         *response.status_mut() = status;
         if let Some(retry_after) = self.retry_after_seconds()
@@ -37,9 +38,7 @@ impl IntoResponse for AuthError {
         {
             response.headers_mut().insert(header::RETRY_AFTER, value);
         }
-        response
-            .headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        no_store(&mut response);
         response
     }
 }
@@ -207,6 +206,24 @@ fn reject_query(rejection: QueryRejection) -> AuthError {
     ))
 }
 
+fn status_code(status: u16) -> StatusCode {
+    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn no_store(response: &mut Response) {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+fn append_cookie(response: &mut Response, cookie: &str) {
+    // Invalid cookie header values cannot be represented as a header and are
+    // intentionally skipped rather than failing an otherwise successful response.
+    if let Ok(value) = HeaderValue::from_str(cookie) {
+        response.headers_mut().append(header::SET_COOKIE, value);
+    }
+}
+
 fn set_session_cookies(
     service: &AuthService,
     response: &mut Response,
@@ -217,15 +234,9 @@ fn set_session_cookies(
     let max_age = service.session_max_age(expires_at);
     let session_cookie = format_session_cookie(config, &material.session_token, max_age);
     let csrf_cookie = format_csrf_cookie(config, &material.csrf_token, max_age);
-    if let Ok(value) = HeaderValue::from_str(&session_cookie) {
-        response.headers_mut().append(header::SET_COOKIE, value);
-    }
-    if let Ok(value) = HeaderValue::from_str(&csrf_cookie) {
-        response.headers_mut().append(header::SET_COOKIE, value);
-    }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    append_cookie(response, &session_cookie);
+    append_cookie(response, &csrf_cookie);
+    no_store(response);
 }
 
 fn session_response(service: &AuthService, issued: SessionIssued, status: StatusCode) -> Response {
@@ -241,12 +252,9 @@ async fn oidc_login(State(service): State<AuthService>) -> Result<Response, Auth
     let mut response = Response::builder()
         .status(StatusCode::FOUND)
         .header(header::LOCATION, redirect_url)
-        .header(header::CACHE_CONTROL, "no-store")
         .body(Body::empty())
         .map_err(|error| AuthError::internal(error.to_string()))?;
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    no_store(&mut response);
     Ok(response)
 }
 
@@ -289,12 +297,8 @@ async fn refresh(
         expires_at: refreshed.expires_at,
     };
     let mut response = (StatusCode::OK, Json(body)).into_response();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response.headers_mut().append(header::SET_COOKIE, value);
-    }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    append_cookie(&mut response, &cookie);
+    no_store(&mut response);
     Ok(response)
 }
 
@@ -309,13 +313,9 @@ async fn logout(
         clear_cookie(config, &config.cookie_name, true),
         clear_cookie(config, &config.csrf_cookie_name, false),
     ] {
-        if let Ok(value) = HeaderValue::from_str(&cookie) {
-            response.headers_mut().append(header::SET_COOKIE, value);
-        }
+        append_cookie(&mut response, &cookie);
     }
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    no_store(&mut response);
     Ok(response)
 }
 
@@ -325,9 +325,7 @@ async fn current_session(
 ) -> Result<Response, AuthError> {
     let session: SessionResponse = service.current_session(&headers).await?;
     let mut response = (StatusCode::OK, Json(session)).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    no_store(&mut response);
     Ok(response)
 }
 
@@ -367,15 +365,7 @@ async fn local_accept_invitation(
     payload: Result<Json<LocalAcceptInvitationRequest>, JsonRejection>,
 ) -> Result<Response, AuthError> {
     let Json(payload) = payload.map_err(reject_json)?;
-    let idempotency_key = headers
-        .get("Idempotency-Key")
-        .map(|value| {
-            value
-                .to_str()
-                .map(str::to_string)
-                .map_err(|_| AuthError::validation("Idempotency-Key header is not valid ASCII"))
-        })
-        .transpose()?;
+    let idempotency_key = crate::iam::http::idempotency_key(&headers)?;
     let outcome = service
         .local_accept_invitation(
             &peer_ip(peer),
@@ -385,23 +375,21 @@ async fn local_accept_invitation(
         )
         .await?;
     match outcome {
-        super::service::LocalAcceptInvitationResult::Issued(issued) => {
+        LocalAcceptInvitationResult::Issued(issued) => {
             Ok(session_response(&service, issued, StatusCode::OK))
         }
-        super::service::LocalAcceptInvitationResult::Replayed(reply) => {
-            let status =
-                StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            let mut response = (status, Json(reply.body)).into_response();
-            response.headers_mut().insert(
-                axum::http::HeaderName::from_static("idempotency-replayed"),
-                HeaderValue::from_static("true"),
-            );
-            response
-                .headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            Ok(response)
-        }
+        LocalAcceptInvitationResult::Replayed(reply) => Ok(replayed_response(reply)),
     }
+}
+
+fn replayed_response(reply: HttpReply) -> Response {
+    let mut response = (status_code(reply.status), Json(reply.body)).into_response();
+    response.headers_mut().insert(
+        HeaderName::from_static("idempotency-replayed"),
+        HeaderValue::from_static("true"),
+    );
+    no_store(&mut response);
+    response
 }
 
 async fn local_password(
@@ -499,8 +487,87 @@ async fn issue_ws_ticket(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn body_limit_constant_is_one_mib() {
-        assert_eq!(super::MAX_REQUEST_BODY_BYTES, 1_048_576);
+        assert_eq!(MAX_REQUEST_BODY_BYTES, 1_048_576);
+    }
+
+    #[test]
+    fn status_code_maps_known_statuses() {
+        assert_eq!(status_code(200), StatusCode::OK);
+        assert_eq!(status_code(409), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn status_code_falls_back_to_internal_server_error() {
+        assert_eq!(status_code(0), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status_code(1000), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn no_store_inserts_single_cache_control_header() {
+        let mut response = StatusCode::OK.into_response();
+        no_store(&mut response);
+        no_store(&mut response);
+        let values: Vec<_> = response
+            .headers()
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(
+            values.first().map(|value| value.as_bytes()),
+            Some(b"no-store".as_slice())
+        );
+    }
+
+    #[test]
+    fn append_cookie_skips_invalid_header_value() {
+        let mut response = StatusCode::OK.into_response();
+        append_cookie(&mut response, "session=abc; HttpOnly");
+        append_cookie(&mut response, "csrf=def; HttpOnly");
+        append_cookie(&mut response, "session=\r\nbad");
+        let cookies: Vec<&[u8]> = response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .collect();
+        assert_eq!(
+            cookies,
+            vec![
+                b"session=abc; HttpOnly".as_slice(),
+                b"csrf=def; HttpOnly".as_slice(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_response_sets_status_headers_and_body() {
+        let response = replayed_response(HttpReply {
+            status: 201,
+            body: serde_json::json!({"ok": true}),
+        });
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(
+            response
+                .headers()
+                .get("idempotency-replayed")
+                .map(HeaderValue::as_bytes),
+            Some(b"true".as_slice())
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .map(HeaderValue::as_bytes),
+            Some(b"no-store".as_slice())
+        );
+        let Ok(body) = axum::body::to_bytes(response.into_body(), usize::MAX).await else {
+            panic!("replayed response body should be readable");
+        };
+        assert_eq!(body.as_ref(), br#"{"ok":true}"#);
     }
 }

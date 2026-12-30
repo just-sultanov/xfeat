@@ -25,14 +25,15 @@ use super::provider::{
 /// tenant tables. It is a valid UUIDv7 required by `TenantEnvelope`.
 const USER_SCOPED_CONTEXT_ORGANIZATION: &str = "01900000-0000-7000-8000-000000000000";
 
-type DeviceTokenRow = (
-    Uuid,
-    String,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    Option<DateTime<Utc>>,
-    DateTime<Utc>,
-);
+#[derive(sqlx::FromRow)]
+struct DeviceTokenRow {
+    id: Uuid,
+    label: String,
+    expires_at: Option<DateTime<Utc>>,
+    last_used_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DeviceTokenView {
@@ -42,6 +43,23 @@ pub struct DeviceTokenView {
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+}
+
+impl From<DeviceTokenRow> for DeviceTokenView {
+    fn from(row: DeviceTokenRow) -> Self {
+        Self {
+            id: row.id,
+            label: row.label,
+            expires_at: row.expires_at,
+            last_used_at: row.last_used_at,
+            revoked_at: row.revoked_at,
+            created_at: row.created_at,
+        }
+    }
+}
+
+fn user_id_from_uuid(uuid: Uuid) -> Result<UserId, AuthError> {
+    UserId::from_uuid(uuid).map_err(|error| AuthError::internal(error.to_string()))
 }
 
 #[derive(Clone, Debug)]
@@ -110,34 +128,26 @@ impl LocalAuthProvider {
         password: &str,
     ) -> Result<Option<UserId>, AuthError> {
         let normalized = normalize_login(login);
-        if normalized.is_empty() {
-            self.password.verify_dummy(password.to_string()).await?;
-            return Ok(None);
-        }
-        let row: Option<(Uuid, String)> =
+        let row: Option<(Uuid, String)> = if normalized.is_empty() {
+            None
+        } else {
             sqlx::query_as("SELECT user_id, password_hash FROM resolve_local_user_credentials($1)")
                 .bind(&normalized)
                 .fetch_optional(self.pools.app())
-                .await?;
-        match row {
-            Some((user_id, password_hash)) => {
-                if self
-                    .password
-                    .verify_password(password.to_string(), password_hash)
-                    .await?
-                {
-                    UserId::from_uuid(user_id)
-                        .map(Some)
-                        .map_err(|error| AuthError::internal(error.to_string()))
-                } else {
-                    Ok(None)
-                }
-            }
-            None => {
-                self.password.verify_dummy(password.to_string()).await?;
-                Ok(None)
-            }
+                .await?
+        };
+        let Some((user_id, password_hash)) = row else {
+            self.password.verify_dummy(password.to_string()).await?;
+            return Ok(None);
+        };
+        if !self
+            .password
+            .verify_password(password.to_string(), password_hash)
+            .await?
+        {
+            return Ok(None);
         }
+        user_id_from_uuid(user_id).map(Some)
     }
 
     pub async fn begin_user_tx(&self, user_id: UserId) -> Result<TenantTx, AuthError> {
@@ -163,8 +173,7 @@ impl LocalAuthProvider {
         let Some((user_id, login, password_hash)) = row else {
             return Err(AuthError::invalid_credentials());
         };
-        let user_id =
-            UserId::from_uuid(user_id).map_err(|error| AuthError::internal(error.to_string()))?;
+        let user_id = user_id_from_uuid(user_id)?;
         Ok((user_id, login, password_hash))
     }
 
@@ -220,19 +229,7 @@ impl LocalAuthProvider {
         .fetch_all(tx.connection())
         .await?;
         tx.commit().await?;
-        Ok(rows
-            .into_iter()
-            .map(
-                |(id, label, expires_at, last_used_at, revoked_at, created_at)| DeviceTokenView {
-                    id,
-                    label,
-                    expires_at,
-                    last_used_at,
-                    revoked_at,
-                    created_at,
-                },
-            )
-            .collect())
+        Ok(rows.into_iter().map(DeviceTokenView::from).collect())
     }
 
     pub async fn revoke_device_token(
@@ -285,8 +282,7 @@ impl AuthProvider for LocalAuthProvider {
             let Some(user_id) = user_id else {
                 return Err(AuthError::invalid_token());
             };
-            let user_id = UserId::from_uuid(user_id)
-                .map_err(|error| AuthError::internal(error.to_string()))?;
+            let user_id = user_id_from_uuid(user_id)?;
             Ok(AuthenticatedIdentity {
                 user_id,
                 mode: AuthMode::Local,
@@ -378,5 +374,73 @@ pub async fn reset_local_user_password_with_pool(
         .bind(new_password_hash)
         .fetch_one(pool)
         .await?;
-    UserId::from_uuid(user_id).map_err(|error| AuthError::internal(error.to_string()))
+    user_id_from_uuid(user_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_token_row_maps_to_view() {
+        let Some(created_at) = DateTime::from_timestamp(1_700_000_000, 0) else {
+            panic!("timestamp should be valid");
+        };
+        let Some(expires_at) = DateTime::from_timestamp(1_700_000_060, 0) else {
+            panic!("timestamp should be valid");
+        };
+        let Some(last_used_at) = DateTime::from_timestamp(1_700_000_030, 0) else {
+            panic!("timestamp should be valid");
+        };
+        let Some(revoked_at) = DateTime::from_timestamp(1_700_000_040, 0) else {
+            panic!("timestamp should be valid");
+        };
+        let device_token_row = DeviceTokenRow {
+            id: Uuid::nil(),
+            label: "cli".to_string(),
+            expires_at: Some(expires_at),
+            last_used_at: Some(last_used_at),
+            revoked_at: Some(revoked_at),
+            created_at,
+        };
+        let device_token_view = DeviceTokenView::from(device_token_row);
+        assert_eq!(
+            device_token_view,
+            DeviceTokenView {
+                id: Uuid::nil(),
+                label: "cli".to_string(),
+                expires_at: Some(expires_at),
+                last_used_at: Some(last_used_at),
+                revoked_at: Some(revoked_at),
+                created_at,
+            }
+        );
+    }
+
+    #[test]
+    fn device_token_row_preserves_missing_timestamps() {
+        let Some(created_at) = DateTime::from_timestamp(1_700_000_000, 0) else {
+            panic!("timestamp should be valid");
+        };
+        let device_token_row = DeviceTokenRow {
+            id: Uuid::nil(),
+            label: "cli".to_string(),
+            expires_at: None,
+            last_used_at: None,
+            revoked_at: None,
+            created_at,
+        };
+        let device_token_view = DeviceTokenView::from(device_token_row);
+        assert_eq!(
+            device_token_view,
+            DeviceTokenView {
+                id: Uuid::nil(),
+                label: "cli".to_string(),
+                expires_at: None,
+                last_used_at: None,
+                revoked_at: None,
+                created_at,
+            }
+        );
+    }
 }

@@ -23,14 +23,14 @@ use xfeat_xtdb::{
 
 use super::projects::{ProjectView, dag_version, fetch_project};
 use super::{
-    DomainMutationHttpOutcome, RecordTable, audit_ip_hmac, execute_domain_mutation_http,
-    execute_domain_mutation_http_attempt, find_record_organization_in_table,
-    idempotency_key_header, idempotency_ttl_chrono, json_response, load_context_snapshot,
-    load_organization_snapshot, map_policy_error, map_xtdb_error, optional_uuid_literal,
-    organization_sandbox_policy, parse_bool_text, parse_json_body, parse_json_text,
-    parse_optional_uuid_text, parse_sandbox_policy, parse_uuid_text, policy_floor,
-    resolve_single_organization, row_i64, row_opt_text, row_text, sql_literal, uuid_literal,
-    xtdb_client_for,
+    DomainMutation, DomainMutationHttpOutcome, RecordTable, audit_ip_hmac,
+    execute_domain_mutation_http, execute_domain_mutation_http_attempt,
+    find_record_organization_in_table, idempotency_key_header, idempotency_ttl_chrono,
+    json_response, load_context_snapshot, load_organization_snapshot, map_policy_error,
+    map_xtdb_error, optional_uuid_literal, organization_sandbox_policy, parse_bool_text,
+    parse_json_body, parse_json_text, parse_optional_uuid_text, parse_sandbox_policy,
+    parse_uuid_text, policy_floor, resolve_single_organization, row_i64, row_opt_text, row_text,
+    sql_literal, uuid_literal, xtdb_client_for,
 };
 use crate::auth::AuthError;
 use crate::auth_context::{AuthContext, ProjectRole, list_user_organizations};
@@ -425,25 +425,25 @@ pub(super) async fn create_agent(
         audit_ip_hmac(&service, &peer),
         json!({ "name": name }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "POST",
-        "/v1/agents",
-        &headers,
-        &body,
-        "agent",
-        agent_id,
-        201,
-        &response_body,
-        "AGENT_CONFLICT",
-        "agent mutation conflicted",
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "POST",
+        path: "/v1/agents",
+        headers: &headers,
+        request_body: &body,
+        entity_type: "agent",
+        entity_id: agent_id,
+        response_status: 201,
+        response_body: &response_body,
+        conflict_code: "AGENT_CONFLICT",
+        conflict_message: "agent mutation conflicted",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -701,25 +701,26 @@ pub(super) async fn update_agent(
         audit_ip_hmac(&service, &peer),
         json!({ "name": view.name }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "PATCH",
-        &format!("/v1/agents/{agent_id}"),
-        &headers,
-        &body,
-        "agent",
-        agent_id,
-        200,
-        &response_body,
-        "AGENT_NOT_FOUND",
-        "agent not found",
+    let path = format!("/v1/agents/{agent_id}");
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "PATCH",
+        path: &path,
+        headers: &headers,
+        request_body: &body,
+        entity_type: "agent",
+        entity_id: agent_id,
+        response_status: 200,
+        response_body: &response_body,
+        conflict_code: "AGENT_NOT_FOUND",
+        conflict_message: "agent not found",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -773,25 +774,26 @@ pub(super) async fn delete_agent(
         audit_ip_hmac(&service, &peer),
         json!({ "name": current.name }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "DELETE",
-        &format!("/v1/agents/{agent_id}"),
-        &headers,
-        &[],
-        "agent",
-        agent_id,
-        204,
-        &Value::Null,
-        "AGENT_NOT_FOUND",
-        "agent not found",
+    let path = format!("/v1/agents/{agent_id}");
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "DELETE",
+        path: &path,
+        headers: &headers,
+        request_body: &[],
+        entity_type: "agent",
+        entity_id: agent_id,
+        response_status: 204,
+        response_body: &Value::Null,
+        conflict_code: "AGENT_NOT_FOUND",
+        conflict_message: "agent not found",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -1072,25 +1074,25 @@ pub(super) async fn create_task(
         audit_ip_hmac(&service, &peer),
         json!({ "project_id": request.project_id }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "POST",
-        "/v1/tasks",
-        &headers,
-        &body,
-        "task",
-        task_id,
-        201,
-        &response_body,
-        "TASK_CONFLICT",
-        "task mutation conflicted",
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "POST",
+        path: "/v1/tasks",
+        headers: &headers,
+        request_body: &body,
+        entity_type: "task",
+        entity_id: task_id,
+        response_status: 201,
+        response_body: &response_body,
+        conflict_code: "TASK_CONFLICT",
+        conflict_message: "task mutation conflicted",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -1329,25 +1331,26 @@ pub(super) async fn update_task(
         audit_ip_hmac(&service, &peer),
         json!({ "project_id": current.project_id }).to_string(),
     )];
-    execute_domain_mutation_http(
-        &service,
-        &client,
-        organization_id.as_uuid(),
-        ctx.organization_member_id.as_uuid(),
-        "PATCH",
-        &format!("/v1/tasks/{task_id}"),
-        &headers,
-        &body,
-        "task",
-        task_id,
-        200,
-        &response_body,
-        "TASK_NOT_FOUND",
-        "task not found",
+    let path = format!("/v1/tasks/{task_id}");
+    execute_domain_mutation_http(DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "PATCH",
+        path: &path,
+        headers: &headers,
+        request_body: &body,
+        entity_type: "task",
+        entity_id: task_id,
+        response_status: 200,
+        response_body: &response_body,
+        conflict_code: "TASK_NOT_FOUND",
+        conflict_message: "task not found",
         domain_sql,
-        events,
-        audits,
-    )
+        domain_events: events,
+        audit_events: audits,
+    })
     .await
 }
 
@@ -1386,6 +1389,25 @@ pub(super) async fn delete_task(
         json!({ "project_id": current.project_id }).to_string(),
     )];
     let path = format!("/v1/tasks/{task_id}");
+    let mut mutation = DomainMutation {
+        service: &service,
+        client: &client,
+        organization_id: organization_id.as_uuid(),
+        actor_organization_member_id: ctx.organization_member_id.as_uuid(),
+        method: "DELETE",
+        path: &path,
+        headers: &headers,
+        request_body: &[],
+        entity_type: "task",
+        entity_id: task_id,
+        response_status: 204,
+        response_body: &Value::Null,
+        conflict_code: "TASK_NOT_FOUND",
+        conflict_message: "task not found",
+        domain_sql: String::new(),
+        domain_events: events,
+        audit_events: audits,
+    };
     let mut attempts = 0_u32;
     let mut retries = 0_u32;
     loop {
@@ -1435,25 +1457,8 @@ pub(super) async fn delete_task(
             ));
         }
         attempts = attempts.saturating_add(1);
-        match execute_domain_mutation_http_attempt(
-            &service,
-            &client,
-            organization_id.as_uuid(),
-            ctx.organization_member_id.as_uuid(),
-            "DELETE",
-            &path,
-            &headers,
-            &[],
-            "task",
-            task_id,
-            204,
-            &Value::Null,
-            &domain_sql,
-            &events,
-            &audits,
-        )
-        .await?
-        {
+        mutation.domain_sql = domain_sql;
+        match execute_domain_mutation_http_attempt(&mutation).await? {
             DomainMutationHttpOutcome::Response(response) => return Ok(response),
             DomainMutationHttpOutcome::AssertConflict => {
                 let Some(version) = version else {

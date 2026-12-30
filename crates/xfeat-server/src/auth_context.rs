@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 use xfeat_core::{OrganizationId, OrganizationMemberId, UserId};
-use xfeat_pg::{PgPools, TenantPrincipal, TenantSigner};
+use xfeat_pg::{PgPools, TenantPrincipal, TenantSigner, TenantTx};
 
 use crate::auth::AuthError;
 
@@ -118,6 +118,28 @@ impl AuthContext {
         user_id: UserId,
         organization_id: OrganizationId,
     ) -> Result<Self, AuthError> {
+        let organization_member_id =
+            Self::load_organization_member_id(&mut *connection, user_id, organization_id).await?;
+        let organization_role =
+            Self::load_organization_role(&mut *connection, user_id, organization_id).await?;
+        let project_roles =
+            Self::load_project_roles(&mut *connection, user_id, organization_id).await?;
+        let allow_self_approval = Self::load_allow_self_approval(&mut *connection).await?;
+        Ok(Self {
+            user_id,
+            organization_id,
+            organization_member_id,
+            organization_role,
+            project_roles,
+            allow_self_approval,
+        })
+    }
+
+    async fn load_organization_member_id(
+        connection: &mut PgConnection,
+        user_id: UserId,
+        organization_id: OrganizationId,
+    ) -> Result<OrganizationMemberId, AuthError> {
         let member_id: Option<Option<Uuid>> = sqlx::query_scalar(
             "SELECT organization_member_id FROM organization_user_profiles \
              WHERE organization_id = $1::UUID AND user_id = $2::UUID AND NOT is_erased",
@@ -132,9 +154,15 @@ impl AuthContext {
                 "the authenticated user has no active profile in this organization",
             ));
         };
-        let organization_member_id = OrganizationMemberId::from_uuid(member_uuid)
-            .map_err(|error| AuthError::internal(error.to_string()))?;
+        OrganizationMemberId::from_uuid(member_uuid)
+            .map_err(|error| AuthError::internal(error.to_string()))
+    }
 
+    async fn load_organization_role(
+        connection: &mut PgConnection,
+        user_id: UserId,
+        organization_id: OrganizationId,
+    ) -> Result<OrganizationRole, AuthError> {
         let role: Option<String> = sqlx::query_scalar(
             "SELECT role FROM organization_memberships \
              WHERE organization_id = $1::UUID AND user_id = $2::UUID",
@@ -149,7 +177,14 @@ impl AuthContext {
                 "the authenticated user has no active membership in this organization",
             ));
         };
+        Ok(role)
+    }
 
+    async fn load_project_roles(
+        connection: &mut PgConnection,
+        user_id: UserId,
+        organization_id: OrganizationId,
+    ) -> Result<BTreeMap<Uuid, ProjectRole>, AuthError> {
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT project_id, project_role FROM organization_membership_projects \
              WHERE organization_id = $1::UUID AND user_id = $2::UUID",
@@ -167,25 +202,30 @@ impl AuthContext {
             };
             project_roles.insert(project_id, parsed);
         }
+        Ok(project_roles)
+    }
 
+    async fn load_allow_self_approval(connection: &mut PgConnection) -> Result<bool, AuthError> {
         let policy: Option<serde_json::Value> =
             sqlx::query_scalar("SELECT policy FROM get_organization_summary()")
                 .fetch_optional(&mut *connection)
                 .await?;
-        let allow_self_approval = policy
+        Ok(policy
             .as_ref()
             .and_then(|policy| policy.get("allow_self_approval"))
             .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(false))
+    }
 
-        Ok(Self {
-            user_id,
-            organization_id,
-            organization_member_id,
-            organization_role: role,
-            project_roles,
-            allow_self_approval,
-        })
+    fn require_admin_or_owner(&self, denial_message: &'static str) -> Result<(), AuthError> {
+        self.require_not_auditor()?;
+        if !self.organization_role.is_admin_or_owner() {
+            return Err(AuthError::forbidden(
+                "ORGANIZATION_ADMIN_REQUIRED",
+                denial_message,
+            ));
+        }
+        Ok(())
     }
 
     pub fn require_not_auditor(&self) -> Result<(), AuthError> {
@@ -199,14 +239,7 @@ impl AuthContext {
     }
 
     pub fn require_organization_admin(&self) -> Result<(), AuthError> {
-        self.require_not_auditor()?;
-        if !self.organization_role.is_admin_or_owner() {
-            return Err(AuthError::forbidden(
-                "ORGANIZATION_ADMIN_REQUIRED",
-                "organization_admin or organization_owner role is required",
-            ));
-        }
-        Ok(())
+        self.require_admin_or_owner("organization_admin or organization_owner role is required")
     }
 
     pub fn require_organization_owner(&self) -> Result<(), AuthError> {
@@ -226,13 +259,7 @@ impl AuthContext {
         existing_role: Option<OrganizationRole>,
         target_role: OrganizationRole,
     ) -> Result<(), AuthError> {
-        self.require_not_auditor()?;
-        if !self.organization_role.is_admin_or_owner() {
-            return Err(AuthError::forbidden(
-                "ORGANIZATION_ADMIN_REQUIRED",
-                "organization_admin or organization_owner role is required",
-            ));
-        }
+        self.require_admin_or_owner("organization_admin or organization_owner role is required")?;
         if !self.organization_role.is_owner()
             && (target_role.is_owner() || existing_role.is_some_and(OrganizationRole::is_owner))
         {
@@ -245,13 +272,9 @@ impl AuthContext {
     }
 
     pub fn require_can_invite(&self, invited_role: OrganizationRole) -> Result<(), AuthError> {
-        self.require_not_auditor()?;
-        if !self.organization_role.is_admin_or_owner() {
-            return Err(AuthError::forbidden(
-                "ORGANIZATION_ADMIN_REQUIRED",
-                "organization_admin or organization_owner role is required to invite",
-            ));
-        }
+        self.require_admin_or_owner(
+            "organization_admin or organization_owner role is required to invite",
+        )?;
         if invited_role.is_owner() && !self.organization_role.is_owner() {
             return Err(AuthError::forbidden(
                 "ORGANIZATION_OWNER_REQUIRED",
@@ -339,6 +362,21 @@ pub struct UserOrganizationEntry {
     pub role: OrganizationRole,
 }
 
+async fn begin_user_scoped_tenant_tx(
+    pools: &PgPools,
+    signer: &TenantSigner,
+    organization_id: OrganizationId,
+    user_id: UserId,
+) -> Result<TenantTx, AuthError> {
+    Ok(pools
+        .begin_tenant_tx(
+            organization_id,
+            TenantPrincipal::InteractiveUser(user_id),
+            signer,
+        )
+        .await?)
+}
+
 /// Lists organizations of the authenticated user through the signed
 /// user-scoped TenantTx context and `list_user_organizations()`.
 pub async fn list_user_organizations(
@@ -350,13 +388,7 @@ pub async fn list_user_organizations(
         .map_err(|error| AuthError::internal(error.to_string()))?;
     let placeholder = OrganizationId::from_uuid(placeholder_uuid)
         .map_err(|error| AuthError::internal(error.to_string()))?;
-    let mut tx = pools
-        .begin_tenant_tx(
-            placeholder,
-            TenantPrincipal::InteractiveUser(user_id),
-            signer,
-        )
-        .await?;
+    let mut tx = begin_user_scoped_tenant_tx(pools, signer, placeholder, user_id).await?;
     let rows: Vec<(Uuid, String)> = sqlx::query_as(
         "SELECT organization_id, role FROM list_user_organizations() ORDER BY organization_id",
     )
@@ -387,13 +419,8 @@ pub async fn resolve_project_organization(
     project_id: Uuid,
 ) -> Result<Option<(OrganizationId, OrganizationRole)>, AuthError> {
     for entry in list_user_organizations(pools, signer, user_id).await? {
-        let mut tx = pools
-            .begin_tenant_tx(
-                entry.organization_id,
-                TenantPrincipal::InteractiveUser(user_id),
-                signer,
-            )
-            .await?;
+        let mut tx =
+            begin_user_scoped_tenant_tx(pools, signer, entry.organization_id, user_id).await?;
         let known: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM projection_projects WHERE id = $1::UUID) \
              OR EXISTS (SELECT 1 FROM organization_membership_projects WHERE project_id = $1::UUID)",
@@ -436,13 +463,8 @@ pub async fn resolve_run_organization(
     run_id: Uuid,
 ) -> Result<Option<(OrganizationId, Uuid)>, AuthError> {
     for entry in list_user_organizations(pools, signer, user_id).await? {
-        let mut tx = pools
-            .begin_tenant_tx(
-                entry.organization_id,
-                TenantPrincipal::InteractiveUser(user_id),
-                signer,
-            )
-            .await?;
+        let mut tx =
+            begin_user_scoped_tenant_tx(pools, signer, entry.organization_id, user_id).await?;
         let project_id: Option<Uuid> =
             sqlx::query_scalar("SELECT project_id FROM projection_runs WHERE id = $1::UUID")
                 .bind(run_id)
@@ -483,13 +505,134 @@ mod tests {
         })
     }
 
+    fn assert_forbidden(
+        result: Result<(), AuthError>,
+        expected_code: &str,
+        expected_message: &str,
+    ) {
+        let Err(error) = result else {
+            panic!("expected forbidden authorization error");
+        };
+        assert_eq!(error.status(), 403);
+        assert_eq!(error.code(), expected_code);
+        assert_eq!(error.message(), expected_message);
+    }
+
     #[test]
     fn auditor_is_strictly_read_only_including_replay() -> Result<(), AuthError> {
         let auditor = context(OrganizationRole::OrganizationAuditor, &[])?;
-        assert!(auditor.require_not_auditor().is_err());
-        assert!(auditor.require_organization_admin().is_err());
+        let read_only_message = "organization_auditor role is strictly read-only";
+        assert_forbidden(
+            auditor.require_not_auditor(),
+            "AUDITOR_READ_ONLY",
+            read_only_message,
+        );
+        assert_forbidden(
+            auditor.require_organization_admin(),
+            "AUDITOR_READ_ONLY",
+            read_only_message,
+        );
+        assert_forbidden(
+            auditor.require_can_manage_membership_role(None, OrganizationRole::OrganizationMember),
+            "AUDITOR_READ_ONLY",
+            read_only_message,
+        );
+        assert_forbidden(
+            auditor.require_can_invite(OrganizationRole::OrganizationMember),
+            "AUDITOR_READ_ONLY",
+            read_only_message,
+        );
+        assert_forbidden(
+            auditor.require_organization_owner(),
+            "ORGANIZATION_OWNER_REQUIRED",
+            "organization_owner role is required",
+        );
         assert!(!auditor.can_replay_run(Uuid::nil()));
-        assert!(auditor.require_can_replay_run(Uuid::nil()).is_err());
+        assert_forbidden(
+            auditor.require_can_replay_run(Uuid::nil()),
+            "RUN_REPLAY_FORBIDDEN",
+            "the authenticated role is not allowed to replay runs",
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn organization_role_gate_codes_and_owner_only_denials() -> Result<(), AuthError> {
+        let member = context(OrganizationRole::OrganizationMember, &[])?;
+        assert_forbidden(
+            member.require_organization_admin(),
+            "ORGANIZATION_ADMIN_REQUIRED",
+            "organization_admin or organization_owner role is required",
+        );
+        assert_forbidden(
+            member.require_can_manage_membership_role(None, OrganizationRole::OrganizationMember),
+            "ORGANIZATION_ADMIN_REQUIRED",
+            "organization_admin or organization_owner role is required",
+        );
+        assert_forbidden(
+            member.require_can_invite(OrganizationRole::OrganizationMember),
+            "ORGANIZATION_ADMIN_REQUIRED",
+            "organization_admin or organization_owner role is required to invite",
+        );
+        assert_forbidden(
+            member.require_organization_owner(),
+            "ORGANIZATION_OWNER_REQUIRED",
+            "organization_owner role is required",
+        );
+
+        let admin = context(OrganizationRole::OrganizationAdmin, &[])?;
+        assert!(admin.require_organization_admin().is_ok());
+        assert!(
+            admin
+                .require_can_manage_membership_role(None, OrganizationRole::OrganizationMember)
+                .is_ok()
+        );
+        assert!(
+            admin
+                .require_can_invite(OrganizationRole::OrganizationMember)
+                .is_ok()
+        );
+        assert_forbidden(
+            admin.require_can_manage_membership_role(None, OrganizationRole::OrganizationOwner),
+            "ORGANIZATION_OWNER_REQUIRED",
+            "only organization_owner may assign or remove the organization_owner role",
+        );
+        assert_forbidden(
+            admin.require_can_manage_membership_role(
+                Some(OrganizationRole::OrganizationOwner),
+                OrganizationRole::OrganizationMember,
+            ),
+            "ORGANIZATION_OWNER_REQUIRED",
+            "only organization_owner may assign or remove the organization_owner role",
+        );
+        assert_forbidden(
+            admin.require_can_invite(OrganizationRole::OrganizationOwner),
+            "ORGANIZATION_OWNER_REQUIRED",
+            "only organization_owner may invite with the organization_owner role",
+        );
+        assert_forbidden(
+            admin.require_organization_owner(),
+            "ORGANIZATION_OWNER_REQUIRED",
+            "organization_owner role is required",
+        );
+
+        let owner = context(OrganizationRole::OrganizationOwner, &[])?;
+        assert!(owner.require_not_auditor().is_ok());
+        assert!(owner.require_organization_admin().is_ok());
+        assert!(owner.require_organization_owner().is_ok());
+        assert!(
+            owner
+                .require_can_manage_membership_role(
+                    Some(OrganizationRole::OrganizationOwner),
+                    OrganizationRole::OrganizationOwner,
+                )
+                .is_ok()
+        );
+        assert!(
+            owner
+                .require_can_invite(OrganizationRole::OrganizationOwner)
+                .is_ok()
+        );
         Ok(())
     }
 
@@ -503,6 +646,11 @@ mod tests {
         assert!(member.can_read_project(project));
         assert!(!member.can_manage_project(project));
         assert!(member.can_replay_run(project));
+        assert_forbidden(
+            member.require_can_manage_project(project),
+            "PROJECT_ADMIN_REQUIRED",
+            "project_admin role on the target project is required",
+        );
 
         let viewer = context(
             OrganizationRole::OrganizationMember,
@@ -515,6 +663,11 @@ mod tests {
         let no_roles = context(OrganizationRole::OrganizationMember, &[])?;
         assert!(!no_roles.can_read_project(project));
         assert!(!no_roles.can_manage_project(project));
+        assert_forbidden(
+            no_roles.require_can_read_project(project),
+            "PROJECT_ACCESS_DENIED",
+            "the authenticated user has no access to this project",
+        );
 
         let admin = context(OrganizationRole::OrganizationAdmin, &[])?;
         assert!(admin.can_manage_project(project));
@@ -524,15 +677,15 @@ mod tests {
                 .require_can_manage_membership_role(None, OrganizationRole::OrganizationMember)
                 .is_ok()
         );
-        assert!(
-            admin
-                .require_can_manage_membership_role(None, OrganizationRole::OrganizationOwner)
-                .is_err()
+        assert_forbidden(
+            admin.require_can_manage_membership_role(None, OrganizationRole::OrganizationOwner),
+            "ORGANIZATION_OWNER_REQUIRED",
+            "only organization_owner may assign or remove the organization_owner role",
         );
-        assert!(
-            admin
-                .require_can_invite(OrganizationRole::OrganizationOwner)
-                .is_err()
+        assert_forbidden(
+            admin.require_can_invite(OrganizationRole::OrganizationOwner),
+            "ORGANIZATION_OWNER_REQUIRED",
+            "only organization_owner may invite with the organization_owner role",
         );
         Ok(())
     }

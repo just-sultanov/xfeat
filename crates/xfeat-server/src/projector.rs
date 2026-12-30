@@ -507,80 +507,562 @@ struct RunSelectorDocument {
     target_node_id: Option<Uuid>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RequiredScope {
+    #[default]
+    SharedOrganization,
+    ProjectDedicated,
+    PersonalLocal,
+}
+
+impl RequiredScope {
+    fn parse(value: &str) -> Result<Self, HandlerError> {
+        match value {
+            "shared_organization" => Ok(Self::SharedOrganization),
+            "project_dedicated" => Ok(Self::ProjectDedicated),
+            "personal_local" => Ok(Self::PersonalLocal),
+            other => Err(HandlerError::Invalid(format!(
+                "invalid required_scope '{other}'"
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SharedOrganization => "shared_organization",
+            Self::ProjectDedicated => "project_dedicated",
+            Self::PersonalLocal => "personal_local",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum IsolationTier {
+    #[default]
+    Microvm,
+    UserspaceKernel,
+}
+
+impl IsolationTier {
+    fn parse(value: &str) -> Result<Self, HandlerError> {
+        match value {
+            "microvm" => Ok(Self::Microvm),
+            "userspace_kernel" => Ok(Self::UserspaceKernel),
+            other => Err(HandlerError::Invalid(format!(
+                "invalid required_isolation_tier '{other}'"
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Microvm => "microvm",
+            Self::UserspaceKernel => "userspace_kernel",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AgentRuntimeKind {
+    ClaudeCodeCli,
+    CodexCli,
+    OpencodeCli,
+    PiCli,
+    AntigravityCli,
+    AcpGeneric,
+    #[default]
+    MockDeterministic,
+}
+
+impl AgentRuntimeKind {
+    fn parse(value: &str) -> Result<Self, HandlerError> {
+        match value {
+            "claude_code_cli" => Ok(Self::ClaudeCodeCli),
+            "codex_cli" => Ok(Self::CodexCli),
+            "opencode_cli" => Ok(Self::OpencodeCli),
+            "pi_cli" => Ok(Self::PiCli),
+            "antigravity_cli" => Ok(Self::AntigravityCli),
+            "acp_generic" => Ok(Self::AcpGeneric),
+            "mock_deterministic" => Ok(Self::MockDeterministic),
+            other => Err(HandlerError::Invalid(format!(
+                "invalid agent_runtime_kind '{other}'"
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCodeCli => "claude_code_cli",
+            Self::CodexCli => "codex_cli",
+            Self::OpencodeCli => "opencode_cli",
+            Self::PiCli => "pi_cli",
+            Self::AntigravityCli => "antigravity_cli",
+            Self::AcpGeneric => "acp_generic",
+            Self::MockDeterministic => "mock_deterministic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxRuntime {
+    Kata,
+    Gvisor,
+    Libkrun,
+    DockerSandbox,
+    PodmanMicrovm,
+    WindowsWhp,
+}
+
+impl SandboxRuntime {
+    fn parse(value: &str) -> Result<Self, HandlerError> {
+        match value {
+            "kata" => Ok(Self::Kata),
+            "gvisor" => Ok(Self::Gvisor),
+            "libkrun" => Ok(Self::Libkrun),
+            "docker_sandbox" => Ok(Self::DockerSandbox),
+            "podman_microvm" => Ok(Self::PodmanMicrovm),
+            "windows_whp" => Ok(Self::WindowsWhp),
+            other => Err(HandlerError::Invalid(format!(
+                "invalid allowed_sandbox_runtimes value '{other}'"
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Kata => "kata",
+            Self::Gvisor => "gvisor",
+            Self::Libkrun => "libkrun",
+            Self::DockerSandbox => "docker_sandbox",
+            Self::PodmanMicrovm => "podman_microvm",
+            Self::WindowsWhp => "windows_whp",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunStatus {
+    Queued,
+    Leased,
+    Running,
+    WaitingHuman,
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+impl RunStatus {
+    fn parse(value: &str) -> Result<Self, HandlerError> {
+        match value {
+            "queued" => Ok(Self::Queued),
+            "leased" => Ok(Self::Leased),
+            "running" => Ok(Self::Running),
+            "waiting_human" => Ok(Self::WaitingHuman),
+            "succeeded" => Ok(Self::Succeeded),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            "timed_out" => Ok(Self::TimedOut),
+            other => Err(HandlerError::Invalid(format!(
+                "unknown run status '{other}'"
+            ))),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Leased => "leased",
+            Self::Running => "running",
+            Self::WaitingHuman => "waiting_human",
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+
+    fn queue_status(self) -> &'static str {
+        match self {
+            Self::Queued => "ready",
+            Self::Leased | Self::Running => "leased",
+            Self::WaitingHuman => "paused_waiting_human",
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::TimedOut => "completed",
+        }
+    }
+
+    fn status_key(self) -> &'static str {
+        if matches!(self, Self::TimedOut) {
+            "timed_out"
+        } else {
+            self.queue_status()
+        }
+    }
+
+    fn clears_leases(self) -> bool {
+        matches!(
+            self,
+            Self::Queued
+                | Self::WaitingHuman
+                | Self::Succeeded
+                | Self::Failed
+                | Self::Cancelled
+                | Self::TimedOut
+        )
+    }
+}
+
+#[derive(Debug)]
+struct RunSelectorSettings {
+    required_scope: RequiredScope,
+    required_isolation_tier: IsolationTier,
+    require_attested_sandbox: bool,
+    allowed_sandbox_runtimes: Vec<String>,
+    agent_runtime_kind: AgentRuntimeKind,
+    required_labels: Value,
+    priority: i32,
+    target_node_id: Option<Uuid>,
+}
+
 fn parse_run_selector(
     event: &DomainEventRecord,
     raw: &str,
-) -> Result<RunSelectorDocument, HandlerError> {
+) -> Result<RunSelectorSettings, HandlerError> {
     let selector: RunSelectorDocument = serde_json::from_str(raw).map_err(|error| {
         HandlerError::Invalid(format!(
             "invalid effective_node_selector for event {}: {error}",
             event.event_id
         ))
     })?;
-    let scope = selector
-        .required_scope
-        .as_deref()
-        .unwrap_or("shared_organization");
-    if !matches!(
-        scope,
-        "shared_organization" | "project_dedicated" | "personal_local"
-    ) {
-        return Err(HandlerError::Invalid(format!(
-            "invalid required_scope '{scope}'"
-        )));
-    }
-    let tier = selector
-        .required_isolation_tier
-        .as_deref()
-        .unwrap_or("microvm");
-    if !matches!(tier, "microvm" | "userspace_kernel") {
-        return Err(HandlerError::Invalid(format!(
-            "invalid required_isolation_tier '{tier}'"
-        )));
-    }
-    let runtime = selector
-        .agent_runtime_kind
-        .as_deref()
-        .unwrap_or("mock_deterministic");
-    if !matches!(
-        runtime,
-        "claude_code_cli"
-            | "codex_cli"
-            | "opencode_cli"
-            | "pi_cli"
-            | "antigravity_cli"
-            | "acp_generic"
-            | "mock_deterministic"
-    ) {
-        return Err(HandlerError::Invalid(format!(
-            "invalid agent_runtime_kind '{runtime}'"
-        )));
-    }
-    if let Some(runtimes) = &selector.allowed_sandbox_runtimes {
-        for runtime in runtimes {
-            if !matches!(
-                runtime.as_str(),
-                "kata" | "gvisor" | "libkrun" | "docker_sandbox" | "podman_microvm" | "windows_whp"
-            ) {
-                return Err(HandlerError::Invalid(format!(
-                    "invalid allowed_sandbox_runtimes value '{runtime}'"
-                )));
+    let required_scope = match selector.required_scope.as_deref() {
+        Some(scope) => RequiredScope::parse(scope)?,
+        None => RequiredScope::default(),
+    };
+    let required_isolation_tier = match selector.required_isolation_tier.as_deref() {
+        Some(tier) => IsolationTier::parse(tier)?,
+        None => IsolationTier::default(),
+    };
+    let agent_runtime_kind = match selector.agent_runtime_kind.as_deref() {
+        Some(runtime) => AgentRuntimeKind::parse(runtime)?,
+        None => AgentRuntimeKind::default(),
+    };
+    let allowed_sandbox_runtimes = match selector.allowed_sandbox_runtimes {
+        Some(runtimes) => {
+            let mut validated = Vec::with_capacity(runtimes.len());
+            for runtime in runtimes {
+                validated.push(SandboxRuntime::parse(&runtime)?.as_str().to_string());
             }
+            validated
         }
-    }
-    Ok(selector)
+        None => Vec::new(),
+    };
+    Ok(RunSelectorSettings {
+        required_scope,
+        required_isolation_tier,
+        require_attested_sandbox: selector.require_attested_sandbox.unwrap_or(true),
+        allowed_sandbox_runtimes,
+        agent_runtime_kind,
+        required_labels: selector
+            .required_labels
+            .unwrap_or_else(|| Value::Object(Default::default())),
+        priority: selector.priority.unwrap_or(20),
+        target_node_id: selector.target_node_id,
+    })
 }
 
-fn run_queue_status_for(run_status: &str) -> Result<&'static str, HandlerError> {
-    match run_status {
-        "queued" => Ok("ready"),
-        "leased" | "running" => Ok("leased"),
-        "waiting_human" => Ok("paused_waiting_human"),
-        "succeeded" | "failed" | "cancelled" | "timed_out" => Ok("completed"),
-        other => Err(HandlerError::Invalid(format!(
-            "unknown run status '{other}'"
-        ))),
+#[derive(Clone, Debug)]
+struct RunRow {
+    id: Uuid,
+    project_id: Uuid,
+    task_id: Uuid,
+    agent_id: Uuid,
+    triggered_by_organization_member_id: Uuid,
+    assigned_node_id: Option<Uuid>,
+    selected_sandbox_runtime: Option<String>,
+    execution_mode: String,
+    source_erased: bool,
+    status_text: String,
+    fencing_token: i64,
+    snapshot_system_time: Option<DateTime<Utc>>,
+    snapshot_valid_time: Option<DateTime<Utc>>,
+    context_manifest_id: Option<Uuid>,
+    pty_recording_s3_key: Option<String>,
+    workspace_snapshot_s3_key: Option<String>,
+    exit_code: Option<i32>,
+    error_summary: Option<String>,
+    selector_raw: String,
+}
+
+#[derive(Debug)]
+struct RunProjection {
+    row: RunRow,
+    selector: RunSelectorSettings,
+    run_status: RunStatus,
+}
+
+#[derive(Clone, Debug)]
+struct RunEventPayload {
+    resume_increment: bool,
+    attempt_increment: bool,
+    backoff_seconds: Option<f64>,
+    human_wait_timeout_sec: f64,
+}
+
+fn parse_run_row(row: &tokio_postgres::Row) -> Result<RunRow, HandlerError> {
+    let id = parse_uuid(&row_text(row, "id")?, "run id")?;
+    let project_id = parse_uuid(&row_text(row, "project_id")?, "project_id")?;
+    let task_id = parse_uuid(&row_text(row, "task_id")?, "task_id")?;
+    let agent_id = parse_uuid(&row_text(row, "agent_id")?, "agent_id")?;
+    let triggered_by_organization_member_id = parse_uuid(
+        &row_text(row, "triggered_by_organization_member_id")?,
+        "triggered_by_organization_member_id",
+    )?;
+    let assigned_node_id = row_optional_text(row, "assigned_node_id")?
+        .map(|text| parse_uuid(&text, "assigned_node_id"))
+        .transpose()?;
+    let selected_sandbox_runtime = row_optional_text(row, "selected_sandbox_runtime")?;
+    let execution_mode = row_text(row, "execution_mode")?;
+    let source_erased = parse_bool_text(&row_text(row, "source_erased")?, "source_erased")?;
+    let status_text = row_text(row, "status")?;
+    let fencing_token = row_i64(row, "fencing_token")?;
+    let snapshot_system_time = row_optional_text(row, "snapshot_system_time")?
+        .map(|text| parse_xtdb_timestamp(&text))
+        .transpose()?;
+    let snapshot_valid_time = row_optional_text(row, "snapshot_valid_time")?
+        .map(|text| parse_xtdb_timestamp(&text))
+        .transpose()?;
+    let context_manifest_id = row_optional_text(row, "context_manifest_id")?
+        .map(|text| parse_uuid(&text, "context_manifest_id"))
+        .transpose()?;
+    let pty_recording_s3_key = row_optional_text(row, "pty_recording_s3_key")?;
+    let workspace_snapshot_s3_key = row_optional_text(row, "workspace_snapshot_s3_key")?;
+    let exit_code = row_optional_text(row, "exit_code")?
+        .map(|text| {
+            let value = text.parse::<i64>().map_err(|error| {
+                HandlerError::Invalid(format!("invalid run exit_code '{text}': {error}"))
+            })?;
+            i32::try_from(value)
+                .map_err(|_| HandlerError::Invalid("run exit_code overflow".to_string()))
+        })
+        .transpose()?;
+    let error_summary = row_optional_text(row, "error_summary")?;
+    let selector_raw =
+        row_optional_text(row, "effective_node_selector")?.unwrap_or_else(|| "{}".to_string());
+    Ok(RunRow {
+        id,
+        project_id,
+        task_id,
+        agent_id,
+        triggered_by_organization_member_id,
+        assigned_node_id,
+        selected_sandbox_runtime,
+        execution_mode,
+        source_erased,
+        status_text,
+        fencing_token,
+        snapshot_system_time,
+        snapshot_valid_time,
+        context_manifest_id,
+        pty_recording_s3_key,
+        workspace_snapshot_s3_key,
+        exit_code,
+        error_summary,
+        selector_raw,
+    })
+}
+
+fn parse_run_event_payload(raw: &str) -> RunEventPayload {
+    let event_payload = serde_json::from_str::<Value>(raw).unwrap_or(Value::Null);
+    RunEventPayload {
+        resume_increment: event_payload
+            .get("resume_count_incremented")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        attempt_increment: event_payload
+            .get("attempt_incremented")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        backoff_seconds: event_payload.get("backoff_seconds").and_then(Value::as_f64),
+        human_wait_timeout_sec: event_payload
+            .get("human_wait_timeout_sec")
+            .and_then(Value::as_f64)
+            .unwrap_or(86_400.0),
     }
+}
+
+async fn upsert_projection_run(
+    connection: &mut PgConnection,
+    organization_id: Uuid,
+    event: &DomainEventRecord,
+    projection: &RunProjection,
+) -> Result<(), HandlerError> {
+    let row = &projection.row;
+    sqlx::query(
+        "INSERT INTO projection_runs \
+         (id, organization_id, project_id, task_id, agent_id, \
+          triggered_by_organization_member_id, assigned_node_id, selected_sandbox_runtime, \
+          execution_mode, source_erased, status, fencing_token, snapshot_system_time, \
+          snapshot_valid_time, context_manifest_id, pty_recording_s3_key, \
+          workspace_snapshot_s3_key, exit_code, error_summary, source_tx_id, source_system_from) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                 $16, $17, $18, $19, $20, $21) \
+         ON CONFLICT (organization_id, id) DO UPDATE SET \
+           project_id = EXCLUDED.project_id, \
+           task_id = EXCLUDED.task_id, \
+           agent_id = EXCLUDED.agent_id, \
+           triggered_by_organization_member_id = EXCLUDED.triggered_by_organization_member_id, \
+           assigned_node_id = EXCLUDED.assigned_node_id, \
+           selected_sandbox_runtime = EXCLUDED.selected_sandbox_runtime, \
+           execution_mode = EXCLUDED.execution_mode, \
+           source_erased = EXCLUDED.source_erased, \
+           status = EXCLUDED.status, \
+           fencing_token = EXCLUDED.fencing_token, \
+           snapshot_system_time = EXCLUDED.snapshot_system_time, \
+           snapshot_valid_time = EXCLUDED.snapshot_valid_time, \
+           context_manifest_id = EXCLUDED.context_manifest_id, \
+           pty_recording_s3_key = EXCLUDED.pty_recording_s3_key, \
+           workspace_snapshot_s3_key = EXCLUDED.workspace_snapshot_s3_key, \
+           exit_code = EXCLUDED.exit_code, \
+           error_summary = EXCLUDED.error_summary, \
+           source_tx_id = EXCLUDED.source_tx_id, \
+           source_system_from = EXCLUDED.source_system_from \
+         WHERE projection_runs.source_tx_id <= EXCLUDED.source_tx_id",
+    )
+    .bind(row.id)
+    .bind(organization_id)
+    .bind(row.project_id)
+    .bind(row.task_id)
+    .bind(row.agent_id)
+    .bind(row.triggered_by_organization_member_id)
+    .bind(row.assigned_node_id)
+    .bind(&row.selected_sandbox_runtime)
+    .bind(&row.execution_mode)
+    .bind(row.source_erased)
+    .bind(projection.run_status.as_str())
+    .bind(row.fencing_token)
+    .bind(row.snapshot_system_time)
+    .bind(row.snapshot_valid_time)
+    .bind(row.context_manifest_id)
+    .bind(&row.pty_recording_s3_key)
+    .bind(&row.workspace_snapshot_s3_key)
+    .bind(row.exit_code)
+    .bind(&row.error_summary)
+    .bind(event.tx_id)
+    .bind(event.system_time)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+async fn insert_run_queue(
+    connection: &mut PgConnection,
+    organization_id: Uuid,
+    event: &DomainEventRecord,
+    projection: &RunProjection,
+) -> Result<(), HandlerError> {
+    let row = &projection.row;
+    let selector = &projection.selector;
+    sqlx::query(
+        "INSERT INTO run_queue \
+         (run_id, organization_id, project_id, task_id, agent_id, \
+          triggered_by_organization_member_id, required_scope, target_node_id, \
+          agent_runtime_kind, required_isolation_tier, require_attested_sandbox, \
+          allowed_sandbox_runtimes, required_labels, priority, status, \
+          queue_version_tx_id, fencing_token) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                 $16, $17) \
+         ON CONFLICT (organization_id, run_id) DO NOTHING",
+    )
+    .bind(row.id)
+    .bind(organization_id)
+    .bind(row.project_id)
+    .bind(row.task_id)
+    .bind(row.agent_id)
+    .bind(row.triggered_by_organization_member_id)
+    .bind(selector.required_scope.as_str())
+    .bind(selector.target_node_id)
+    .bind(selector.agent_runtime_kind.as_str())
+    .bind(selector.required_isolation_tier.as_str())
+    .bind(selector.require_attested_sandbox)
+    .bind(&selector.allowed_sandbox_runtimes)
+    .bind(sqlx::types::Json(selector.required_labels.clone()))
+    .bind(selector.priority)
+    .bind(projection.run_status.queue_status())
+    .bind(event.tx_id)
+    .bind(row.fencing_token)
+    .execute(&mut *connection)
+    .await?;
+    Ok(())
+}
+
+async fn update_run_queue(
+    connection: &mut PgConnection,
+    organization_id: Uuid,
+    event: &DomainEventRecord,
+    projection: &RunProjection,
+    payload: &RunEventPayload,
+) -> Result<(), HandlerError> {
+    let row = &projection.row;
+    let updated = sqlx::query(
+        "UPDATE run_queue SET \
+           status = CASE \
+               WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'timed_out' THEN \
+                   CASE WHEN attempt + CASE WHEN $7::BOOLEAN THEN 1 ELSE 0 END >= max_attempts \
+                        THEN 'dead_letter' ELSE 'completed' END \
+               WHEN $2::BIGINT > queue_version_tx_id \
+                    AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter') \
+                   THEN $3::TEXT \
+               ELSE status END, \
+           claiming_node_id = CASE WHEN $2::BIGINT > queue_version_tx_id \
+                                   AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
+                              THEN NULL ELSE claiming_node_id END, \
+           claim_id = CASE WHEN $2::BIGINT > queue_version_tx_id \
+                           AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
+                      THEN NULL ELSE claim_id END, \
+           claim_expires_at = CASE WHEN $2::BIGINT > queue_version_tx_id \
+                                   AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
+                              THEN NULL ELSE claim_expires_at END, \
+           human_wait_expires_at = CASE \
+               WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'paused_waiting_human' \
+                   THEN now() + make_interval(secs => $9::DOUBLE PRECISION) \
+               WHEN $2::BIGINT > queue_version_tx_id \
+                    AND $3::TEXT IN ('ready', 'completed', 'dead_letter', 'timed_out') \
+                   THEN NULL \
+               ELSE human_wait_expires_at END, \
+           resume_count = resume_count + CASE \
+               WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'ready' AND $6::BOOLEAN \
+                   THEN 1 ELSE 0 END, \
+           attempt = attempt + CASE \
+               WHEN $2::BIGINT > queue_version_tx_id AND $7::BOOLEAN THEN 1 ELSE 0 END, \
+           visible_at = CASE \
+               WHEN $2::BIGINT > queue_version_tx_id AND $7::BOOLEAN AND $8::DOUBLE PRECISION IS NOT NULL \
+                   THEN now() + make_interval(secs => $8::DOUBLE PRECISION) \
+               ELSE visible_at END, \
+           fencing_token = CASE WHEN $2::BIGINT > queue_version_tx_id \
+                                THEN $4::BIGINT ELSE fencing_token END, \
+           queue_version_tx_id = GREATEST(queue_version_tx_id, $2::BIGINT) \
+         WHERE organization_id = $1 AND run_id = $5 \
+           AND $2::BIGINT > queue_version_tx_id",
+    )
+    .bind(organization_id)
+    .bind(event.tx_id)
+    .bind(projection.run_status.status_key())
+    .bind(row.fencing_token)
+    .bind(row.id)
+    .bind(payload.resume_increment)
+    .bind(payload.attempt_increment)
+    .bind(payload.backoff_seconds)
+    .bind(payload.human_wait_timeout_sec)
+    .execute(&mut *connection)
+    .await?;
+    if updated.rows_affected() > 0 && projection.run_status.clears_leases() {
+        sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
+            .bind(organization_id)
+            .bind(row.id)
+            .execute(&mut *connection)
+            .await?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -629,235 +1111,25 @@ impl ProjectionHandler for RunProjectionHandler {
             else {
                 return Ok(HandlerOutcome::ErasedSkip);
             };
-            let id = parse_uuid(&row_text(&row, "id")?, "run id")?;
-            let project_id = parse_uuid(&row_text(&row, "project_id")?, "project_id")?;
-            let task_id = parse_uuid(&row_text(&row, "task_id")?, "task_id")?;
-            let agent_id = parse_uuid(&row_text(&row, "agent_id")?, "agent_id")?;
-            let triggered_by_organization_member_id = parse_uuid(
-                &row_text(&row, "triggered_by_organization_member_id")?,
-                "triggered_by_organization_member_id",
-            )?;
-            let assigned_node_id = row_optional_text(&row, "assigned_node_id")?
-                .map(|text| parse_uuid(&text, "assigned_node_id"))
-                .transpose()?;
-            let selected_sandbox_runtime = row_optional_text(&row, "selected_sandbox_runtime")?;
-            let execution_mode = row_text(&row, "execution_mode")?;
-            let source_erased =
-                parse_bool_text(&row_text(&row, "source_erased")?, "source_erased")?;
-            let run_status = row_text(&row, "status")?;
-            let fencing_token = row_i64(&row, "fencing_token")?;
-            let snapshot_system_time = row_optional_text(&row, "snapshot_system_time")?
-                .map(|text| parse_xtdb_timestamp(&text))
-                .transpose()?;
-            let snapshot_valid_time = row_optional_text(&row, "snapshot_valid_time")?
-                .map(|text| parse_xtdb_timestamp(&text))
-                .transpose()?;
-            let context_manifest_id = row_optional_text(&row, "context_manifest_id")?
-                .map(|text| parse_uuid(&text, "context_manifest_id"))
-                .transpose()?;
-            let pty_recording_s3_key = row_optional_text(&row, "pty_recording_s3_key")?;
-            let workspace_snapshot_s3_key = row_optional_text(&row, "workspace_snapshot_s3_key")?;
-            let exit_code = row_optional_text(&row, "exit_code")?
-                .map(|text| {
-                    let value = text.parse::<i64>().map_err(|error| {
-                        HandlerError::Invalid(format!("invalid run exit_code '{text}': {error}"))
-                    })?;
-                    i32::try_from(value)
-                        .map_err(|_| HandlerError::Invalid("run exit_code overflow".to_string()))
-                })
-                .transpose()?;
-            let error_summary = row_optional_text(&row, "error_summary")?;
-            let selector_raw = row_optional_text(&row, "effective_node_selector")?
-                .unwrap_or_else(|| "{}".to_string());
-            let selector = parse_run_selector(event, &selector_raw)?;
-            let required_scope = selector
-                .required_scope
-                .unwrap_or_else(|| "shared_organization".to_string());
-            let required_isolation_tier = selector
-                .required_isolation_tier
-                .unwrap_or_else(|| "microvm".to_string());
-            let require_attested_sandbox = selector.require_attested_sandbox.unwrap_or(true);
-            let allowed_sandbox_runtimes = selector.allowed_sandbox_runtimes.unwrap_or_default();
-            let agent_runtime_kind = selector
-                .agent_runtime_kind
-                .unwrap_or_else(|| "mock_deterministic".to_string());
-            let required_labels = selector
-                .required_labels
-                .unwrap_or_else(|| Value::Object(Default::default()));
-            let priority = selector.priority.unwrap_or(20);
-            let target_node_id = selector.target_node_id;
-            let queue_status = run_queue_status_for(&run_status)?;
-            let status_key = if run_status == "timed_out" {
-                "timed_out"
-            } else {
-                queue_status
+            let row = parse_run_row(&row)?;
+            let selector = parse_run_selector(event, &row.selector_raw)?;
+            let run_status = RunStatus::parse(&row.status_text)?;
+            let projection = RunProjection {
+                row,
+                selector,
+                run_status,
             };
-            let event_payload =
-                serde_json::from_str::<Value>(&event.payload).unwrap_or(Value::Null);
-            let resume_increment = event_payload
-                .get("resume_count_incremented")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let attempt_increment = event_payload
-                .get("attempt_incremented")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let backoff_seconds = event_payload.get("backoff_seconds").and_then(Value::as_f64);
-            let human_wait_timeout_sec = event_payload
-                .get("human_wait_timeout_sec")
-                .and_then(Value::as_f64)
-                .unwrap_or(86_400.0);
-
-            sqlx::query(
-                "INSERT INTO projection_runs \
-                 (id, organization_id, project_id, task_id, agent_id, \
-                  triggered_by_organization_member_id, assigned_node_id, selected_sandbox_runtime, \
-                  execution_mode, source_erased, status, fencing_token, snapshot_system_time, \
-                  snapshot_valid_time, context_manifest_id, pty_recording_s3_key, \
-                  workspace_snapshot_s3_key, exit_code, error_summary, source_tx_id, source_system_from) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                         $16, $17, $18, $19, $20, $21) \
-                 ON CONFLICT (organization_id, id) DO UPDATE SET \
-                   project_id = EXCLUDED.project_id, \
-                   task_id = EXCLUDED.task_id, \
-                   agent_id = EXCLUDED.agent_id, \
-                   triggered_by_organization_member_id = EXCLUDED.triggered_by_organization_member_id, \
-                   assigned_node_id = EXCLUDED.assigned_node_id, \
-                   selected_sandbox_runtime = EXCLUDED.selected_sandbox_runtime, \
-                   execution_mode = EXCLUDED.execution_mode, \
-                   source_erased = EXCLUDED.source_erased, \
-                   status = EXCLUDED.status, \
-                   fencing_token = EXCLUDED.fencing_token, \
-                   snapshot_system_time = EXCLUDED.snapshot_system_time, \
-                   snapshot_valid_time = EXCLUDED.snapshot_valid_time, \
-                   context_manifest_id = EXCLUDED.context_manifest_id, \
-                   pty_recording_s3_key = EXCLUDED.pty_recording_s3_key, \
-                   workspace_snapshot_s3_key = EXCLUDED.workspace_snapshot_s3_key, \
-                   exit_code = EXCLUDED.exit_code, \
-                   error_summary = EXCLUDED.error_summary, \
-                   source_tx_id = EXCLUDED.source_tx_id, \
-                   source_system_from = EXCLUDED.source_system_from \
-                 WHERE projection_runs.source_tx_id <= EXCLUDED.source_tx_id",
+            let event_payload = parse_run_event_payload(&event.payload);
+            upsert_projection_run(&mut *connection, organization_id, event, &projection).await?;
+            insert_run_queue(&mut *connection, organization_id, event, &projection).await?;
+            update_run_queue(
+                &mut *connection,
+                organization_id,
+                event,
+                &projection,
+                &event_payload,
             )
-            .bind(id)
-            .bind(organization_id)
-            .bind(project_id)
-            .bind(task_id)
-            .bind(agent_id)
-            .bind(triggered_by_organization_member_id)
-            .bind(assigned_node_id)
-            .bind(selected_sandbox_runtime)
-            .bind(execution_mode)
-            .bind(source_erased)
-            .bind(run_status.as_str())
-            .bind(fencing_token)
-            .bind(snapshot_system_time)
-            .bind(snapshot_valid_time)
-            .bind(context_manifest_id)
-            .bind(pty_recording_s3_key)
-            .bind(workspace_snapshot_s3_key)
-            .bind(exit_code)
-            .bind(error_summary)
-            .bind(event.tx_id)
-            .bind(event.system_time)
-            .execute(&mut *connection)
             .await?;
-
-            sqlx::query(
-                "INSERT INTO run_queue \
-                 (run_id, organization_id, project_id, task_id, agent_id, \
-                  triggered_by_organization_member_id, required_scope, target_node_id, \
-                  agent_runtime_kind, required_isolation_tier, require_attested_sandbox, \
-                  allowed_sandbox_runtimes, required_labels, priority, status, \
-                  queue_version_tx_id, fencing_token) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
-                         $16, $17) \
-                 ON CONFLICT (organization_id, run_id) DO NOTHING",
-            )
-            .bind(id)
-            .bind(organization_id)
-            .bind(project_id)
-            .bind(task_id)
-            .bind(agent_id)
-            .bind(triggered_by_organization_member_id)
-            .bind(&required_scope)
-            .bind(target_node_id)
-            .bind(&agent_runtime_kind)
-            .bind(&required_isolation_tier)
-            .bind(require_attested_sandbox)
-            .bind(&allowed_sandbox_runtimes)
-            .bind(sqlx::types::Json(required_labels))
-            .bind(priority)
-            .bind(queue_status)
-            .bind(event.tx_id)
-            .bind(fencing_token)
-            .execute(&mut *connection)
-            .await?;
-
-            let updated = sqlx::query(
-                "UPDATE run_queue SET \
-                   status = CASE \
-                       WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'timed_out' THEN \
-                           CASE WHEN attempt + CASE WHEN $7::BOOLEAN THEN 1 ELSE 0 END >= max_attempts \
-                                THEN 'dead_letter' ELSE 'completed' END \
-                       WHEN $2::BIGINT > queue_version_tx_id \
-                            AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter') \
-                           THEN $3::TEXT \
-                       ELSE status END, \
-                   claiming_node_id = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                           AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
-                                      THEN NULL ELSE claiming_node_id END, \
-                   claim_id = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                   AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
-                              THEN NULL ELSE claim_id END, \
-                   claim_expires_at = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                           AND $3::TEXT IN ('ready', 'paused_waiting_human', 'completed', 'dead_letter', 'timed_out') \
-                                      THEN NULL ELSE claim_expires_at END, \
-                   human_wait_expires_at = CASE \
-                       WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'paused_waiting_human' \
-                           THEN now() + make_interval(secs => $9::DOUBLE PRECISION) \
-                       WHEN $2::BIGINT > queue_version_tx_id \
-                            AND $3::TEXT IN ('ready', 'completed', 'dead_letter', 'timed_out') \
-                           THEN NULL \
-                       ELSE human_wait_expires_at END, \
-                   resume_count = resume_count + CASE \
-                       WHEN $2::BIGINT > queue_version_tx_id AND $3::TEXT = 'ready' AND $6::BOOLEAN \
-                           THEN 1 ELSE 0 END, \
-                   attempt = attempt + CASE \
-                       WHEN $2::BIGINT > queue_version_tx_id AND $7::BOOLEAN THEN 1 ELSE 0 END, \
-                   visible_at = CASE \
-                       WHEN $2::BIGINT > queue_version_tx_id AND $7::BOOLEAN AND $8::DOUBLE PRECISION IS NOT NULL \
-                           THEN now() + make_interval(secs => $8::DOUBLE PRECISION) \
-                       ELSE visible_at END, \
-                   fencing_token = CASE WHEN $2::BIGINT > queue_version_tx_id \
-                                        THEN $4::BIGINT ELSE fencing_token END, \
-                   queue_version_tx_id = GREATEST(queue_version_tx_id, $2::BIGINT) \
-                 WHERE organization_id = $1 AND run_id = $5 \
-                   AND $2::BIGINT > queue_version_tx_id",
-            )
-            .bind(organization_id)
-            .bind(event.tx_id)
-            .bind(status_key)
-            .bind(fencing_token)
-            .bind(id)
-            .bind(resume_increment)
-            .bind(attempt_increment)
-            .bind(backoff_seconds)
-            .bind(human_wait_timeout_sec)
-            .execute(&mut *connection)
-            .await?;
-            if updated.rows_affected() > 0
-                && matches!(
-                    run_status.as_str(),
-                    "queued" | "waiting_human" | "succeeded" | "failed" | "cancelled" | "timed_out"
-                )
-            {
-                sqlx::query("DELETE FROM run_leases WHERE organization_id = $1 AND run_id = $2")
-                    .bind(organization_id)
-                    .bind(id)
-                    .execute(&mut *connection)
-                    .await?;
-            }
             Ok(HandlerOutcome::Applied)
         })
     }
@@ -1039,6 +1311,17 @@ struct TxRecord {
     system_time: DateTime<Utc>,
     metadata_text: Option<String>,
     error_text: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingEventRecord {
+    event_id: Uuid,
+    entity_type: String,
+    entity_id: Uuid,
+    event_type: String,
+    payload: String,
+    event_batch_id: String,
+    tx_id: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1301,7 +1584,7 @@ impl Projector {
         client: &XtdbClient,
         min_tx_id: i64,
         max_tx_id: i64,
-    ) -> Result<HashMap<i64, Vec<DomainEventRecord>>, ProjectorError> {
+    ) -> Result<HashMap<i64, Vec<PendingEventRecord>>, ProjectorError> {
         let sql = format!(
             "SELECT CAST(t._id AS BIGINT) AS tx_id, CAST(d._id AS VARCHAR) AS event_id, \
              CAST(d.entity_type AS VARCHAR) AS entity_type, CAST(d.entity_id AS VARCHAR) AS entity_id, \
@@ -1313,7 +1596,7 @@ impl Projector {
              ORDER BY t._id ASC, d._id ASC;"
         );
         let rows = client.query(&sql, &[]).await?;
-        let mut grouped: HashMap<i64, Vec<DomainEventRecord>> = HashMap::new();
+        let mut grouped: HashMap<i64, Vec<PendingEventRecord>> = HashMap::new();
         for row in rows {
             let tx_id = row.try_get::<_, i64>("tx_id").map_err(|error| {
                 ProjectorError::Invalid(format!("reading event tx_id: {error}"))
@@ -1343,7 +1626,7 @@ impl Projector {
             let entity_id = Uuid::parse_str(&entity_id_text).map_err(|error| {
                 ProjectorError::Invalid(format!("invalid entity_id '{entity_id_text}': {error}"))
             })?;
-            let record = DomainEventRecord {
+            let record = PendingEventRecord {
                 event_id,
                 entity_type,
                 entity_id,
@@ -1351,7 +1634,6 @@ impl Projector {
                 payload,
                 event_batch_id: event_batch_id.unwrap_or_default(),
                 tx_id,
-                system_time: DateTime::<Utc>::UNIX_EPOCH,
             };
             grouped.entry(tx_id).or_default().push(record);
         }
@@ -1438,27 +1720,10 @@ impl Projector {
                     "XTDB returned tx_id {batch_min} not greater than cursor {fetch_cursor}"
                 )));
             }
-            let mut events_by_tx =
+            let pending_events_by_tx =
                 Self::query_events_for_prefix(&client, batch_min, batch_max).await?;
-            for tx_events in events_by_tx.values_mut() {
-                if let Some(tx) = txs.iter().find(|tx| tx.tx_id == tx_events[0].tx_id) {
-                    for event in tx_events.iter_mut() {
-                        event.system_time = tx.system_time;
-                    }
-                } else {
-                    return Err(ProjectorError::Invalid(
-                        "step 2 returned events outside the selected transaction batch".to_string(),
-                    ));
-                }
-            }
-            if events_by_tx
-                .keys()
-                .any(|tx_id| *tx_id < batch_min || *tx_id > batch_max)
-            {
-                return Err(ProjectorError::Invalid(
-                    "step 2 returned events outside the selected transaction prefix".to_string(),
-                ));
-            }
+            let events_by_tx =
+                resolve_pending_events(&txs, batch_min, batch_max, pending_events_by_tx)?;
 
             let mut attempts = 0_u32;
             let commit_report = loop {
@@ -1538,22 +1803,19 @@ impl Projector {
         force_replay: bool,
     ) -> Result<BatchAttemptOutcome, ProjectorError> {
         let parsed_organization_id = Self::organization_id(organization_id)?;
-        let mut tx = TenantTx::begin(
+        let tx = TenantTx::begin(
             &self.projector_pg,
             parsed_organization_id,
             TenantPrincipal::Projector,
             &self.signer,
         )
         .await?;
-        let connection = tx.connection();
-        if let Err(error) = verify_leader_epoch(connection, fence).await {
-            let _ = tx.rollback().await;
-            return Err(error.into());
-        }
+        let mut tx = check_leader(tx, fence).await?;
         let statement_timeout = self.config.statement_timeout_ms;
         let timeout_sql = sqlx::AssertSqlSafe(format!(
             "SET LOCAL statement_timeout = '{statement_timeout}ms'; SET LOCAL lock_timeout = '2000ms'"
         ));
+        let connection = tx.connection();
         if let Err(error) = sqlx::raw_sql(timeout_sql).execute(&mut *connection).await {
             if is_serialization_failure(&error) {
                 return Ok(BatchAttemptOutcome::SerializationRetry);
@@ -1612,12 +1874,8 @@ impl Projector {
                 .execute(&mut *connection)
                 .await
             );
-            if let Err(error) = verify_leader_epoch(connection, fence).await {
-                let _ = tx.rollback().await;
-                return Err(error.into());
-            }
-            if let Err(error) = tx.commit().await {
-                return map_commit_error(error);
+            if let CommitOutcome::SerializationRetry = commit_fenced(tx, fence).await? {
+                return Ok(BatchAttemptOutcome::SerializationRetry);
             }
             return Ok(BatchAttemptOutcome::Committed(BatchCommitReport {
                 observed_tx_id: new_observed,
@@ -1672,14 +1930,14 @@ impl Projector {
                     Some(event) => event,
                     None => break,
                 };
-                dead_lettered = dead_lettered.saturating_add(1);
                 pg_try!(
-                    insert_dead_letter(
+                    quarantine_dead_letter(
                         connection,
                         organization_id,
                         tx_record.tx_id,
                         first_event,
                         "aborted XTDB transaction unexpectedly contains domain_events",
+                        &mut dead_lettered,
                     )
                     .await
                 );
@@ -1713,14 +1971,14 @@ impl Projector {
                     Some(event) => event,
                     None => break,
                 };
-                dead_lettered = dead_lettered.saturating_add(1);
                 pg_try!(
-                    insert_dead_letter(
+                    quarantine_dead_letter(
                         connection,
                         organization_id,
                         tx_record.tx_id,
                         first_event,
                         &reason,
+                        &mut dead_lettered,
                     )
                     .await
                 );
@@ -1747,68 +2005,40 @@ impl Projector {
                     continue;
                 }
 
-                let mut final_error: Option<HandlerError> = None;
-                for attempt in 1..=self.config.event_max_attempts.max(1) {
-                    pg_try!(
-                        sqlx::raw_sql("SAVEPOINT xfeat_event_savepoint")
-                            .execute(&mut *connection)
-                            .await
-                    );
-                    let result = self
-                        .registry
-                        .apply_event(connection, client, organization_id, event)
-                        .await;
-                    match result {
-                        Ok(outcome) => {
-                            pg_try!(
-                                sqlx::raw_sql("RELEASE SAVEPOINT xfeat_event_savepoint")
-                                    .execute(&mut *connection)
-                                    .await
-                            );
-                            match outcome {
-                                HandlerOutcome::Applied => {
-                                    applied_events = applied_events.saturating_add(1);
-                                }
-                                HandlerOutcome::ErasedSkip => {
-                                    erased_skipped = erased_skipped.saturating_add(1);
-                                }
-                            }
-                            final_error = None;
-                            break;
-                        }
-                        Err(error) if error.is_serialization_failure() => {
-                            // Whole PG transaction must restart (40001/40P01).
-                            return Ok(BatchAttemptOutcome::SerializationRetry);
-                        }
-                        Err(error) => {
-                            pg_try!(
-                                sqlx::raw_sql(
-                                    "ROLLBACK TO SAVEPOINT xfeat_event_savepoint; \
-                                     RELEASE SAVEPOINT xfeat_event_savepoint"
-                                )
-                                .execute(&mut *connection)
-                                .await
-                            );
-                            if attempt >= self.config.event_max_attempts.max(1) {
-                                final_error = Some(error);
-                            }
-                        }
+                match apply_event_with_savepoint(
+                    &self.registry,
+                    connection,
+                    client,
+                    organization_id,
+                    event,
+                    self.config.event_max_attempts,
+                )
+                .await?
+                {
+                    EventAttemptOutcome::Applied => {
+                        applied_events = applied_events.saturating_add(1);
                     }
-                }
-                if let Some(error) = final_error {
-                    dead_lettered = dead_lettered.saturating_add(1);
-                    pg_try!(
-                        insert_dead_letter(
-                            connection,
-                            organization_id,
-                            tx_record.tx_id,
-                            event,
-                            &error.to_string(),
-                        )
-                        .await
-                    );
-                    blocked_poison = Some(tx_record.tx_id);
-                    break 'txs;
+                    EventAttemptOutcome::ErasedSkip => {
+                        erased_skipped = erased_skipped.saturating_add(1);
+                    }
+                    EventAttemptOutcome::SerializationRetry => {
+                        return Ok(BatchAttemptOutcome::SerializationRetry);
+                    }
+                    EventAttemptOutcome::Poison(error) => {
+                        pg_try!(
+                            quarantine_dead_letter(
+                                connection,
+                                organization_id,
+                                tx_record.tx_id,
+                                event,
+                                &error.to_string(),
+                                &mut dead_lettered,
+                            )
+                            .await
+                        );
+                        blocked_poison = Some(tx_record.tx_id);
+                        break 'txs;
+                    }
                 }
             }
             applied = tx_record.tx_id;
@@ -1839,12 +2069,8 @@ impl Projector {
                 .execute(&mut *connection)
                 .await
             );
-            if let Err(error) = verify_leader_epoch(connection, fence).await {
-                let _ = tx.rollback().await;
-                return Err(error.into());
-            }
-            if let Err(error) = tx.commit().await {
-                return map_commit_error(error);
+            if let CommitOutcome::SerializationRetry = commit_fenced(tx, fence).await? {
+                return Ok(BatchAttemptOutcome::SerializationRetry);
             }
             return Ok(BatchAttemptOutcome::Committed(BatchCommitReport {
                 observed_tx_id: new_observed,
@@ -1893,12 +2119,8 @@ impl Projector {
             .execute(&mut *connection)
             .await
         );
-        if let Err(error) = verify_leader_epoch(connection, fence).await {
-            let _ = tx.rollback().await;
-            return Err(error.into());
-        }
-        if let Err(error) = tx.commit().await {
-            return map_commit_error(error);
+        if let CommitOutcome::SerializationRetry = commit_fenced(tx, fence).await? {
+            return Ok(BatchAttemptOutcome::SerializationRetry);
         }
         Ok(BatchAttemptOutcome::Committed(BatchCommitReport {
             observed_tx_id: new_observed,
@@ -1992,13 +2214,174 @@ impl Projector {
     }
 }
 
-fn map_commit_error(error: PgError) -> Result<BatchAttemptOutcome, ProjectorError> {
+#[derive(Debug)]
+enum CommitOutcome {
+    Committed,
+    SerializationRetry,
+}
+
+async fn check_leader(tx: TenantTx, fence: &LeaderFence) -> Result<TenantTx, ProjectorError> {
+    let mut tx = tx;
+    if let Err(error) = verify_leader_epoch(tx.connection(), fence).await {
+        // The transaction is no longer fenced; its rollback result is
+        // intentionally ignored so the leader fence error is surfaced.
+        let _ = tx.rollback().await;
+        return Err(error.into());
+    }
+    Ok(tx)
+}
+
+async fn commit_fenced(tx: TenantTx, fence: &LeaderFence) -> Result<CommitOutcome, ProjectorError> {
+    let tx = check_leader(tx, fence).await?;
+    match tx.commit().await {
+        Ok(()) => Ok(CommitOutcome::Committed),
+        Err(error) => map_commit_error(error),
+    }
+}
+
+fn map_commit_error(error: PgError) -> Result<CommitOutcome, ProjectorError> {
     match error {
         PgError::Database(sql_error) if is_serialization_failure(&sql_error) => {
-            Ok(BatchAttemptOutcome::SerializationRetry)
+            Ok(CommitOutcome::SerializationRetry)
         }
         other => Err(ProjectorError::Tenant(other)),
     }
+}
+
+fn resolve_pending_events(
+    txs: &[TxRecord],
+    batch_min: i64,
+    batch_max: i64,
+    pending_events_by_tx: HashMap<i64, Vec<PendingEventRecord>>,
+) -> Result<HashMap<i64, Vec<DomainEventRecord>>, ProjectorError> {
+    let tx_system_times: HashMap<i64, DateTime<Utc>> =
+        txs.iter().map(|tx| (tx.tx_id, tx.system_time)).collect();
+    let mut events_by_tx: HashMap<i64, Vec<DomainEventRecord>> =
+        HashMap::with_capacity(pending_events_by_tx.len());
+    for (tx_id, pending_events) in pending_events_by_tx {
+        let Some(&system_time) = tx_system_times.get(&tx_id) else {
+            return Err(ProjectorError::Invalid(
+                "step 2 returned events outside the selected transaction batch".to_string(),
+            ));
+        };
+        let events = pending_events
+            .into_iter()
+            .map(|event| DomainEventRecord {
+                event_id: event.event_id,
+                entity_type: event.entity_type,
+                entity_id: event.entity_id,
+                event_type: event.event_type,
+                payload: event.payload,
+                event_batch_id: event.event_batch_id,
+                tx_id: event.tx_id,
+                system_time,
+            })
+            .collect();
+        events_by_tx.insert(tx_id, events);
+    }
+    if events_by_tx
+        .keys()
+        .any(|tx_id| *tx_id < batch_min || *tx_id > batch_max)
+    {
+        return Err(ProjectorError::Invalid(
+            "step 2 returned events outside the selected transaction prefix".to_string(),
+        ));
+    }
+    Ok(events_by_tx)
+}
+
+#[derive(Debug)]
+enum EventAttemptOutcome {
+    Applied,
+    ErasedSkip,
+    SerializationRetry,
+    Poison(HandlerError),
+}
+
+async fn run_savepoint_statement(
+    connection: &mut PgConnection,
+    sql: &'static str,
+) -> Result<bool, ProjectorError> {
+    match sqlx::raw_sql(sql).execute(&mut *connection).await {
+        Ok(_) => Ok(false),
+        Err(error) if is_serialization_failure(&error) => Ok(true),
+        Err(error) => Err(ProjectorError::Database(error)),
+    }
+}
+
+async fn apply_event_with_savepoint(
+    registry: &HandlerRegistry,
+    connection: &mut PgConnection,
+    client: &XtdbClient,
+    organization_id: Uuid,
+    event: &DomainEventRecord,
+    max_attempts: u32,
+) -> Result<EventAttemptOutcome, ProjectorError> {
+    let max_attempts = max_attempts.max(1);
+    let outcome = 'attempts: loop {
+        for attempt in 1..=max_attempts {
+            if run_savepoint_statement(connection, "SAVEPOINT xfeat_event_savepoint").await? {
+                return Ok(EventAttemptOutcome::SerializationRetry);
+            }
+            let result = registry
+                .apply_event(connection, client, organization_id, event)
+                .await;
+            match result {
+                Ok(handler_outcome) => {
+                    if run_savepoint_statement(
+                        connection,
+                        "RELEASE SAVEPOINT xfeat_event_savepoint",
+                    )
+                    .await?
+                    {
+                        return Ok(EventAttemptOutcome::SerializationRetry);
+                    }
+                    break 'attempts match handler_outcome {
+                        HandlerOutcome::Applied => EventAttemptOutcome::Applied,
+                        HandlerOutcome::ErasedSkip => EventAttemptOutcome::ErasedSkip,
+                    };
+                }
+                Err(error) if error.is_serialization_failure() => {
+                    // Whole PG transaction must restart (40001/40P01).
+                    return Ok(EventAttemptOutcome::SerializationRetry);
+                }
+                Err(error) => {
+                    if run_savepoint_statement(
+                        connection,
+                        "ROLLBACK TO SAVEPOINT xfeat_event_savepoint; \
+                         RELEASE SAVEPOINT xfeat_event_savepoint",
+                    )
+                    .await?
+                    {
+                        return Ok(EventAttemptOutcome::SerializationRetry);
+                    }
+                    if attempt >= max_attempts {
+                        break 'attempts EventAttemptOutcome::Poison(error);
+                    }
+                }
+            }
+        }
+    };
+    Ok(outcome)
+}
+
+async fn quarantine_dead_letter(
+    connection: &mut PgConnection,
+    organization_id: Uuid,
+    source_tx_id: i64,
+    event: &DomainEventRecord,
+    error_detail: &str,
+    dead_lettered: &mut u64,
+) -> Result<(), sqlx::Error> {
+    *dead_lettered = dead_lettered.saturating_add(1);
+    insert_dead_letter(
+        connection,
+        organization_id,
+        source_tx_id,
+        event,
+        error_detail,
+    )
+    .await
 }
 
 async fn insert_dead_letter(
@@ -2026,4 +2409,389 @@ async fn insert_dead_letter(
     .execute(&mut *connection)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    fn value_or_panic<T, E: std::fmt::Display>(result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("expected Ok, got {error}"),
+        }
+    }
+
+    fn invalid_reason<T>(result: Result<T, HandlerError>) -> String {
+        match result {
+            Err(HandlerError::Invalid(reason)) => reason,
+            Err(other) => panic!("expected invalid handler error, got {other}"),
+            Ok(_) => panic!("expected invalid handler error"),
+        }
+    }
+
+    fn projector_invalid_reason<T>(result: Result<T, ProjectorError>) -> String {
+        match result {
+            Err(ProjectorError::Invalid(reason)) => reason,
+            Err(other) => panic!("expected invalid projector error, got {other}"),
+            Ok(_) => panic!("expected invalid projector error"),
+        }
+    }
+
+    fn sample_event() -> DomainEventRecord {
+        DomainEventRecord {
+            event_id: Uuid::from_u128(1),
+            entity_type: "run".to_string(),
+            entity_id: Uuid::from_u128(2),
+            event_type: "run.created".to_string(),
+            payload: "{}".to_string(),
+            event_batch_id: "batch".to_string(),
+            tx_id: 1,
+            system_time: DateTime::<Utc>::UNIX_EPOCH,
+        }
+    }
+
+    fn tx_record(tx_id: i64, system_time: DateTime<Utc>) -> TxRecord {
+        TxRecord {
+            tx_id,
+            committed: true,
+            system_time,
+            metadata_text: None,
+            error_text: None,
+        }
+    }
+
+    fn pending_event(tx_id: i64, event_id: Uuid, entity_type: &str) -> PendingEventRecord {
+        PendingEventRecord {
+            event_id,
+            entity_type: entity_type.to_string(),
+            entity_id: Uuid::from_u128(1_000),
+            event_type: format!("{entity_type}.created"),
+            payload: "{}".to_string(),
+            event_batch_id: format!("batch-{tx_id}"),
+            tx_id,
+        }
+    }
+
+    #[test]
+    fn selector_enums_parse_as_str_defaults_and_reject_invalid_values() {
+        assert_eq!(RequiredScope::default().as_str(), "shared_organization");
+        assert_eq!(IsolationTier::default().as_str(), "microvm");
+        assert_eq!(AgentRuntimeKind::default().as_str(), "mock_deterministic");
+
+        for value in ["shared_organization", "project_dedicated", "personal_local"] {
+            let parsed = value_or_panic(RequiredScope::parse(value));
+            assert_eq!(parsed.as_str(), value);
+        }
+        assert_eq!(
+            invalid_reason(RequiredScope::parse("SHARED_ORGANIZATION")),
+            "invalid required_scope 'SHARED_ORGANIZATION'"
+        );
+
+        for value in ["microvm", "userspace_kernel"] {
+            let parsed = value_or_panic(IsolationTier::parse(value));
+            assert_eq!(parsed.as_str(), value);
+        }
+        assert_eq!(
+            invalid_reason(IsolationTier::parse("MicroVM")),
+            "invalid required_isolation_tier 'MicroVM'"
+        );
+
+        for value in [
+            "claude_code_cli",
+            "codex_cli",
+            "opencode_cli",
+            "pi_cli",
+            "antigravity_cli",
+            "acp_generic",
+            "mock_deterministic",
+        ] {
+            let parsed = value_or_panic(AgentRuntimeKind::parse(value));
+            assert_eq!(parsed.as_str(), value);
+        }
+        assert_eq!(
+            invalid_reason(AgentRuntimeKind::parse("CODEX_CLI")),
+            "invalid agent_runtime_kind 'CODEX_CLI'"
+        );
+
+        for value in [
+            "kata",
+            "gvisor",
+            "libkrun",
+            "docker_sandbox",
+            "podman_microvm",
+            "windows_whp",
+        ] {
+            let parsed = value_or_panic(SandboxRuntime::parse(value));
+            assert_eq!(parsed.as_str(), value);
+        }
+        assert_eq!(
+            invalid_reason(SandboxRuntime::parse("Kata")),
+            "invalid allowed_sandbox_runtimes value 'Kata'"
+        );
+    }
+
+    #[test]
+    fn run_status_parse_maps_queue_status_status_key_and_lease_clearing() {
+        let cases = [
+            ("queued", RunStatus::Queued, "ready", "ready", true),
+            ("leased", RunStatus::Leased, "leased", "leased", false),
+            ("running", RunStatus::Running, "leased", "leased", false),
+            (
+                "waiting_human",
+                RunStatus::WaitingHuman,
+                "paused_waiting_human",
+                "paused_waiting_human",
+                true,
+            ),
+            (
+                "succeeded",
+                RunStatus::Succeeded,
+                "completed",
+                "completed",
+                true,
+            ),
+            ("failed", RunStatus::Failed, "completed", "completed", true),
+            (
+                "cancelled",
+                RunStatus::Cancelled,
+                "completed",
+                "completed",
+                true,
+            ),
+            (
+                "timed_out",
+                RunStatus::TimedOut,
+                "completed",
+                "timed_out",
+                true,
+            ),
+        ];
+        for (raw, expected, queue_status, status_key, clears_leases) in cases {
+            let parsed = value_or_panic(RunStatus::parse(raw));
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_str(), raw);
+            assert_eq!(parsed.queue_status(), queue_status);
+            assert_eq!(parsed.status_key(), status_key);
+            assert_eq!(parsed.clears_leases(), clears_leases);
+        }
+        assert_eq!(
+            invalid_reason(RunStatus::parse("RUNNING")),
+            "unknown run status 'RUNNING'"
+        );
+        assert_eq!(
+            invalid_reason(RunStatus::parse("unknown")),
+            "unknown run status 'unknown'"
+        );
+    }
+
+    #[test]
+    fn parse_run_selector_defaults_and_valid_values() {
+        let event = sample_event();
+        let defaults = value_or_panic(parse_run_selector(&event, "{}"));
+        assert_eq!(defaults.required_scope, RequiredScope::SharedOrganization);
+        assert_eq!(defaults.required_isolation_tier, IsolationTier::Microvm);
+        assert_eq!(
+            defaults.agent_runtime_kind,
+            AgentRuntimeKind::MockDeterministic
+        );
+        assert!(defaults.require_attested_sandbox);
+        assert!(defaults.allowed_sandbox_runtimes.is_empty());
+        assert_eq!(defaults.required_labels, Value::Object(Default::default()));
+        assert_eq!(defaults.priority, 20);
+        assert_eq!(defaults.target_node_id, None);
+
+        let target_node_id = Uuid::from_u128(99);
+        let raw = format!(
+            "{{\"required_scope\":\"project_dedicated\",\"required_isolation_tier\":\"userspace_kernel\",\
+             \"require_attested_sandbox\":false,\"allowed_sandbox_runtimes\":[\"kata\",\"gvisor\"],\
+             \"agent_runtime_kind\":\"opencode_cli\",\"required_labels\":{{\"tier\":\"gpu\"}},\
+             \"priority\":7,\"target_node_id\":\"{target_node_id}\"}}"
+        );
+        let parsed = value_or_panic(parse_run_selector(&event, &raw));
+        assert_eq!(parsed.required_scope, RequiredScope::ProjectDedicated);
+        assert_eq!(
+            parsed.required_isolation_tier,
+            IsolationTier::UserspaceKernel
+        );
+        assert_eq!(parsed.agent_runtime_kind, AgentRuntimeKind::OpencodeCli);
+        assert!(!parsed.require_attested_sandbox);
+        assert_eq!(
+            parsed.allowed_sandbox_runtimes,
+            vec!["kata".to_string(), "gvisor".to_string()]
+        );
+        assert_eq!(parsed.required_labels, serde_json::json!({"tier": "gpu"}));
+        assert_eq!(parsed.priority, 7);
+        assert_eq!(parsed.target_node_id, Some(target_node_id));
+    }
+
+    #[test]
+    fn parse_run_selector_reports_errors_in_validation_order() {
+        let event = sample_event();
+        let malformed = invalid_reason(parse_run_selector(&event, "not json"));
+        let expected_prefix = format!(
+            "invalid effective_node_selector for event {}: ",
+            event.event_id
+        );
+        assert!(malformed.starts_with(&expected_prefix), "{malformed}");
+
+        let invalid_scope = invalid_reason(parse_run_selector(
+            &event,
+            r#"{"required_scope":"bad_scope","required_isolation_tier":"bad_tier","agent_runtime_kind":"bad_runtime","allowed_sandbox_runtimes":["bad_sandbox"]}"#,
+        ));
+        assert_eq!(invalid_scope, "invalid required_scope 'bad_scope'");
+
+        let invalid_tier = invalid_reason(parse_run_selector(
+            &event,
+            r#"{"required_scope":"shared_organization","required_isolation_tier":"bad_tier","agent_runtime_kind":"bad_runtime","allowed_sandbox_runtimes":["bad_sandbox"]}"#,
+        ));
+        assert_eq!(invalid_tier, "invalid required_isolation_tier 'bad_tier'");
+
+        let invalid_runtime = invalid_reason(parse_run_selector(
+            &event,
+            r#"{"required_scope":"shared_organization","required_isolation_tier":"microvm","agent_runtime_kind":"bad_runtime","allowed_sandbox_runtimes":["bad_sandbox"]}"#,
+        ));
+        assert_eq!(invalid_runtime, "invalid agent_runtime_kind 'bad_runtime'");
+
+        let invalid_allowed = invalid_reason(parse_run_selector(
+            &event,
+            r#"{"required_scope":"shared_organization","required_isolation_tier":"microvm","agent_runtime_kind":"mock_deterministic","allowed_sandbox_runtimes":["kata","bad_sandbox","gvisor"]}"#,
+        ));
+        assert_eq!(
+            invalid_allowed,
+            "invalid allowed_sandbox_runtimes value 'bad_sandbox'"
+        );
+    }
+
+    #[test]
+    fn resolve_pending_events_maps_transaction_system_time_and_preserves_event_order() {
+        let first_time = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(5);
+        let second_time = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(9);
+        let txs = vec![tx_record(5, first_time), tx_record(6, second_time)];
+        let first_event_id = Uuid::from_u128(10);
+        let second_event_id = Uuid::from_u128(11);
+        let third_event_id = Uuid::from_u128(12);
+        let mut pending = HashMap::new();
+        pending.insert(
+            5,
+            vec![
+                pending_event(5, first_event_id, "task"),
+                pending_event(5, second_event_id, "project"),
+            ],
+        );
+        pending.insert(6, vec![pending_event(6, third_event_id, "run")]);
+        let resolved = value_or_panic(resolve_pending_events(&txs, 5, 6, pending));
+        assert_eq!(resolved.len(), 2);
+        let Some(tx_five_events) = resolved.get(&5) else {
+            panic!("expected events for tx 5");
+        };
+        assert_eq!(tx_five_events.len(), 2);
+        assert_eq!(tx_five_events[0].event_id, first_event_id);
+        assert_eq!(tx_five_events[1].event_id, second_event_id);
+        assert_eq!(tx_five_events[0].system_time, first_time);
+        assert_eq!(tx_five_events[1].system_time, first_time);
+        assert_eq!(tx_five_events[0].event_batch_id, "batch-5");
+        assert_eq!(tx_five_events[1].entity_type, "project");
+        let Some(tx_six_events) = resolved.get(&6) else {
+            panic!("expected events for tx 6");
+        };
+        assert_eq!(tx_six_events.len(), 1);
+        assert_eq!(tx_six_events[0].event_id, third_event_id);
+        assert_eq!(tx_six_events[0].system_time, second_time);
+        assert_eq!(tx_six_events[0].tx_id, 6);
+    }
+
+    #[test]
+    fn resolve_pending_events_rejects_missing_transaction_batch_before_prefix_range() {
+        let timestamp = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(1);
+        let txs = vec![tx_record(5, timestamp), tx_record(20, timestamp)];
+        let mut pending = HashMap::new();
+        pending.insert(20, vec![pending_event(20, Uuid::from_u128(30), "run")]);
+        pending.insert(9, vec![pending_event(9, Uuid::from_u128(31), "run")]);
+        let reason = projector_invalid_reason(resolve_pending_events(&txs, 5, 6, pending));
+        assert_eq!(
+            reason,
+            "step 2 returned events outside the selected transaction batch"
+        );
+    }
+
+    #[test]
+    fn resolve_pending_events_rejects_out_of_range_transaction_prefix() {
+        let timestamp = DateTime::<Utc>::UNIX_EPOCH + chrono::Duration::seconds(1);
+        let txs = vec![tx_record(5, timestamp), tx_record(20, timestamp)];
+        let mut pending = HashMap::new();
+        pending.insert(20, vec![pending_event(20, Uuid::from_u128(30), "run")]);
+        let reason = projector_invalid_reason(resolve_pending_events(&txs, 5, 6, pending));
+        assert_eq!(
+            reason,
+            "step 2 returned events outside the selected transaction prefix"
+        );
+    }
+
+    #[derive(Debug)]
+    struct TestDatabaseError {
+        code: &'static str,
+    }
+
+    impl std::fmt::Display for TestDatabaseError {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(formatter, "test database error {}", self.code)
+        }
+    }
+
+    impl std::error::Error for TestDatabaseError {}
+
+    impl sqlx::error::DatabaseError for TestDatabaseError {
+        fn message(&self) -> &str {
+            "test database error"
+        }
+
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.code))
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    #[test]
+    fn commit_error_mapping_retries_serialization_and_maps_other_errors_to_tenant() {
+        for code in ["40001", "40P01"] {
+            let error =
+                PgError::Database(sqlx::Error::Database(Box::new(TestDatabaseError { code })));
+            match map_commit_error(error) {
+                Ok(CommitOutcome::SerializationRetry) => {}
+                Ok(CommitOutcome::Committed) => {
+                    panic!("expected serialization retry for {code}")
+                }
+                Err(other) => panic!("expected serialization retry for {code}, got {other}"),
+            }
+        }
+        let non_serialization =
+            PgError::Database(sqlx::Error::Database(Box::new(TestDatabaseError {
+                code: "23505",
+            })));
+        match map_commit_error(non_serialization) {
+            Err(ProjectorError::Tenant(PgError::Database(_))) => {}
+            other => panic!("expected tenant database error, got {other:?}"),
+        }
+        match map_commit_error(PgError::InvalidTenantContext) {
+            Err(ProjectorError::Tenant(PgError::InvalidTenantContext)) => {}
+            other => panic!("expected tenant context error, got {other:?}"),
+        }
+    }
 }
