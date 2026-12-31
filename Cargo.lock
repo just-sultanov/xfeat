@@ -8853,7 +8853,10 @@ dependencies = [
 name = "xfeat-test-support"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.4",
+ "sqlx",
  "testcontainers",
+ "tokio",
 ]
 
 [[package]]

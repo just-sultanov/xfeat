@@ -9,6 +9,7 @@
 use std::error::Error;
 
 pub mod images;
+pub mod postgres;
 
 /// Shared fallible error type for test support helpers.
 pub type TestError = Box<dyn Error + Send + Sync>;

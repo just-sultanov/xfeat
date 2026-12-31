@@ -10,4 +10,9 @@ publish = false
 workspace = true
 
 [dependencies]
+getrandom.workspace = true
 testcontainers.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
