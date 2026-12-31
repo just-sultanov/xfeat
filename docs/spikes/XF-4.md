@@ -19,43 +19,30 @@
 - Check date: 2026-12-28.
 - Base commit: `f07b39c` (`main` at task start; spike changes are in the same change as this record).
 - Local environment: macOS 27.3.1 arm64 (Apple M4 Max), Docker `29.10.2`, Docker Compose `v5.8.1`, `mise` `2026.12.19 macos-arm64`, `fnox` `1.55.0`.
-- Toolchains verified by `mise run spike:xf2:test`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- Toolchains verified by `mise run test:integration -- -p xfeat-xtdb`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 - Rust dependencies pinned by `Cargo.lock`: `tokio-postgres 0.7.19`, `deadpool-postgres 0.15.0`, `tokio 1.55.1`, `uuid 1.30.0`, `chrono 0.4.46`, `serde_json 1.0.157` (no new crate dependencies were added for this spike).
 - Image from `deploy/docker-compose.dev.yml` and the ephemeral spike containers:
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` (reports `Starting 2.2.1 [73ec0f0]`);
   - Apache Kafka `4.4.0` (`sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f`), SeaweedFS `4.59` (`sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef`), PostgreSQL `19` + pgvector `1.0` (`sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837`).
-- Fixture configs used by the XF-4 tests:
+- Historical fixture configs used by the original XF-4 spike tests (equivalent embedded payloads now live in `crates/xfeat-test-support/tests/fixtures/`):
   - `crates/xfeat-xtdb/tests/fixtures/xtdb-kafka.yaml` — in-memory primary, Kafka/S3 remotes, `rowsPerBlock: 2`, `flushDuration: PT1S`; used for the `X-Tx-Id`/concurrent `xt.txs` test and the two-step `Projector` test;
   - `crates/xfeat-xtdb/tests/fixtures/xtdb-recovery.yaml` — primary `!Local` log/storage under the recovery volume, Kafka/S3 remotes for `organization_a`; the `organization_b` secondary database uses its own `!Local` log/storage paths so its log directory can be removed and restored between container restarts.
 - Reference DDL validation: the tests exercise `domain_events` with `event_batch_id` and the PG `sync_watermarks` shape; as a result of this spike the reference schema now documents `domain_events.event_batch_id` and uses `-1` as the initial `sync_watermarks` cursor (see _Findings and sync_ below).
 
 ## Reproduction
 
-From the repository root (requires Docker/Compose; starts the dev stack, runs the XF-2/XF-3/XF-4 tests, and removes ephemeral containers, the recovery volume, plus `xtdb-spike-*` topics and the `spike/` S3 prefix):
+From the repository root (requires Docker; the integration tests start their own isolated container stacks and remove their containers, networks, volumes, test data and per-test recovery state on completion):
 
 ```bash
-mise run spike:xf2:test
+mise run test:integration -- -p xfeat-xtdb
 mise run check
 ```
 
-`mise run spike:xf2:test` executes:
-
-```bash
-cargo test -p xfeat-xtdb --lib
-XFEAT_XTDB_SPIKE_KAFKA_PORT=5436 \
-XFEAT_XTDB_SPIKE_LOCAL_PORT=5435 \
-XFEAT_XTDB_SPIKE_AUTHZ_PORT=5434 \
-XFEAT_XTDB_SPIKE_POISON_PORT=5438 \
-XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
-XFEAT_XTDB_SPIKE_IMAGE='ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c' \
-XFEAT_XTDB_SPIKE_RECOVERY_PORT=5439 \
-XFEAT_XTDB_SPIKE_RECOVERY_HEALTH_PORT=8089 \
-  cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
-```
-
-Key output excerpts are below and the run is reproducible with `mise run spike:xf2:test`. `mise run dev:down` stops the dev stack after the spike.
+The migrated XF-2/XF-3/XF-4 scenarios run through the `databases`, `concurrency` and `dag_cas` integration targets in default parallel mode without `fnox`, environment exports or a dev stack. The key output excerpts below are original spike output, and current reproduction uses `mise run test:integration -- -p xfeat-xtdb`.
 
 ## Evidence
+
+The excerpts and counts below are historical output from the original XF-4 spike run, preserved verbatim; they are not a rerun of the migrated integration tests.
 
 ### 1. `X-Tx-Id` and `user_metadata` correlation (`x_tx_id_correlation_and_system_time_uniqueness_under_concurrency`)
 

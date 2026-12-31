@@ -18,40 +18,30 @@
 - Check date: 2026-12-28.
 - Base commit: `a721b9a` (`main` at task start; spike changes are in the same change as this record).
 - Local environment: macOS 27.3.1 arm64 (Apple M4 Max), Docker `29.10.2`, Docker Compose `v5.8.1`, `mise` `2026.12.19 macos-arm64`, `fnox` `1.55.0`.
-- Toolchains verified by `mise run spike:xf2:test` / `mise run check`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- Toolchains verified by `mise run test:integration -- -p xfeat-xtdb` / `mise run check`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 - Rust dependencies pinned by `Cargo.lock`: `tokio-postgres 0.7.19`, `deadpool-postgres 0.15.0`, `tokio 1.55.1`, `uuid 1.30.0`, `chrono 0.4.46`, `serde_json 1.0.157` (no new crate dependencies were added for this spike).
 - Image from `deploy/docker-compose.dev.yml` and the ephemeral spike containers:
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` (reports `Starting 2.2.1 [73ec0f0]`); the local image is `arm64/linux`.
   - Apache Kafka `4.4.0` (`sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f`), SeaweedFS `4.59` (`sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef`), PostgreSQL `19` + pgvector `1.0` (`sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837`).
-- Fixture configs used by the XF-3 tests:
+- Historical fixture configs used by the original XF-3 spike tests (equivalent embedded payloads now live in `crates/xfeat-test-support/tests/fixtures/`):
   - `crates/xfeat-xtdb/tests/fixtures/xtdb-kafka.yaml` — in-memory primary, Kafka/S3 remotes, `rowsPerBlock: 2`, `flushDuration: PT1S`; used for concurrent `idempotency_records`, `ERASE`/compaction confirmation and the 10,000-record `AS OF` measurement because it forces block boundaries and object-store uploads within the test window;
   - `crates/xfeat-xtdb/tests/fixtures/xtdb-local.yaml` — `log: !Local`, `storage: !Local` (`single-node` profile shape); used for the 20-writer `dag_versions` CAS throughput/latency measurement. `xtdb-kafka.yaml` is deliberately not used for throughput: its `rowsPerBlock: 2` forces a block boundary/upload every few rows and is not representative of transaction throughput.
 - Reference DDL/YAML validation: the spike exercises `idempotency_records`, `dag_versions` and `task_dependencies` with the columns and `_id` shapes from `docs/reference/database/xtdb-schema.sql`; no reference format discrepancy was found. The `dag_versions` row shape and `ASSERT EXISTS` + `UPDATE version = version + 1` CAS from `docs/domain-model.md`/`docs/reference/database/xtdb-schema.sql` work on the pinned image.
 
 ## Reproduction
 
-From the repository root (requires Docker/Compose; starts the dev stack, runs the XF-2 and XF-3 tests, and removes ephemeral containers plus `xtdb-spike-*` topics, `spike/` prefix and the per-test organization prefixes):
+From the repository root (requires Docker; the integration tests start their own isolated container stacks and remove their containers, networks, volumes, per-test organization prefixes and test data on completion):
 
 ```bash
-mise run spike:xf2:test
+mise run test:integration -- -p xfeat-xtdb
 mise run check
 ```
 
-`mise run spike:xf2:test` now executes:
-
-```bash
-cargo test -p xfeat-xtdb --lib
-XFEAT_XTDB_SPIKE_KAFKA_PORT=5436 \
-XFEAT_XTDB_SPIKE_LOCAL_PORT=5435 \
-XFEAT_XTDB_SPIKE_AUTHZ_PORT=5434 \
-XFEAT_XTDB_SPIKE_POISON_PORT=5438 \
-XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
-  cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
-```
-
-Key output excerpts are below and the run is reproducible with `mise run spike:xf2:test`. `mise run dev:down` stops the dev stack after the spike.
+The migrated XF-2/XF-3/XF-4 scenarios run through the `databases`, `concurrency` and `dag_cas` integration targets in default parallel mode without `fnox`, environment exports or a dev stack. The key output excerpts below are original spike output, and current reproduction uses `mise run test:integration -- -p xfeat-xtdb`.
 
 ## Evidence
+
+The excerpts and counts below are historical output from the original XF-3 spike run, preserved verbatim; they are not a rerun of the migrated integration tests.
 
 ### 1. Concurrent `idempotency_records` (`spike_concurrency.rs`)
 

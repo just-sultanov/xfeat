@@ -1,3 +1,8 @@
+//! XTDB integration tests for pgwire types, time travel, deadpool, dynamic
+//! `ATTACH`/`DETACH`, authorization and the pgwire router allowlist.
+//!
+//! Run with `mise run test:integration -- -p xfeat-xtdb`.
+
 use std::error::Error;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -8,6 +13,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
+use xfeat_test_support::stacks::{SharedStack, XtdbKafkaS3Stack};
+use xfeat_test_support::xtdb::{XtdbKafkaS3, XtdbLaunchOptions, XtdbMode};
 use xfeat_xtdb::{
     DatabaseAllowlist, KafkaS3Config, LocalConfig, PgwireRouter, SecondaryDatabaseConfig,
     SqlValidator, XtdbClient, XtdbError, organization_database_name,
@@ -21,51 +28,33 @@ type TestResult = Result<(), TestError>;
 const AUTHZ_XTDB_PASSWORD: &str = "xtdb-password";
 const AUTHZ_ALICE_PASSWORD: &str = "alice-password";
 
+static STACK: SharedStack<XtdbKafkaS3Stack> = SharedStack::new();
+
+// Bound extra-node JVM memory so parallel tests and concurrent runs fit the local Docker VM.
+fn bounded_extra_node_options(stack: &XtdbKafkaS3Stack, mode: XtdbMode) -> XtdbLaunchOptions {
+    stack
+        .xtdb_launch_options(mode)
+        .with_env("JDK_JAVA_OPTIONS", "-Xmx512m")
+}
+
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
 }
 
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_string())
-}
-
-fn kafka_port() -> u16 {
-    env_or("XFEAT_XTDB_SPIKE_KAFKA_PORT", "5436")
-        .parse()
-        .unwrap_or(5436)
-}
-
-fn local_port() -> u16 {
-    env_or("XFEAT_XTDB_SPIKE_LOCAL_PORT", "5435")
-        .parse()
-        .unwrap_or(5435)
-}
-
-fn authz_port() -> u16 {
-    env_or("XFEAT_XTDB_SPIKE_AUTHZ_PORT", "5434")
-        .parse()
-        .unwrap_or(5434)
-}
-
-fn poison_port() -> u16 {
-    env_or("XFEAT_XTDB_SPIKE_POISON_PORT", "5438")
-        .parse()
-        .unwrap_or(5438)
-}
-
 fn base_config(
-    port: u16,
+    endpoint: SocketAddr,
     user: &str,
     database: &str,
     password: Option<&str>,
 ) -> tokio_postgres::Config {
+    let host = endpoint.ip().to_string();
     let mut config = tokio_postgres::Config::new();
     config
-        .host("127.0.0.1")
-        .port(port)
+        .host(&host)
+        .port(endpoint.port())
         .user(user)
         .dbname(database)
-        .application_name("xfeat-xtdb-spike");
+        .application_name("xfeat-xtdb-integration");
     if let Some(password) = password {
         config.password(password);
     }
@@ -81,12 +70,12 @@ async fn connect_config(config: tokio_postgres::Config) -> Result<Client, tokio_
 }
 
 async fn connect(
-    port: u16,
+    endpoint: SocketAddr,
     user: &str,
     database: &str,
     password: Option<&str>,
 ) -> Result<Client, tokio_postgres::Error> {
-    connect_config(base_config(port, user, database, password)).await
+    connect_config(base_config(endpoint, user, database, password)).await
 }
 
 fn error_code(error: &tokio_postgres::Error) -> Option<String> {
@@ -169,14 +158,6 @@ async fn attach_with_retry(admin: &Client, attach_sql: &str) -> Result<(u32, Dur
     }
 }
 
-fn filer_base() -> Result<String, TestError> {
-    let base = env_or("XFEAT_XTDB_SPIKE_FILER_URL", "http://127.0.0.1:8888");
-    let address = base
-        .strip_prefix("http://")
-        .ok_or_else(|| test_error("filer URL must start with http://"))?;
-    Ok(address.split('/').next().unwrap_or(address).to_string())
-}
-
 fn decode_chunked(mut input: &str) -> Result<String, TestError> {
     let mut output = String::new();
     loop {
@@ -197,9 +178,13 @@ fn decode_chunked(mut input: &str) -> Result<String, TestError> {
     Ok(output)
 }
 
-async fn filer_request(method: &str, path: &str) -> Result<(u16, String), TestError> {
-    let host = filer_base()?;
-    let mut stream = TcpStream::connect(&host).await?;
+async fn filer_request(
+    filer: SocketAddr,
+    method: &str,
+    path: &str,
+) -> Result<(u16, String), TestError> {
+    let host = filer.to_string();
+    let mut stream = TcpStream::connect(filer).await?;
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
@@ -229,9 +214,9 @@ async fn filer_request(method: &str, path: &str) -> Result<(u16, String), TestEr
     Ok((status, body))
 }
 
-async fn filer_entries(prefix: &str) -> Result<Vec<String>, TestError> {
+async fn filer_entries(filer: SocketAddr, prefix: &str) -> Result<Vec<String>, TestError> {
     let path = format!("/buckets/xfeat-xtdb/{prefix}");
-    let (status, body) = filer_request("GET", &path).await?;
+    let (status, body) = filer_request(filer, "GET", &path).await?;
     if status == 404 {
         return Ok(Vec::new());
     }
@@ -255,10 +240,14 @@ async fn filer_entries(prefix: &str) -> Result<Vec<String>, TestError> {
     Ok(entries)
 }
 
-async fn wait_for_filer_entries(prefix: &str, timeout: Duration) -> Result<Vec<String>, TestError> {
+async fn wait_for_filer_entries(
+    filer: SocketAddr,
+    prefix: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, TestError> {
     let deadline = Instant::now() + timeout;
     loop {
-        let entries = filer_entries(prefix).await?;
+        let entries = filer_entries(filer, prefix).await?;
         if !entries.is_empty() {
             return Ok(entries);
         }
@@ -271,9 +260,9 @@ async fn wait_for_filer_entries(prefix: &str, timeout: Duration) -> Result<Vec<S
     }
 }
 
-async fn filer_delete_prefix(prefix: &str) -> Result<(), TestError> {
+async fn filer_delete_prefix(filer: SocketAddr, prefix: &str) -> Result<(), TestError> {
     let path = format!("/buckets/xfeat-xtdb/{prefix}?recursive=true");
-    let (status, _body) = filer_request("DELETE", &path).await?;
+    let (status, _body) = filer_request(filer, "DELETE", &path).await?;
     if status != 200 && status != 204 && status != 404 {
         return Err(test_error(format!(
             "filer DELETE {path} returned HTTP {status}"
@@ -282,17 +271,20 @@ async fn filer_delete_prefix(prefix: &str) -> Result<(), TestError> {
     Ok(())
 }
 
-fn kafka_secondary_config(organization_id: Uuid) -> SecondaryDatabaseConfig {
+fn kafka_secondary_config(
+    settings: &XtdbKafkaS3,
+    organization_id: Uuid,
+) -> SecondaryDatabaseConfig {
     SecondaryDatabaseConfig::KafkaS3(KafkaS3Config {
         cluster_alias: "kafkaCluster".to_string(),
         topic: organization_kafka_topic(organization_id),
         replica_topic: organization_kafka_replica_topic(organization_id),
         auto_create_topic: true,
-        bucket: "xfeat-xtdb".to_string(),
+        bucket: settings.bucket.clone(),
         prefix: organization_storage_prefix(organization_id),
         remote_alias: "s3Remote".to_string(),
-        endpoint: "http://seaweedfs:8333".to_string(),
-        region: "us-east-1".to_string(),
+        endpoint: settings.s3_endpoint.clone(),
+        region: settings.region.clone(),
         path_style_access_enabled: true,
     })
 }
@@ -319,21 +311,22 @@ async fn insert_project_rows(
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
-    let port = kafka_port();
-    let admin = connect(port, "xtdb", "xtdb", None).await?;
+    let stack = STACK.get_or_try_init(XtdbKafkaS3Stack::start).await?;
+    let endpoint = stack.xtdb().config().pgwire_endpoint;
+    let filer = stack.seaweedfs().data_filer_endpoint();
+    let admin = connect(endpoint, "xtdb", "xtdb", None).await?;
     let organization_id = Uuid::now_v7();
     let database_name = organization_database_name(organization_id);
     let prefix = organization_storage_prefix(organization_id);
-    let config = kafka_secondary_config(organization_id);
+    let config = kafka_secondary_config(stack.kafka_s3(), organization_id);
     let attach_sql = config.attach_database_sql(&database_name);
 
     admin.batch_execute(&attach_sql).await?;
 
     let client = XtdbClient::new(
-        base_config(port, "xtdb", &database_name, None),
+        base_config(endpoint, "xtdb", &database_name, None),
         database_name.clone(),
         4,
     )?;
@@ -512,15 +505,16 @@ async fn types_time_travel_and_deadpool_roundtrip() -> TestResult {
         "types_time_travel_and_deadpool_roundtrip: teardown took {:?}",
         teardown
     );
-    let _ = filer_delete_prefix(&format!("{prefix}/")).await;
+    let _ = filer_delete_prefix(filer, &format!("{prefix}/")).await;
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
-    let port = kafka_port();
-    let admin = connect(port, "xtdb", "xtdb", None).await?;
+    let stack = STACK.get_or_try_init(XtdbKafkaS3Stack::start).await?;
+    let endpoint = stack.xtdb().config().pgwire_endpoint;
+    let filer = stack.seaweedfs().data_filer_endpoint();
+    let admin = connect(endpoint, "xtdb", "xtdb", None).await?;
 
     let organization_a = Uuid::now_v7();
     let organization_b = Uuid::now_v7();
@@ -528,23 +522,31 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
     let database_b = organization_database_name(organization_b);
     let prefix_a = organization_storage_prefix(organization_a);
     let prefix_b = organization_storage_prefix(organization_b);
-    let config_a = kafka_secondary_config(organization_a);
-    let config_b = kafka_secondary_config(organization_b);
+    let config_a = kafka_secondary_config(stack.kafka_s3(), organization_a);
+    let config_b = kafka_secondary_config(stack.kafka_s3(), organization_b);
     let attach_sql_a = config_a.attach_database_sql(&database_a);
     let attach_sql_b = config_b.attach_database_sql(&database_b);
 
     admin.batch_execute(&attach_sql_a).await?;
     admin.batch_execute(&attach_sql_b).await?;
 
-    let client_a = connect(port, "xtdb", &database_a, None).await?;
-    let client_b = connect(port, "xtdb", &database_b, None).await?;
+    let client_a = connect(endpoint, "xtdb", &database_a, None).await?;
+    let client_b = connect(endpoint, "xtdb", &database_b, None).await?;
     insert_project_rows(&client_a, organization_a, 5).await?;
     insert_project_rows(&client_b, organization_b, 5).await?;
 
-    let blocks_a =
-        wait_for_filer_entries(&format!("{prefix_a}/v06/blocks"), Duration::from_secs(20)).await?;
-    let blocks_b =
-        wait_for_filer_entries(&format!("{prefix_b}/v06/blocks"), Duration::from_secs(20)).await?;
+    let blocks_a = wait_for_filer_entries(
+        filer,
+        &format!("{prefix_a}/v06/blocks"),
+        Duration::from_secs(20),
+    )
+    .await?;
+    let blocks_b = wait_for_filer_entries(
+        filer,
+        &format!("{prefix_b}/v06/blocks"),
+        Duration::from_secs(20),
+    )
+    .await?;
     assert!(
         blocks_a
             .iter()
@@ -584,7 +586,7 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
     admin
         .batch_execute(&format!("DETACH DATABASE {database_a};"))
         .await?;
-    let hidden_connection = connect(port, "xtdb", &database_a, None).await;
+    let hidden_connection = connect(endpoint, "xtdb", &database_a, None).await;
     assert!(hidden_connection.is_err());
 
     let (reattach_attempts, reattach_elapsed) = attach_with_retry(&admin, &attach_sql_a).await?;
@@ -602,16 +604,16 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
     let teardown = wait_for_detached(&admin, &database_a).await?;
     eprintln!("Kafka-backed teardown completed after {teardown:?}");
 
-    let blocks_after_detach = filer_entries(&format!("{prefix_a}/v06/blocks")).await?;
+    let blocks_after_detach = filer_entries(filer, &format!("{prefix_a}/v06/blocks")).await?;
     assert!(
         !blocks_after_detach.is_empty(),
         "DETACH must not delete object-store objects by itself"
     );
 
-    filer_delete_prefix(&prefix_a).await?;
-    let blocks_after_delete = filer_entries(&format!("{prefix_a}/v06/blocks")).await?;
+    filer_delete_prefix(filer, &prefix_a).await?;
+    let blocks_after_delete = filer_entries(filer, &format!("{prefix_a}/v06/blocks")).await?;
     assert!(blocks_after_delete.is_empty());
-    let blocks_b_still_present = filer_entries(&format!("{prefix_b}/v06/blocks")).await?;
+    let blocks_b_still_present = filer_entries(filer, &format!("{prefix_b}/v06/blocks")).await?;
     assert!(!blocks_b_still_present.is_empty());
     let rows_b = client_b.query("SELECT _id FROM projects", &[]).await?;
     assert_eq!(rows_b.len(), 5);
@@ -620,22 +622,25 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
         .batch_execute(&format!("DETACH DATABASE {database_b};"))
         .await?;
     let _ = wait_for_detached(&admin, &database_b).await?;
-    let _ = filer_delete_prefix(&prefix_b).await;
+    let _ = filer_delete_prefix(filer, &prefix_b).await;
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn local_attach_detach_roundtrip() -> TestResult {
-    let port = local_port();
-    let admin = connect(port, "xtdb", "xtdb", None).await?;
+    let stack = STACK.get_or_try_init(XtdbKafkaS3Stack::start).await?;
+    let local_node = stack
+        .start_xtdb_with(bounded_extra_node_options(&stack, XtdbMode::Local))
+        .await?;
+    let endpoint = local_node.config().pgwire_endpoint;
+    let admin = connect(endpoint, "xtdb", "xtdb", None).await?;
     let organization_id = Uuid::now_v7();
     let database_name = organization_database_name(organization_id);
     let config = local_secondary_config(organization_id);
     let attach_sql = config.attach_database_sql(&database_name);
 
     admin.batch_execute(&attach_sql).await?;
-    let client = connect(port, "xtdb", &database_name, None).await?;
+    let client = connect(endpoint, "xtdb", &database_name, None).await?;
     client
         .batch_execute("INSERT INTO t RECORDS { _id: 'local-1', v: 7::BIGINT };")
         .await?;
@@ -654,7 +659,11 @@ async fn local_attach_detach_roundtrip() -> TestResult {
         admin
             .batch_execute(&format!("DETACH DATABASE {database_name};"))
             .await?;
-        assert!(connect(port, "xtdb", &database_name, None).await.is_err());
+        assert!(
+            connect(endpoint, "xtdb", &database_name, None)
+                .await
+                .is_err()
+        );
         let (attempts, elapsed) = attach_with_retry(&admin, &attach_sql).await?;
         eprintln!("!Local cycle {cycle}: reattach attempts={attempts}, elapsed={elapsed:?}");
         let rows = client.query("SELECT _id, v FROM t", &[]).await?;
@@ -671,16 +680,19 @@ async fn local_attach_detach_roundtrip() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
-    let port = authz_port();
+    let stack = STACK.get_or_try_init(XtdbKafkaS3Stack::start).await?;
+    let authz_node = stack
+        .start_xtdb_with(bounded_extra_node_options(&stack, XtdbMode::Authz))
+        .await?;
+    let endpoint = authz_node.config().pgwire_endpoint;
 
-    let wrong_password = connect(port, "alice", "xtdb", Some("wrong-password")).await;
+    let wrong_password = connect(endpoint, "alice", "xtdb", Some("wrong-password")).await;
     assert!(wrong_password.is_err());
 
-    let superuser = connect(port, "xtdb", "xtdb", Some(AUTHZ_XTDB_PASSWORD)).await?;
-    let alice = connect(port, "alice", "xtdb", Some(AUTHZ_ALICE_PASSWORD)).await?;
+    let superuser = connect(endpoint, "xtdb", "xtdb", Some(AUTHZ_XTDB_PASSWORD)).await?;
+    let alice = connect(endpoint, "alice", "xtdb", Some(AUTHZ_ALICE_PASSWORD)).await?;
 
     let role_rows = alice
         .query(
@@ -709,8 +721,8 @@ async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
         .batch_execute(&format!("ATTACH DATABASE {database_b};"))
         .await?;
 
-    let alice_a = connect(port, "alice", &database_a, Some(AUTHZ_ALICE_PASSWORD)).await?;
-    let alice_b = connect(port, "alice", &database_b, Some(AUTHZ_ALICE_PASSWORD)).await?;
+    let alice_a = connect(endpoint, "alice", &database_a, Some(AUTHZ_ALICE_PASSWORD)).await?;
+    let alice_b = connect(endpoint, "alice", &database_b, Some(AUTHZ_ALICE_PASSWORD)).await?;
     alice_a
         .batch_execute("INSERT INTO t RECORDS { _id: 'a-1', v: 1::BIGINT };")
         .await?;
@@ -749,7 +761,7 @@ async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
             && row.try_get::<_, String>("member").ok().as_deref() == Some("alice")
     }));
 
-    let superuser_a = connect(port, "xtdb", &database_a, Some(AUTHZ_XTDB_PASSWORD)).await?;
+    let superuser_a = connect(endpoint, "xtdb", &database_a, Some(AUTHZ_XTDB_PASSWORD)).await?;
     let secondary_grant_error = superuser_a
         .batch_execute("GRANT analyst TO alice;")
         .await
@@ -772,11 +784,11 @@ async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
     let router_address = listener.local_addr()?;
     let mut allowlist = DatabaseAllowlist::new();
     allowlist.allow("alice", &database_a);
-    let router = PgwireRouter::new(SocketAddr::from(([127, 0, 0, 1], port)), allowlist);
+    let router = PgwireRouter::new(endpoint, allowlist);
     let router_task = tokio::spawn(router.serve(listener));
 
     let routed_alice = connect_config(base_config(
-        router_address.port(),
+        router_address,
         "alice",
         &database_a,
         Some(AUTHZ_ALICE_PASSWORD),
@@ -790,7 +802,7 @@ async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
     assert_eq!(routed_value, 1);
 
     let denied_database = connect_config(base_config(
-        router_address.port(),
+        router_address,
         "alice",
         &database_b,
         Some(AUTHZ_ALICE_PASSWORD),
@@ -806,7 +818,7 @@ async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
     );
 
     let denied_user = connect_config(base_config(
-        router_address.port(),
+        router_address,
         "xtdb",
         &database_a,
         Some(AUTHZ_XTDB_PASSWORD),
@@ -825,15 +837,18 @@ async fn authz_model_and_pgwire_router_allowlist() -> TestResult {
     Ok(())
 }
 
-#[ignore = "requires the dev stack and ephemeral XTDB spike containers (run via mise run spike:xf2:test)"]
 #[tokio::test]
 async fn failed_attach_poisons_primary_source_log() -> TestResult {
-    let port = poison_port();
-    let admin = connect(port, "xtdb", "xtdb", None).await?;
+    let stack = STACK.get_or_try_init(XtdbKafkaS3Stack::start).await?;
+    let poison_node = stack
+        .start_xtdb_with(bounded_extra_node_options(&stack, XtdbMode::Local))
+        .await?;
+    let endpoint = poison_node.config().pgwire_endpoint;
+    let admin = connect(endpoint, "xtdb", "xtdb", None).await?;
     let organization_id = Uuid::now_v7();
     let database_name = organization_database_name(organization_id);
 
-    let mut config = match kafka_secondary_config(organization_id) {
+    let mut config = match kafka_secondary_config(stack.kafka_s3(), organization_id) {
         SecondaryDatabaseConfig::KafkaS3(config) => config,
         SecondaryDatabaseConfig::Local(_) => {
             return Err(test_error("expected Kafka/S3 configuration"));

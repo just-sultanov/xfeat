@@ -71,6 +71,111 @@ async fn xtdb_named_volume_is_removed_when_dropped_without_runtime() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xtdb_volume_run_shell_writes_reads_removes_and_cleans_up_helpers() -> TestResult<()> {
+    let volume = XtdbVolume::create().await?;
+    let volume_name = volume.name().to_owned();
+    let other_volume = XtdbVolume::create().await?;
+    let other_volume_name = other_volume.name().to_owned();
+
+    let output = volume
+        .run_shell(
+            "printf 'shell-write\\n' > /var/lib/xtdb/shell-marker && cat /var/lib/xtdb/shell-marker",
+        )
+        .await?;
+    assert_eq!(
+        output, "shell-write",
+        "run_shell must return trimmed stdout from the mounted volume"
+    );
+    assert_eq!(output, output.trim(), "run_shell output must be trimmed");
+    assert_no_volume_shell_helpers(&volume_name)?;
+
+    let read_back = volume.run_shell("cat /var/lib/xtdb/shell-marker").await?;
+    assert_eq!(
+        read_back, "shell-write",
+        "files written by run_shell must persist in the named volume"
+    );
+    assert_no_volume_shell_helpers(&volume_name)?;
+
+    let missing_in_other = other_volume
+        .run_shell("test ! -e /var/lib/xtdb/shell-marker")
+        .await?;
+    assert!(
+        missing_in_other.is_empty(),
+        "a different named volume must not see the marker"
+    );
+    assert_no_volume_shell_helpers(&other_volume_name)?;
+
+    let combined = volume
+        .run_shell("printf 'stdout-line'; printf 'stderr-line' >&2")
+        .await?;
+    assert!(
+        combined.contains("stdout-line") && combined.contains("stderr-line"),
+        "run_shell must capture combined stdout and stderr: {combined:?}"
+    );
+    assert_no_volume_shell_helpers(&volume_name)?;
+
+    volume
+        .run_shell("rm /var/lib/xtdb/shell-marker && test ! -e /var/lib/xtdb/shell-marker")
+        .await?;
+    assert_no_volume_shell_helpers(&volume_name)?;
+    volume
+        .run_shell("test ! -e /var/lib/xtdb/shell-marker")
+        .await?;
+
+    let failure = volume
+        .run_shell("printf 'failure-output\\n' >&2; exit 7")
+        .await
+        .err()
+        .ok_or_else(|| test_error("failing run_shell script must return an error"))?;
+    let failure_message = failure.to_string();
+    assert!(
+        failure_message.contains("exit code 7"),
+        "run_shell failure must report the exit code: {failure_message}"
+    );
+    assert!(
+        failure_message.contains("failure-output"),
+        "run_shell failure must include captured output: {failure_message}"
+    );
+    assert_no_volume_shell_helpers(&volume_name)?;
+
+    drop(volume);
+    drop(other_volume);
+    wait_until_absent("shell test named xtdb volume", || {
+        Ok(!docker_inspect_succeeds(&[
+            "volume",
+            "inspect",
+            &volume_name,
+        ])?)
+    })
+    .await?;
+    wait_until_absent("second shell test named xtdb volume", || {
+        Ok(!docker_inspect_succeeds(&[
+            "volume",
+            "inspect",
+            &other_volume_name,
+        ])?)
+    })
+    .await?;
+    Ok(())
+}
+
+fn assert_no_volume_shell_helpers(volume_name: &str) -> TestResult<()> {
+    let remaining = docker_stdout(&[
+        "ps",
+        "-a",
+        "--filter",
+        &format!("label=xfeat.test.volume={volume_name}"),
+        "--format",
+        "{{.ID}}",
+    ])?;
+    assert!(
+        remaining.trim().is_empty(),
+        "volume shell helper containers for {volume_name} must be removed after run_shell: {remaining}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn xtdb_fixture_local_lifecycle_persistence_and_cleanup() -> TestResult<()> {
     assert_eq!(PGWIRE_PORT, 5432);
     assert_eq!(HEALTH_PORT, 8080);

@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::process::{Command, Output};
 
 use chrono::Utc;
@@ -6,8 +6,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use reqwest::Method;
 use sha2::{Digest, Sha256};
 use xfeat_test_support::seaweedfs::{
-    AUDIT_WORM_BUCKET, BLOBS_BUCKET, DATA_NETWORK_ALIAS, S3_REGION, SeaweedFsCredentials,
-    SeaweedFsFixture, SeaweedFsPerimeter, SeaweedFsRole, WORM_NETWORK_ALIAS, XTDB_BUCKET,
+    AUDIT_WORM_BUCKET, BLOBS_BUCKET, DATA_NETWORK_ALIAS, FILER_PORT, S3_REGION,
+    SeaweedFsCredentials, SeaweedFsFixture, SeaweedFsPerimeter, SeaweedFsRole, WORM_NETWORK_ALIAS,
+    XTDB_BUCKET,
 };
 use xfeat_test_support::{TestResult, test_error};
 
@@ -170,6 +171,7 @@ struct ValidatedFixture {
     instance_token: String,
     network_name: String,
     data_endpoint: ParsedEndpoint,
+    data_filer_endpoint: SocketAddr,
     worm_endpoint: ParsedEndpoint,
     data_perimeter: SeaweedFsPerimeter,
     worm_perimeter: SeaweedFsPerimeter,
@@ -218,6 +220,31 @@ fn validate_fixture(fixture: &SeaweedFsFixture) -> TestResult<ValidatedFixture> 
         data_perimeter.s3_endpoint != worm_perimeter.s3_endpoint,
         "perimeter endpoints must be distinct"
     );
+    let data_filer_endpoint = fixture.data_filer_endpoint();
+    assert!(
+        data_filer_endpoint.ip().is_loopback(),
+        "data filer endpoint must use a loopback host"
+    );
+    assert_eq!(
+        data_filer_endpoint.ip().to_string(),
+        "127.0.0.1",
+        "data filer endpoint must bind IPv4 loopback"
+    );
+    assert_ne!(
+        data_filer_endpoint.port(),
+        0,
+        "data filer host port must be dynamically assigned"
+    );
+    assert_ne!(
+        data_filer_endpoint.port(),
+        data_endpoint.port,
+        "data filer port must be distinct from the data S3 port"
+    );
+    assert_ne!(
+        data_filer_endpoint.port(),
+        worm_endpoint.port,
+        "data filer port must be distinct from the worm S3 port"
+    );
 
     let network_name = fixture.network_name().to_owned();
     let initial_inspection = inspect_container(&data_id)?;
@@ -258,7 +285,10 @@ fn validate_fixture(fixture: &SeaweedFsFixture) -> TestResult<ValidatedFixture> 
         &data_id,
         SeaweedFsRole::Data,
         &network_name,
-        data_endpoint.port,
+        RolePortExpectation {
+            s3_port: data_endpoint.port,
+            filer_endpoint: Some(data_filer_endpoint),
+        },
         &instance_token,
         &data_perimeter.credentials,
         &worm_perimeter.credentials,
@@ -267,7 +297,10 @@ fn validate_fixture(fixture: &SeaweedFsFixture) -> TestResult<ValidatedFixture> 
         &worm_id,
         SeaweedFsRole::Worm,
         &network_name,
-        worm_endpoint.port,
+        RolePortExpectation {
+            s3_port: worm_endpoint.port,
+            filer_endpoint: None,
+        },
         &instance_token,
         &worm_perimeter.credentials,
         &data_perimeter.credentials,
@@ -291,6 +324,7 @@ fn validate_fixture(fixture: &SeaweedFsFixture) -> TestResult<ValidatedFixture> 
         instance_token,
         network_name,
         data_endpoint,
+        data_filer_endpoint,
         worm_endpoint,
         data_perimeter,
         worm_perimeter,
@@ -366,11 +400,16 @@ fn verify_debug_redaction(
     }
 }
 
+struct RolePortExpectation {
+    s3_port: u16,
+    filer_endpoint: Option<SocketAddr>,
+}
+
 fn verify_role_container(
     container_id: &str,
     role: SeaweedFsRole,
     network_name: &str,
-    expected_port: u16,
+    ports: RolePortExpectation,
     instance_token: &str,
     expected_credentials: &SeaweedFsCredentials,
     other_credentials: &SeaweedFsCredentials,
@@ -465,32 +504,67 @@ fn verify_role_container(
             .any(|port| port == "8333/tcp"),
         "the S3 container port must be exposed"
     );
+    if role == SeaweedFsRole::Data {
+        assert!(
+            inspection
+                .exposed_ports
+                .iter()
+                .any(|port| port == &format!("{FILER_PORT}/tcp")),
+            "the data filer port must be exposed for the data perimeter"
+        );
+    }
     let mut published_bindings = Vec::new();
     for (port_key, bindings) in &inspection.port_bindings {
         for (host_ip, host_port) in bindings {
             published_bindings.push((port_key.as_str(), host_ip.as_str(), host_port.as_str()));
         }
     }
+    let mut expected_ports = vec![(8333_u16, ports.s3_port)];
+    if let Some(filer_endpoint) = ports.filer_endpoint {
+        expected_ports.push((FILER_PORT, filer_endpoint.port()));
+    }
     assert_eq!(
         published_bindings.len(),
-        1,
-        "only the S3 port may be published and with one binding"
+        expected_ports.len(),
+        "only the expected role ports may be published with one binding each"
     );
-    let Some((port_key, host_ip, host_port)) = published_bindings.first().copied() else {
-        return Err(test_error("S3 port binding must be present"));
-    };
-    assert_eq!(port_key, "8333/tcp", "published port must be the S3 port");
-    assert_eq!(
-        host_ip, "127.0.0.1",
-        "published S3 port must bind to loopback"
-    );
-    let mapped_port = host_port
-        .parse::<u16>()
-        .map_err(|error| test_error(format!("published port is invalid: {error}")))?;
-    assert_eq!(
-        mapped_port, expected_port,
-        "published port must match the endpoint port"
-    );
+    if let Some(filer_endpoint) = ports.filer_endpoint {
+        assert_eq!(
+            filer_endpoint.ip().to_string(),
+            "127.0.0.1",
+            "data filer accessor must use IPv4 loopback"
+        );
+    }
+    for (container_port, expected_host_port) in expected_ports {
+        let port_key = format!("{container_port}/tcp");
+        let mut matching = Vec::new();
+        for &(published_port, host_ip, host_port) in &published_bindings {
+            if published_port == port_key.as_str() {
+                matching.push((host_ip, host_port));
+            }
+        }
+        assert_eq!(
+            matching.len(),
+            1,
+            "published port {port_key} must have exactly one binding"
+        );
+        let Some((host_ip, host_port)) = matching.first().copied() else {
+            return Err(test_error(format!(
+                "published port {port_key} binding must be present"
+            )));
+        };
+        assert_eq!(
+            host_ip, "127.0.0.1",
+            "published port {port_key} must bind to loopback"
+        );
+        let mapped_port = host_port
+            .parse::<u16>()
+            .map_err(|error| test_error(format!("published port is invalid: {error}")))?;
+        assert_eq!(
+            mapped_port, expected_host_port,
+            "published port {port_key} must match the typed endpoint port"
+        );
+    }
 
     assert!(
         inspection.data_volume_present,
@@ -837,8 +911,10 @@ fn assert_concurrent_instances(
 
     let ports = [
         first.data_endpoint.port,
+        first.data_filer_endpoint.port(),
         first.worm_endpoint.port,
         second.data_endpoint.port,
+        second.data_filer_endpoint.port(),
         second.worm_endpoint.port,
     ];
     for (index, port) in ports.iter().enumerate() {

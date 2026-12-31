@@ -286,6 +286,26 @@ async fn xtdb_kafka_s3_stack_lifecycle_aliases_nodes_and_cleanup() -> TestResult
         stack.kafka().config(),
         stack.seaweedfs().perimeter(SeaweedFsRole::Data),
     )?;
+    let data_filer_endpoint = stack.seaweedfs().data_filer_endpoint();
+    assert!(
+        data_filer_endpoint.ip().is_loopback(),
+        "stack data filer endpoint must use a loopback host"
+    );
+    assert_ne!(
+        data_filer_endpoint.port(),
+        0,
+        "stack data filer port must be dynamically assigned"
+    );
+    let data_s3_endpoint = &stack.seaweedfs().perimeter(SeaweedFsRole::Data).s3_endpoint;
+    let worm_s3_endpoint = &stack.seaweedfs().perimeter(SeaweedFsRole::Worm).s3_endpoint;
+    assert!(
+        !data_s3_endpoint.ends_with(&format!(":{}", data_filer_endpoint.port())),
+        "stack data filer port must differ from the data S3 port"
+    );
+    assert!(
+        !worm_s3_endpoint.ends_with(&format!(":{}", data_filer_endpoint.port())),
+        "stack data filer port must differ from the worm S3 port"
+    );
 
     let data_perimeter = stack.seaweedfs().perimeter(SeaweedFsRole::Data);
     let worm_perimeter = stack.seaweedfs().perimeter(SeaweedFsRole::Worm);
@@ -526,6 +546,24 @@ async fn postgres_xtdb_kafka_s3_stack_lifecycle_and_cleanup() -> TestResult<()> 
         stack.kafka().config(),
         stack.seaweedfs().perimeter(SeaweedFsRole::Data),
     )?;
+    let data_filer_endpoint = stack.seaweedfs().data_filer_endpoint();
+    assert!(
+        data_filer_endpoint.ip().is_loopback(),
+        "postgres stack data filer endpoint must use a loopback host"
+    );
+    assert_ne!(
+        data_filer_endpoint.port(),
+        0,
+        "postgres stack data filer port must be dynamically assigned"
+    );
+    assert!(
+        !stack
+            .seaweedfs()
+            .perimeter(SeaweedFsRole::Data)
+            .s3_endpoint
+            .ends_with(&format!(":{}", data_filer_endpoint.port())),
+        "postgres stack data filer port must differ from the data S3 port"
+    );
     assert!(
         stack
             .xtdb_launch_options(XtdbMode::Local)

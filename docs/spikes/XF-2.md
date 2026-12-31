@@ -18,7 +18,7 @@
 - Check date: 2026-12-28.
 - Base commit: `0f06b29` (`main` at task start; spike changes are on the `xf-2-xtdb-spike` branch in the same change as this record).
 - Local environment: macOS 27.3.1 arm64, Docker `29.10.2`, Docker Compose `v5.8.1`, `mise` `2026.12.19 macos-arm64`, `fnox` `1.55.0`.
-- Toolchains verified by `mise run spike:xf2:test` / `mise run check`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- Toolchains verified by `mise run test:integration -- -p xfeat-xtdb` / `mise run check`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 - Rust dependencies pinned by `Cargo.lock`: `tokio-postgres 0.7.19`, `deadpool-postgres 0.15.0`, `tokio 1.55.1`, `uuid 1.30.0`, `chrono 0.4.46`, `serde_json 1.0.157`.
 - Images from `deploy/docker-compose.dev.yml`:
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c` (reports `Starting 2.2.1 [73ec0f0]`);
@@ -26,7 +26,7 @@
   - SeaweedFS `4.59` (`sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef`);
   - PostgreSQL `19` + pgvector `1.0` (`sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837`).
 
-The ephemeral XTDB spike containers use the same pinned XTDB image and these fixture configs:
+The original ephemeral XTDB spike containers used the same pinned XTDB image and these historical fixture configs (equivalent embedded payloads now live in `crates/xfeat-test-support/tests/fixtures/`):
 
 - `crates/xfeat-xtdb/tests/fixtures/xtdb-kafka.yaml` — in-memory primary, Kafka/S3 `remotes`, `indexer.rowsPerBlock: 2`, `flushDuration: PT1S`, node-level `diskCache`;
 - `crates/xfeat-xtdb/tests/fixtures/xtdb-local.yaml` — `log: !Local` and `storage: !Local` (single-node profile shape);
@@ -34,28 +34,18 @@ The ephemeral XTDB spike containers use the same pinned XTDB image and these fix
 
 ## Reproduction
 
-From the repository root (requires Docker/Compose; starts the dev stack, runs the tests, and removes the ephemeral containers plus `xtdb-spike-*` topics and the `spike/` S3 prefix):
+From the repository root (requires Docker; the integration tests start their own isolated container stacks and remove their containers, networks, volumes and test prefixes on completion):
 
 ```bash
-mise run spike:xf2:test
+mise run test:integration -- -p xfeat-xtdb
 mise run check
 ```
 
-`mise run spike:xf2:test` executes:
-
-```bash
-cargo test -p xfeat-xtdb --lib
-XFEAT_XTDB_SPIKE_KAFKA_PORT=5436 \
-XFEAT_XTDB_SPIKE_LOCAL_PORT=5435 \
-XFEAT_XTDB_SPIKE_AUTHZ_PORT=5434 \
-XFEAT_XTDB_SPIKE_POISON_PORT=5438 \
-XFEAT_XTDB_SPIKE_FILER_URL=http://127.0.0.1:8888 \
-  cargo test -p xfeat-xtdb --test spike --test spike_concurrency -- --ignored --test-threads=1 --nocapture
-```
-
-XF-3 extended the shared `spike:xf2:test` task with the `spike_concurrency` test target; the key output excerpts are below and the check is reproducible with `mise run spike:xf2:test`. `mise run dev:down` stops the dev stack after the spike.
+The migrated XF-2/XF-3/XF-4 scenarios run through the `databases`, `concurrency` and `dag_cas` integration targets in default parallel mode without `fnox`, environment exports or a dev stack. XF-3 extended the shared integration target with the concurrent scenarios; the key output excerpts below are original spike output, and current reproduction uses `mise run test:integration -- -p xfeat-xtdb`.
 
 ## Evidence
+
+The excerpts and counts below are historical output from the original XF-2 spike run, preserved verbatim; they are not a rerun of the migrated integration tests.
 
 ### Automated suite (clean run)
 

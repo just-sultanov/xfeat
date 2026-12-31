@@ -21,3 +21,4 @@ uuid.workspace = true
 [dev-dependencies]
 sqlx.workspace = true
 xfeat-pg.workspace = true
+xfeat-test-support.workspace = true
