@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+#MISE description="Verify system test task discovery and prerequisite helpers"
+#MISE tags=["test"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
+
+. mise-tasks/test/system/_lib.sh
+
+contains_line() {
+  local needle="$1"
+  local haystack="$2"
+  local line
+  while IFS= read -r line; do
+    if [ "$line" = "$needle" ]; then
+      return 0
+    fi
+  done <<< "$haystack"
+  return 1
+}
+
+expect_failure_contains() {
+  local label="$1"
+  local expected="$2"
+  shift 2
+  local output
+  local status
+  set +e
+  output="$("$@" 2>&1)"
+  status=$?
+  set -e
+  if [ "$status" -eq 0 ]; then
+    xfeat_system_error "smoke: $label must fail but exited 0"
+    exit 1
+  fi
+  case "$output" in
+    *"$expected"*) ;;
+    *)
+      xfeat_system_error "smoke: $label failed without expected message '$expected': $output"
+      exit 1
+      ;;
+  esac
+}
+
+validate_lowercase_hex() {
+  local label="$1"
+  local value="$2"
+  local expected_length="$3"
+  if [ "${#value}" -ne "$expected_length" ]; then
+    xfeat_system_error "smoke: $label must be $expected_length lowercase hex characters, found ${#value}"
+    exit 1
+  fi
+  case "$value" in
+    *[!0-9a-f]*)
+      xfeat_system_error "smoke: $label must contain only lowercase hex characters (found ${#value} characters)"
+      exit 1
+      ;;
+  esac
+}
+
+task_names="$(mise tasks --no-global --name-only)"
+for expected_task in test:system test:system:smoke; do
+  if ! contains_line "$expected_task" "$task_names"; then
+    xfeat_system_error "smoke: expected mise task to be discoverable: $expected_task"
+    exit 1
+  fi
+done
+
+expect_failure_contains \
+  "missing command check" \
+  "missing required command: xfeat-smoke-missing-command" \
+  xfeat_system_require_command xfeat-smoke-missing-command
+expect_failure_contains \
+  "unsupported operating system check" \
+  "unsupported operating system: required XfeatOS" \
+  xfeat_system_require_os XfeatOS none
+current_os="$(uname -s)"
+expect_failure_contains \
+  "unsupported architecture check" \
+  "unsupported architecture: required xfeat-invalid-architecture" \
+  xfeat_system_require_os "$current_os" xfeat-invalid-architecture
+expect_failure_contains \
+  "unknown image key check" \
+  "unknown image key: missing-key" \
+  xfeat_system_image missing-key
+
+stub_dir=""
+cleanup_stub_dir() {
+  if [ -n "$stub_dir" ] && [ -d "$stub_dir" ]; then
+    rm -rf "$stub_dir"
+    stub_dir=""
+  fi
+}
+trap cleanup_stub_dir EXIT
+stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/xfeat-system-smoke.XXXXXX")"
+mkdir -p "$stub_dir/empty" "$stub_dir/daemon-failing" "$stub_dir/compose-missing"
+printf '' > "$stub_dir/regular-file"
+
+cat > "$stub_dir/daemon-failing/docker" <<'STUB'
+#!/bin/sh
+case "$*" in
+  "compose version") exit 0 ;;
+  "info")
+    printf 'Cannot connect to the Docker daemon\n' >&2
+    exit 1
+    ;;
+  *) exit 1 ;;
+esac
+STUB
+
+cat > "$stub_dir/compose-missing/docker" <<'STUB'
+#!/bin/sh
+case "$*" in
+  "compose version") exit 1 ;;
+  "info") exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+
+chmod 0755 "$stub_dir/daemon-failing/docker" "$stub_dir/compose-missing/docker"
+
+require_docker_missing_cli() {
+  (
+    export PATH="$stub_dir/empty"
+    xfeat_system_require_docker
+  )
+}
+
+require_docker_daemon_failure() {
+  (
+    export PATH="$stub_dir/daemon-failing:$PATH"
+    xfeat_system_require_docker
+  )
+}
+
+require_docker_compose_missing() {
+  (
+    export PATH="$stub_dir/compose-missing:$PATH"
+    xfeat_system_require_docker_compose
+  )
+}
+
+expect_failure_contains \
+  "missing docker CLI check" \
+  "missing required command: docker" \
+  require_docker_missing_cli
+expect_failure_contains \
+  "docker daemon unavailable check" \
+  "docker daemon is not available" \
+  require_docker_daemon_failure
+expect_failure_contains \
+  "missing docker compose plugin check" \
+  "docker compose plugin is not available" \
+  require_docker_compose_missing
+expect_failure_contains \
+  "missing device check" \
+  "missing required device" \
+  xfeat_system_require_device "$stub_dir/missing-device"
+expect_failure_contains \
+  "regular file device check" \
+  "not a device" \
+  xfeat_system_require_device "$stub_dir/regular-file"
+xfeat_system_require_device /dev/null
+cleanup_stub_dir
+
+first_token="$(xfeat_system_token)"
+second_token="$(xfeat_system_token)"
+validate_lowercase_hex "token" "$first_token" 16
+validate_lowercase_hex "token" "$second_token" 16
+if [ "$first_token" = "$second_token" ]; then
+  xfeat_system_error "smoke: two generated tokens must differ"
+  exit 1
+fi
+
+first_secret="$(xfeat_system_secret)"
+second_secret="$(xfeat_system_secret)"
+validate_lowercase_hex "secret" "$first_secret" 48
+validate_lowercase_hex "secret" "$second_secret" 48
+if [ "$first_secret" = "$second_secret" ]; then
+  xfeat_system_error "smoke: two generated secrets must differ"
+  exit 1
+fi
+
+for image_key in postgres xtdb seaweedfs kafka; do
+  if ! xfeat_system_image "$image_key" >/dev/null; then
+    xfeat_system_error "smoke: xfeat_system_image must resolve image key: $image_key"
+    exit 1
+  fi
+done
+
+printf '%s\n' 'test:system:smoke: ok'
