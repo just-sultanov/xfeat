@@ -113,7 +113,7 @@ jobs:
       matrix:
         # Verified integration suites on hosted ubuntu-latest (Docker Engine + Compose preinstalled;
         # xfeat-secrets and xfeat-git are Docker-free host suites).
-        # Excluded for now: test:system:sandbox-linux, spike:xf7:test, spike:xf8:test, spike:xf9:test,
+        # Excluded for now: test:system:sandbox-linux, test:system:git-sandbox, spike:xf8:test, spike:xf9:test,
         # spike:xf10:test and spike:xf13:test (KVM/gVisor/macOS microVM, heavy or unverified;
         # see deploy/ci/README.md and ADR-0021).
         task:

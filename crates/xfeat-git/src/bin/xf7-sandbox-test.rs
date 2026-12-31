@@ -136,7 +136,6 @@ fn run() -> TestResult {
         }
         let status = Command::new(binary)
             .args(["--test-threads=1", "--nocapture"])
-            .env("XFEAT_XF7_GATEWAY_HOOK", "/xf7-git-gateway-hook")
             .env(
                 "PATH",
                 env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),

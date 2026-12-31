@@ -1,3 +1,5 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -14,18 +16,61 @@ use xfeat_secrets::{
     BotSigningKey, ChangeSetState, CommitIdentity, PeerIdentity, SigningBinding, SigningPolicy,
     SshSigningProxy, TransportPeer,
 };
+use xfeat_system_tests::lab_container_log_capture_allowed;
 
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
 const EXPECTED_BRANCH: &str = "refs/heads/agent/task-xf7/run-xf7/1/repository";
+const UNIX_SOCKET_PATH_MAX_BYTES: usize = 107;
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
 }
 
-fn env_required(name: &str) -> Result<String, TestError> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
+fn ensure_unix_socket_path_fits(path: &Path) -> TestResult {
+    let length = path.as_os_str().as_encoded_bytes().len();
+    if length > UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err(test_error(format!(
+            "Unix socket path is too long for sockaddr_un ({length} > {UNIX_SOCKET_PATH_MAX_BYTES} bytes): {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn work_relative_path(work: &Path, path: &Path) -> Result<PathBuf, TestError> {
+    let relative = path.strip_prefix(work).map_err(|_| {
+        test_error(format!(
+            "socket path {} is not under work directory {}",
+            path.display(),
+            work.display()
+        ))
+    })?;
+    ensure_unix_socket_path_fits(relative)?;
+    Ok(relative.to_path_buf())
+}
+
+struct WorkDirectory {
+    path: PathBuf,
+}
+
+impl WorkDirectory {
+    fn create(parent: &Path, prefix: &str, suffix: u128) -> Result<Self, TestError> {
+        let path = parent.join(format!("{prefix}-{suffix}"));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WorkDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
 }
 
 fn output_text(output: &Output) -> String {
@@ -75,6 +120,7 @@ fn start_signing_server(
     socket_path: &Path,
     peer_identity: PeerIdentity,
 ) -> Result<ProxyOutcomes, TestError> {
+    ensure_unix_socket_path_fits(socket_path)?;
     let listener = UnixListener::bind(socket_path)?;
     listener.set_nonblocking(true)?;
     let trusted = CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?;
@@ -151,11 +197,18 @@ fn unique_suffix() -> Result<u128, TestError> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())
 }
 
+fn dynamic_vsock_port(suffix: u128) -> Result<u32, TestError> {
+    let offset = u32::try_from(suffix % 30_000)
+        .map_err(|err| test_error(format!("invalid vsock port offset: {err}")))?;
+    Ok(20_000 + offset)
+}
+
 fn gvisor_config(
     rootfs: &Path,
     host_directory: &Path,
     uid: u32,
     gid: u32,
+    hostname: &str,
 ) -> Result<String, TestError> {
     let rootfs = rootfs
         .to_str()
@@ -175,8 +228,7 @@ fn gvisor_config(
       "HOME=/tmp",
       "TMPDIR=/tmp",
       "XFEAT_TARGET_REFERENCE={EXPECTED_BRANCH}",
-      "XFEAT_SSH_PROXY_SOCKET=/run/xf7-host/ssh.sock",
-      "XFEAT_XF7_GATEWAY_HOOK=/xf7-git-gateway-hook"
+      "XFEAT_SSH_PROXY_SOCKET=/run/xf7-host/ssh.sock"
     ],
     "cwd": "/workspace",
     "capabilities": {{
@@ -189,7 +241,7 @@ fn gvisor_config(
     "terminal": false
   }},
   "root": {{ "path": "{rootfs}", "readonly": true }},
-  "hostname": "runsc-xf7",
+  "hostname": "{hostname}",
   "mounts": [
     {{ "destination": "/proc", "type": "proc", "source": "proc" }},
     {{ "destination": "/workspace", "type": "tmpfs", "source": "tmpfs", "options": ["rw", "nosuid", "nodev", "size=128m"] }},
@@ -218,43 +270,57 @@ fn gvisor_config(
 }
 
 fn work_root() -> Result<PathBuf, TestError> {
-    let root = std::env::var("XFEAT_XF7_WORK_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("target/xf7-spike"));
-    fs::create_dir_all(&root)?;
-    if root.is_relative() {
-        Ok(std::env::current_dir()?.join(&root))
-    } else {
-        Ok(root)
-    }
+    Ok(std::env::current_dir()?)
 }
 
 #[test]
-#[ignore = "run via mise run spike:xf7:test"]
 fn gvisor_sandbox_runs_git_signing_and_cargo_tests() -> TestResult {
-    let runsc = PathBuf::from(env_required("XFEAT_XF7_GVISOR_BIN")?);
-    let rootfs = fs::canonicalize(env_required("XFEAT_XF7_ROOTFS")?)?;
-    let root = work_root()?.join(format!("gvisor-{}", unique_suffix()?));
-    fs::create_dir_all(&root)?;
+    let work = work_root()?;
+    let runsc_path = work.join("gvisor").join("runsc");
+    if !runsc_path.is_file() {
+        return Err(test_error(format!(
+            "runsc binary does not exist: {}; run mise run test:system:git-sandbox",
+            runsc_path.display()
+        )));
+    }
+    let rootfs_path = work.join("rootfs");
+    if !rootfs_path.is_dir() {
+        return Err(test_error(format!(
+            "gVisor rootfs does not exist: {}; run mise run test:system:git-sandbox",
+            rootfs_path.display()
+        )));
+    }
+    let rootfs = fs::canonicalize(rootfs_path)?;
+    let suffix = unique_suffix()?;
+    let root_directory = WorkDirectory::create(&work, "gvisor", suffix)?;
+    let root = root_directory.path();
     let host_directory = root.join("host");
     fs::create_dir_all(&host_directory)?;
     let (uid, gid) = current_uid_gid()?;
 
+    let signing_socket = work_relative_path(&work, &host_directory.join("ssh.sock"))?;
     let server = start_signing_server(
-        &host_directory.join("ssh.sock"),
-        PeerIdentity::IsolatedGatewayToken("xf7-gvisor".to_string()),
+        &signing_socket,
+        PeerIdentity::IsolatedGatewayToken(format!("git-sandbox-gvisor-{suffix}")),
     )?;
 
     let bundle = root.join("bundle");
     fs::create_dir_all(&bundle)?;
     fs::write(
         bundle.join("config.json"),
-        gvisor_config(&rootfs, &host_directory, uid, gid)?,
+        gvisor_config(
+            &rootfs,
+            &host_directory,
+            uid,
+            gid,
+            &format!("git-sandbox-runsc-{suffix}"),
+        )?,
     )?;
     let state = bundle.join("state");
     fs::create_dir_all(&state)?;
+    let container_id = format!("git-sandbox-gvisor-{suffix}");
 
-    let output = Command::new(&runsc)
+    let output = Command::new(&runsc_path)
         .arg(format!("--root={}", state.display()))
         .arg("--ignore-cgroups")
         .arg("--network=none")
@@ -262,7 +328,7 @@ fn gvisor_sandbox_runs_git_signing_and_cargo_tests() -> TestResult {
         .arg("run")
         .arg("-bundle")
         .arg(&bundle)
-        .arg("xf7-gvisor")
+        .arg(&container_id)
         .output()?;
     if !output.status.success() {
         return Err(test_error(format!(
@@ -308,8 +374,19 @@ fn gvisor_sandbox_runs_git_signing_and_cargo_tests() -> TestResult {
         "xf7: gvisor_signing_outcomes={:?}",
         outcomes.iter().map(|r| r.is_ok()).collect::<Vec<_>>()
     );
-    let _ = fs::remove_dir_all(&root);
     Ok(())
+}
+
+fn require_lab_container() -> TestResult {
+    let docker_marker = Path::new("/.dockerenv").exists();
+    let container_marker = Path::new("/run/.containerenv").exists();
+    if lab_container_log_capture_allowed(docker_marker, container_marker) {
+        Ok(())
+    } else {
+        Err(test_error(
+            "Kata test requires the disposable privileged lab container started by mise run test:system:git-sandbox (missing /.dockerenv and /run/.containerenv); refusing to touch /dev/log",
+        ))
+    }
 }
 
 struct KataLab {
@@ -317,22 +394,31 @@ struct KataLab {
     stop: Arc<AtomicBool>,
     syslog: Option<thread::JoinHandle<()>>,
     work: PathBuf,
+    log_installed: bool,
 }
 
 impl KataLab {
     fn start(work: &Path) -> Result<Self, TestError> {
-        fs::create_dir_all(work)?;
+        require_lab_container()?;
+        let mut lab = Self {
+            containerd: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            syslog: None,
+            work: work.to_path_buf(),
+            log_installed: false,
+        };
+        fs::create_dir_all(&lab.work)?;
         match fs::remove_file("/dev/log") {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(Box::new(err)),
         }
         let log = UnixDatagram::bind("/dev/log")?;
+        lab.log_installed = true;
         log.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
-        let syslog_path = work.join("syslog.txt");
-        let syslog_thread = thread::spawn(move || {
+        let stop_thread = Arc::clone(&lab.stop);
+        let syslog_path = lab.work.join("syslog.txt");
+        lab.syslog = Some(thread::spawn(move || {
             let mut file = File::create(&syslog_path).ok();
             let mut buffer = [0_u8; 16_384];
             while !stop_thread.load(Ordering::Relaxed) {
@@ -349,11 +435,11 @@ impl KataLab {
                     Err(_) => thread::sleep(Duration::from_millis(10)),
                 }
             }
-        });
-        let socket = work.join("containerd.sock");
-        let root = work.join("containerd-root");
-        let state = work.join("containerd-state");
-        let log_path = work.join("containerd.log");
+        }));
+        let socket = lab.work.join("containerd.sock");
+        let root = lab.work.join("containerd-root");
+        let state = lab.work.join("containerd-state");
+        let log_path = lab.work.join("containerd.log");
         let log_file = File::create(&log_path)?;
         let log_err = log_file.try_clone()?;
         let child = Command::new("containerd")
@@ -368,12 +454,7 @@ impl KataLab {
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err))
             .spawn()?;
-        let lab = Self {
-            containerd: Some(child),
-            stop,
-            syslog: Some(syslog_thread),
-            work: work.to_path_buf(),
-        };
+        lab.containerd = Some(child);
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if socket.exists() {
@@ -402,8 +483,42 @@ impl Drop for KataLab {
         if let Some(handle) = self.syslog.take() {
             let _ = handle.join();
         }
-        let _ = fs::remove_file("/dev/log");
+        if self.log_installed {
+            let _ = fs::remove_file("/dev/log");
+            self.log_installed = false;
+        }
+        let _ = fs::remove_dir_all(&self.work);
     }
+}
+
+#[test]
+fn unix_socket_path_guard_enforces_sun_path_limit() -> TestResult {
+    let work =
+        Path::new("/home/runner/work/xfeat/xfeat/target/system-tests/git-sandbox-0123456789abcdef");
+    let absolute = work
+        .join("gvisor-1234567890123456789")
+        .join("host")
+        .join("ssh.sock");
+    if absolute.as_os_str().as_encoded_bytes().len() <= UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err(test_error(
+            "fixture absolute socket path must exceed sockaddr_un limit",
+        ));
+    }
+    let relative = work_relative_path(work, &absolute)?;
+    if relative != Path::new("gvisor-1234567890123456789/host/ssh.sock") {
+        return Err(test_error(format!(
+            "unexpected relative socket path: {}",
+            relative.display()
+        )));
+    }
+    ensure_unix_socket_path_fits(Path::new(&"a".repeat(UNIX_SOCKET_PATH_MAX_BYTES)))?;
+    let over_limit = "a".repeat(UNIX_SOCKET_PATH_MAX_BYTES + 1);
+    if ensure_unix_socket_path_fits(Path::new(&over_limit)).is_ok() {
+        return Err(test_error(
+            "overlong Unix socket path must be rejected by sockaddr_un guard",
+        ));
+    }
+    Ok(())
 }
 
 fn read_pid_cmdline(pid: &str) -> Option<Vec<String>> {
@@ -459,22 +574,38 @@ fn wait_for_guest_cid(container_id: &str, timeout: Duration) -> Result<u32, Test
 }
 
 #[test]
-#[ignore = "run via mise run spike:xf7:test"]
 fn kata_sandbox_runs_git_signing_over_vsock_and_cargo_tests() -> TestResult {
-    let rootfs = env_required("XFEAT_XF7_KATA_ROOTFS")?;
-    let bridge = env_required("XFEAT_XF7_VSOCK_BRIDGE")?;
-    if !Path::new(&rootfs).is_dir() {
-        return Err(test_error(format!("Kata rootfs does not exist: {rootfs}")));
+    require_lab_container()?;
+    let work = work_root()?;
+    let rootfs_path = work.join("rootfs");
+    if !rootfs_path.is_dir() {
+        return Err(test_error(format!(
+            "Kata rootfs does not exist: {}; run mise run test:system:git-sandbox",
+            rootfs_path.display()
+        )));
     }
-    if !Path::new(&bridge).is_file() {
-        return Err(test_error(format!("vsock bridge does not exist: {bridge}")));
+    let bridge_path = work.join("bin").join("xf7-vsock-bridge");
+    if !bridge_path.is_file() {
+        return Err(test_error(format!(
+            "vsock bridge does not exist: {}; run mise run test:system:git-sandbox",
+            bridge_path.display()
+        )));
     }
+    let rootfs = fs::canonicalize(&rootfs_path)?
+        .to_str()
+        .ok_or_else(|| test_error("non-UTF-8 rootfs"))?
+        .to_owned();
+    let bridge = fs::canonicalize(&bridge_path)?
+        .to_str()
+        .ok_or_else(|| test_error("non-UTF-8 vsock bridge path"))?
+        .to_owned();
     let suffix = unique_suffix()?;
-    let lab = KataLab::start(&std::env::temp_dir().join(format!("xf7-kata-{suffix}")))?;
-    let socket_path = lab.work.join("ssh.sock");
+    let lab = KataLab::start(&work.join(format!("kata-{suffix}")))?;
+    let socket_path = work_relative_path(&work, &lab.work.join("ssh.sock"))?;
 
-    let container_id = "xf7-kata-sandbox";
-    let port = 5007_u32;
+    let container_id = format!("git-sandbox-kata-{suffix}");
+    let namespace = format!("git-sandbox-{suffix}");
+    let port = dynamic_vsock_port(suffix)?;
     let mut command = Command::new("timeout");
     command
         .arg("120s")
@@ -482,7 +613,7 @@ fn kata_sandbox_runs_git_signing_over_vsock_and_cargo_tests() -> TestResult {
         .arg("-a")
         .arg(lab.socket())
         .arg("-n")
-        .arg("xf7")
+        .arg(&namespace)
         .args([
             "run",
             "--rm",
@@ -507,15 +638,13 @@ fn kata_sandbox_runs_git_signing_over_vsock_and_cargo_tests() -> TestResult {
             &format!("XFEAT_SSH_PROXY_VSOCK_PORT={port}"),
             "--env",
             "XFEAT_SSH_PROXY_VSOCK_CLIENT=/xf7-vsock-client",
-            "--env",
-            "XFEAT_XF7_GATEWAY_HOOK=/xf7-git-gateway-hook",
-            container_id,
+            &container_id,
             "/xf7-sandbox-test",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let child = command.spawn()?;
-    let cid = wait_for_guest_cid(container_id, Duration::from_secs(20))?;
+    let cid = wait_for_guest_cid(&container_id, Duration::from_secs(20))?;
     println!("xf7: kata_sandbox cid={cid} port={port}");
     let server = start_signing_server(&socket_path, PeerIdentity::VsockGuestCid(cid))?;
 

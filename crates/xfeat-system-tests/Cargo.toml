@@ -11,4 +11,5 @@ workspace = true
 
 [dev-dependencies]
 xfeat-sandbox.workspace = true
+xfeat-secrets.workspace = true
 xfeat-test-support.workspace = true

@@ -8857,6 +8857,7 @@ name = "xfeat-system-tests"
 version = "0.1.0"
 dependencies = [
  "xfeat-sandbox",
+ "xfeat-secrets",
  "xfeat-test-support",
 ]
 
