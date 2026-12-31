@@ -14,8 +14,8 @@ use tokio::sync::Barrier;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
-use xfeat_test_support::stacks::{SharedStack, XtdbKafkaS3Stack};
-use xfeat_test_support::xtdb::{XtdbLaunchOptions, XtdbMode};
+use xfeat_test_support::stacks::SharedStack;
+use xfeat_test_support::xtdb::{XtdbFixture, XtdbLaunchOptions};
 use xfeat_xtdb::{
     LocalConfig, SecondaryDatabaseConfig, organization_database_name, organization_local_log_path,
     organization_local_storage_path,
@@ -27,13 +27,13 @@ type TestResult = Result<(), TestError>;
 const DAG_WRITERS: usize = 20;
 const DAG_EDGES_PER_WRITER: usize = 10;
 
-static STACK: SharedStack<XtdbKafkaS3Stack> = SharedStack::new();
+static STACK: SharedStack<XtdbFixture> = SharedStack::new();
 
-// Bound extra-node JVM memory so parallel tests and concurrent runs fit the local Docker VM.
-fn bounded_extra_node_options(stack: &XtdbKafkaS3Stack, mode: XtdbMode) -> XtdbLaunchOptions {
-    stack
-        .xtdb_launch_options(mode)
-        .with_env("JDK_JAVA_OPTIONS", "-Xmx512m")
+// The DAG CAS benchmark only uses the `!Local` node; bound its JVM heap so
+// hosted 4-CPU runners do not pay for unrelated Kafka/SeaweedFS services.
+async fn start_local_xtdb() -> xfeat_test_support::TestResult<XtdbFixture> {
+    XtdbFixture::start_with(XtdbLaunchOptions::local().with_env("JDK_JAVA_OPTIONS", "-Xmx512m"))
+        .await
 }
 
 fn test_error(message: impl Into<String>) -> TestError {
@@ -478,10 +478,7 @@ async fn warm_up_dag(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_dag_versions_cas_meets_throughput_and_acyclicity() -> TestResult {
-    let stack = STACK.get_or_try_init(XtdbKafkaS3Stack::start).await?;
-    let local_node = stack
-        .start_xtdb_with(bounded_extra_node_options(&stack, XtdbMode::Local))
-        .await?;
+    let local_node = STACK.get_or_try_init(start_local_xtdb).await?;
     let endpoint = local_node.config().pgwire_endpoint;
     let admin = connect(endpoint, "xtdb").await?;
     let (organization_id, database_name, _seed_client) =
