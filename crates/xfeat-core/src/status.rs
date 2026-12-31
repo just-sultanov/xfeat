@@ -612,36 +612,71 @@ mod tests {
 
     #[test]
     fn sandbox_runtime_tier_matrix_is_complete() {
-        assert_eq!(
-            SandboxRuntime::Kata.isolation_tier(),
-            IsolationTier::Microvm
-        );
-        assert_eq!(
-            SandboxRuntime::Gvisor.isolation_tier(),
-            IsolationTier::UserspaceKernel
-        );
-        assert_eq!(
-            SandboxRuntime::Libkrun.isolation_tier(),
-            IsolationTier::Microvm
-        );
-        assert_eq!(
-            SandboxRuntime::DockerSandbox.isolation_tier(),
-            IsolationTier::Microvm
-        );
-        assert_eq!(
-            SandboxRuntime::PodmanMicrovm.isolation_tier(),
-            IsolationTier::Microvm
-        );
-        assert_eq!(
-            SandboxRuntime::WindowsWhp.isolation_tier(),
-            IsolationTier::Microvm
-        );
+        let expected = [
+            (SandboxRuntime::Kata, "kata", IsolationTier::Microvm),
+            (
+                SandboxRuntime::Gvisor,
+                "gvisor",
+                IsolationTier::UserspaceKernel,
+            ),
+            (SandboxRuntime::Libkrun, "libkrun", IsolationTier::Microvm),
+            (
+                SandboxRuntime::DockerSandbox,
+                "docker_sandbox",
+                IsolationTier::Microvm,
+            ),
+            (
+                SandboxRuntime::PodmanMicrovm,
+                "podman_microvm",
+                IsolationTier::Microvm,
+            ),
+            (
+                SandboxRuntime::WindowsWhp,
+                "windows_whp",
+                IsolationTier::Microvm,
+            ),
+        ];
+        assert_eq!(SandboxRuntime::ALL.len(), expected.len());
+        for (runtime, wire, tier) in expected {
+            assert_eq!(runtime.as_str(), wire);
+            assert_eq!(runtime.to_string(), wire);
+            assert_eq!(runtime.isolation_tier(), tier);
+            assert_eq!(SandboxRuntime::parse(wire), Ok(runtime));
+            assert!(SandboxRuntime::ALL.contains(&runtime));
+        }
         assert_eq!(IsolationTier::Microvm.rank(), 2);
         assert_eq!(IsolationTier::UserspaceKernel.rank(), 1);
         assert_eq!(
             IsolationTier::Microvm.stricter(IsolationTier::UserspaceKernel),
             IsolationTier::Microvm
         );
+        assert_eq!(
+            IsolationTier::UserspaceKernel.stricter(IsolationTier::Microvm),
+            IsolationTier::Microvm
+        );
+        assert_eq!(IsolationTier::ALL.len(), 2);
+        for unknown in [
+            "host_direct",
+            "runc",
+            "KATA",
+            "MicroVM",
+            "docker",
+            "",
+            "arbitrary",
+        ] {
+            let runtime_error = SandboxRuntime::parse(unknown);
+            assert!(runtime_error.is_err(), "runtime {unknown:?} must fail");
+            if let Err(error) = runtime_error {
+                assert_eq!(error.http_status(), 422);
+                assert_eq!(error.code(), "UNKNOWN_SANDBOX_RUNTIME");
+            }
+            let tier_error = IsolationTier::parse(unknown);
+            assert!(tier_error.is_err(), "tier {unknown:?} must fail");
+            if let Err(error) = tier_error {
+                assert_eq!(error.http_status(), 422);
+                assert_eq!(error.code(), "UNKNOWN_ISOLATION_TIER");
+            }
+        }
     }
 
     #[test]

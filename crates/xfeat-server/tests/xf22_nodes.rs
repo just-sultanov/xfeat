@@ -887,6 +887,155 @@ async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
     assert!(references.iter().all(|(_, state)| state == "pinned"));
     assert!(references.iter().any(|(key, _)| key == &first_prompt_key));
 
+    // PrepareRunContext uses the canonical xfeat-core policy hash and uploaded
+    // canonical policy bytes: reordered stored JSON yields the same hash, the
+    // policy blob key is pinned and the manifest hash is 64 lowercase hex.
+    let noncanonical_policy = r#"{ "resources": { "timeout_sec": 77 }, "version": 1 }"#;
+    xtdb.batch_execute(&format!(
+        "UPDATE projects SET sandbox_policy = {} WHERE _id = UUID '{}';",
+        sql_literal(noncanonical_policy),
+        work_b.project_id
+    ))
+    .await?;
+    let canonical_run = seed_run(
+        &superuser,
+        &xtdb,
+        organization_id,
+        owner_member_id,
+        &work_b,
+        kata_node.node_id,
+        "shared_organization",
+        "userspace_kernel",
+        false,
+        &[],
+    )
+    .await?;
+    let canonical_claim = kata_client
+        .claim_run(ClaimRunRequest {})
+        .await
+        .map_err(|status| test_error(format!("canonical ClaimRun failed: {status}")))?
+        .into_inner()
+        .run
+        .ok_or_else(|| test_error("kata node did not claim canonical policy run"))?;
+    assert_eq!(canonical_claim.run_id, canonical_run.to_string());
+    let canonical_prepared = kata_client
+        .prepare_run_context(PrepareRunContextRequest {
+            run_id: canonical_run.to_string(),
+            fencing_token: canonical_claim.fencing_token,
+        })
+        .await
+        .map_err(|status| test_error(format!("canonical PrepareRunContext failed: {status}")))?
+        .into_inner();
+    let canonical_manifest = canonical_prepared
+        .manifest
+        .ok_or_else(|| test_error("canonical PrepareRunContext missing manifest"))?;
+    let expected_policy = xfeat_core::SandboxPolicy::from_json_str(
+        r#"{"version":1,"resources":{"timeout_sec":77}}"#,
+    )?;
+    let expected_policy_sha256 = expected_policy.canonical_sha256_hex()?;
+    assert_eq!(expected_policy_sha256.len(), 64);
+    assert!(
+        expected_policy_sha256
+            .chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character))
+    );
+    assert_eq!(
+        canonical_manifest.sandbox_policy_sha256, expected_policy_sha256,
+        "manifest hash must be the canonical xfeat-core policy hash"
+    );
+    assert!(
+        canonical_manifest
+            .effective_sandbox_policy_s3_key
+            .ends_with(&format!(
+                "/manifests/{canonical_run}/effective_sandbox_policy.json"
+            )),
+        "unexpected policy key {}",
+        canonical_manifest.effective_sandbox_policy_s3_key
+    );
+    let canonical_retry = kata_client
+        .prepare_run_context(PrepareRunContextRequest {
+            run_id: canonical_run.to_string(),
+            fencing_token: canonical_claim.fencing_token,
+        })
+        .await
+        .map_err(|status| test_error(format!("canonical retry failed: {status}")))?
+        .into_inner()
+        .manifest
+        .ok_or_else(|| test_error("canonical retry missing manifest"))?;
+    assert_eq!(
+        canonical_retry.sandbox_policy_sha256,
+        expected_policy_sha256
+    );
+    assert_eq!(
+        canonical_retry.effective_sandbox_policy_s3_key,
+        canonical_manifest.effective_sandbox_policy_s3_key
+    );
+    let canonical_references: Vec<(String, String)> = sqlx::query_as(
+        "SELECT s3_key, state FROM s3_blob_references \
+         WHERE organization_id = $1 AND entity_type = 'context_manifest' AND entity_id = $2",
+    )
+    .bind(organization_id)
+    .bind(canonical_run)
+    .fetch_all(&superuser)
+    .await?;
+    assert_eq!(canonical_references.len(), 3);
+    assert!(
+        canonical_references
+            .iter()
+            .all(|(_, state)| state == "pinned")
+    );
+    assert!(
+        canonical_references
+            .iter()
+            .any(|(key, _)| key == &canonical_manifest.effective_sandbox_policy_s3_key)
+    );
+
+    // A malformed stored policy layer returns an explicit error instead of
+    // silently falling back to SandboxPolicy::default().
+    let invalid_policy_run = seed_run(
+        &superuser,
+        &xtdb,
+        organization_id,
+        owner_member_id,
+        &work_b,
+        kata_node.node_id,
+        "shared_organization",
+        "userspace_kernel",
+        false,
+        &[],
+    )
+    .await?;
+    let invalid_policy_claim = kata_client
+        .claim_run(ClaimRunRequest {})
+        .await
+        .map_err(|status| test_error(format!("invalid-policy ClaimRun failed: {status}")))?
+        .into_inner()
+        .run
+        .ok_or_else(|| test_error("kata node did not claim invalid-policy run"))?;
+    assert_eq!(invalid_policy_claim.run_id, invalid_policy_run.to_string());
+    xtdb.batch_execute(&format!(
+        "UPDATE projects SET sandbox_policy = {} WHERE _id = UUID '{}';",
+        sql_literal(r#"{"isolation":{"required_isolation_tier":"host_direct"}}"#),
+        work_b.project_id
+    ))
+    .await?;
+    let invalid_policy_error = kata_client
+        .prepare_run_context(PrepareRunContextRequest {
+            run_id: invalid_policy_run.to_string(),
+            fencing_token: invalid_policy_claim.fencing_token,
+        })
+        .await
+        .err()
+        .ok_or_else(|| test_error("invalid stored policy was silently accepted"))?;
+    assert_eq!(invalid_policy_error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        invalid_policy_error
+            .message()
+            .contains("invalid stored project sandbox_policy"),
+        "unexpected invalid policy error: {}",
+        invalid_policy_error.message()
+    );
+
     // Zombie worker: bump authoritative XTDB token while leave lease active.
     xtdb.batch_execute(&format!(
         "UPDATE runs SET fencing_token = 2::BIGINT WHERE _id = UUID '{kata_run}';"

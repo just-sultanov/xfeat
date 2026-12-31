@@ -356,8 +356,8 @@ pub(super) fn parse_bool_text(text: &str, field: &str) -> Result<bool, AuthError
 }
 
 pub(super) fn parse_json_text(text: &str, field: &str) -> Result<Value, AuthError> {
-    serde_json::from_str(text)
-        .map_err(|error| AuthError::internal(format!("invalid {field} JSON: {error}")))
+    xfeat_core::parse_strict_json_value(text)
+        .map_err(|error| AuthError::internal(format!("invalid {field} JSON: {}", error.message())))
 }
 
 pub(super) fn parse_json_or_null(text: Option<String>, field: &str) -> Result<Value, AuthError> {
@@ -367,21 +367,31 @@ pub(super) fn parse_json_or_null(text: Option<String>, field: &str) -> Result<Va
     }
 }
 
+/// Parses and structurally validates a policy layer; effective cross-field
+/// checks run after floor merging the final effective policy.
 pub(super) fn parse_sandbox_policy(
     value: &Value,
     field: &str,
 ) -> Result<xfeat_core::SandboxPolicy, AuthError> {
-    serde_json::from_value(value.clone()).map_err(|error| {
-        AuthError::validation(format!("{field} is not a valid SandboxPolicy: {error}"))
+    xfeat_core::SandboxPolicy::from_json_value_structure(value.clone()).map_err(|error| {
+        AuthError::validation(format!(
+            "{field} is not a valid SandboxPolicy: {}",
+            error.message()
+        ))
     })
 }
 
 pub(super) fn organization_sandbox_policy(
     policy: &Value,
 ) -> Result<xfeat_core::SandboxPolicy, AuthError> {
+    if !policy.is_object() {
+        return Err(AuthError::internal(
+            "stored organizations.policy must be a JSON object",
+        ));
+    }
     match policy.get("sandbox_policy") {
+        None | Some(Value::Null) => Ok(xfeat_core::SandboxPolicy::default()),
         Some(value) => parse_sandbox_policy(value, "organizations.policy.sandbox_policy"),
-        None => Ok(xfeat_core::SandboxPolicy::default()),
     }
 }
 
@@ -562,11 +572,12 @@ pub(super) async fn begin_bootstrap_idempotency_for_tx(
 mod tests {
     use axum::http::{StatusCode, header};
     use axum::response::Response;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use xfeat_proto::{IDEMPOTENCY_REPLAYED_HEADER, X_TX_ID_HEADER};
 
     use super::{
-        idempotency_key_mismatch_error, replayed_idempotency_response, stored_idempotency_body,
+        idempotency_key_mismatch_error, organization_sandbox_policy, parse_sandbox_policy,
+        replayed_idempotency_response, stored_idempotency_body,
     };
 
     async fn body_bytes(response: Response) -> Vec<u8> {
@@ -618,5 +629,92 @@ mod tests {
             "Idempotency-Key was reused with a different request body"
         );
         assert_eq!(error.reason(), None);
+    }
+    #[test]
+    fn parse_sandbox_policy_applies_strict_and_cross_field_validation() {
+        for invalid in [
+            json!({"resources": {"cpu_cores": 0}}),
+            json!({"network": {"secret_proxy_bindings": [{
+                "mode": "base_url_rewrite",
+                "local_upstream_env": "API_URL",
+                "secret_id": "0193f1a0-7000-7000-8000-000000000002",
+                "upstream_url": "https://api.example.com/v1",
+                "inject_header": "x-api-key"
+            }]}}),
+            json!({"filesystem": {"read_only_mounts": ["/data,ro"]}}),
+            json!({"network": {"egress_allowlist": ["api.example.com"]}}),
+        ] {
+            let parsed = parse_sandbox_policy(&invalid, "sandbox_policy");
+            assert!(
+                parsed.is_err(),
+                "invalid policy must be rejected: {invalid}"
+            );
+            if let Err(error) = parsed {
+                assert_eq!(error.status(), 422);
+                assert_eq!(error.code(), "VALIDATION_FAILED");
+            }
+        }
+        let Ok(valid) = parse_sandbox_policy(&json!({}), "sandbox_policy") else {
+            panic!("empty object must be a valid default policy");
+        };
+        assert_eq!(valid, xfeat_core::SandboxPolicy::default());
+    }
+    #[test]
+    fn policy_layers_parse_structurally_and_validate_after_effective_merge() {
+        let binding = json!({"network": {"secret_proxy_bindings": [{
+            "mode": "ephemeral_ca_mitm",
+            "local_upstream_env": "HTTPS_PROXY",
+            "secret_id": "0193f1a0-7000-7000-8000-000000000002",
+            "upstream_url": "https://api.anthropic.com:443",
+            "inject_header": "x-api-key"
+        }]}});
+        let ca = json!({"filesystem": {
+            "rootfs_read_only": true,
+            "read_only_mounts": ["/run/xfeat/ca-bundle.pem"]
+        }});
+        let binding_policy = match parse_sandbox_policy(&binding, "binding") {
+            Ok(policy) => policy,
+            Err(error) => panic!("binding layer must parse structurally: {}", error.message()),
+        };
+        let ca_policy = match parse_sandbox_policy(&ca, "ca") {
+            Ok(policy) => policy,
+            Err(error) => panic!("CA layer must parse structurally: {}", error.message()),
+        };
+        assert!(
+            xfeat_core::SandboxPolicy::merge_floor_layers(&[
+                binding_policy.clone(),
+                ca_policy.clone()
+            ])
+            .is_ok()
+        );
+        assert!(
+            xfeat_core::SandboxPolicy::merge_floor_layers(&[ca_policy, binding_policy.clone()])
+                .is_ok()
+        );
+        let invalid_effective = xfeat_core::SandboxPolicy::merge_floor_layers(&[
+            binding_policy,
+            xfeat_core::SandboxPolicy::default(),
+        ]);
+        assert!(invalid_effective.is_err());
+    }
+
+    #[test]
+    fn organization_policy_wrapper_must_be_an_object_and_accepts_null_policy() {
+        for invalid in [json!([]), json!("string"), json!(42), json!(null)] {
+            let error = match organization_sandbox_policy(&invalid) {
+                Ok(_) => panic!("non-object organizations.policy must be rejected: {invalid}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.status(), 500);
+            assert_eq!(error.code(), "INTERNAL_ERROR");
+            assert!(error.reason().is_some());
+        }
+        for policy in [json!({}), json!({"sandbox_policy": null})] {
+            let parsed = match organization_sandbox_policy(&policy) {
+                Ok(policy) => policy,
+                Err(error) => panic!("policy wrapper {policy} must parse: {}", error.message()),
+            };
+            assert_eq!(parsed, xfeat_core::SandboxPolicy::default());
+        }
     }
 }

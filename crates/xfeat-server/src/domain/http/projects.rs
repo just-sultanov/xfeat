@@ -137,10 +137,12 @@ fn resolve_effective_floor(
     organization_policy: &SandboxPolicy,
     project_policy: &SandboxPolicy,
 ) -> Result<SandboxPolicy, AuthError> {
-    let base = floor
-        .merge_floor(organization_policy)
-        .map_err(map_app_error)?;
-    base.merge_floor(project_policy).map_err(map_app_error)
+    SandboxPolicy::merge_floor_layers(&[
+        floor.clone(),
+        organization_policy.clone(),
+        project_policy.clone(),
+    ])
+    .map_err(map_app_error)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1484,7 +1486,7 @@ mod tests {
             }),
             network: Some(NetworkPolicy {
                 default: Some(NetworkDefault::Deny),
-                egress_allowlist: Some(vec!["api.example.com".to_string()]),
+                egress_allowlist: Some(vec!["api.example.com:443".to_string()]),
                 secret_proxy_bindings: None,
             }),
             resources: Some(ResourcesPolicy {
@@ -1519,7 +1521,7 @@ mod tests {
             filesystem: None,
             network: Some(NetworkPolicy {
                 default: Some(NetworkDefault::Deny),
-                egress_allowlist: Some(vec!["api.example.com".to_string()]),
+                egress_allowlist: Some(vec!["api.example.com:443".to_string()]),
                 secret_proxy_bindings: None,
             }),
             resources: Some(ResourcesPolicy {
@@ -1585,5 +1587,42 @@ mod tests {
             "SANDBOX_POLICY_WEAKENING",
             "child policy weakens parent restriction: require_attested_sandbox",
         );
+    }
+    #[test]
+    fn resolve_effective_floor_validates_cross_field_rules_after_merge_in_both_orders() {
+        let binding = json!({"network": {"secret_proxy_bindings": [{
+            "mode": "ephemeral_ca_mitm",
+            "local_upstream_env": "HTTPS_PROXY",
+            "secret_id": "0193f1a0-7000-7000-8000-000000000002",
+            "upstream_url": "https://api.anthropic.com:443",
+            "inject_header": "x-api-key"
+        }]}});
+        let ca = json!({"filesystem": {
+            "rootfs_read_only": true,
+            "read_only_mounts": ["/run/xfeat/ca-bundle.pem"]
+        }});
+        let binding_policy = match parse_sandbox_policy(&binding, "binding") {
+            Ok(policy) => policy,
+            Err(error) => panic!("binding layer should parse: {}", error.message()),
+        };
+        let ca_policy = match parse_sandbox_policy(&ca, "ca") {
+            Ok(policy) => policy,
+            Err(error) => panic!("CA layer should parse: {}", error.message()),
+        };
+        assert!(
+            resolve_effective_floor(&binding_policy, &ca_policy, &SandboxPolicy::default()).is_ok()
+        );
+        assert!(
+            resolve_effective_floor(&ca_policy, &binding_policy, &SandboxPolicy::default()).is_ok()
+        );
+        let Err(error) = resolve_effective_floor(
+            &SandboxPolicy::default(),
+            &SandboxPolicy::default(),
+            &binding_policy,
+        ) else {
+            panic!("invalid effective policy must be rejected");
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "INVALID_SANDBOX_POLICY");
     }
 }

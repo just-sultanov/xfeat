@@ -1,5 +1,6 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -12,7 +13,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use xfeat_sandbox::GVISOR_HOST_UDS_OPEN_FLAG;
+use xfeat_sandbox::{
+    CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, GVISOR_HOST_UDS_OPEN_FLAG, GvisorDriver, KataDriver,
+    PolicyAwareSandboxDriver, ProcessSandboxRunner, SandboxLaunchRequest, SandboxRunner,
+    execute_sandbox_plan, parse_sandbox_policy_json,
+};
 use xfeat_system_tests::lab_container_log_capture_allowed;
 
 type TestError = Box<dyn Error + Send + Sync>;
@@ -905,5 +910,479 @@ fn kata_microvm_isolated_and_parallel_vsock_listeners_reject_neighbors() -> Test
     println!(
         "xf5: kata_vsock_cross_rejected cid_a={cid_a} cid_b={cid_b} tokens=(token-a, token-b)"
     );
+    Ok(())
+}
+
+fn driver_policy_json(required_tier: &str, timeout_sec: u64) -> String {
+    format!(
+        r#"{{
+  "version": 1,
+  "isolation": {{ "required_isolation_tier": "{required_tier}" }},
+  "filesystem": {{
+    "rootfs_read_only": true,
+    "workspace_mount": {{ "path": "/workspace", "mode": "rw", "ephemeral": true }},
+    "read_only_mounts": ["{CA_BUNDLE_MOUNT_PATH}"]
+  }},
+  "network": {{
+    "default": "deny",
+    "egress_allowlist": ["api.anthropic.com:443"],
+    "secret_proxy_bindings": [{{
+      "mode": "ephemeral_ca_mitm",
+      "local_upstream_env": "HTTPS_PROXY",
+      "secret_id": "0193f1a0-7000-7000-8000-000000000002",
+      "upstream_url": "https://api.anthropic.com:443",
+      "inject_header": "x-api-key"
+    }}]
+  }},
+  "resources": {{
+    "cpu_cores": 1,
+    "memory_mb": 128,
+    "disk_mb": 64,
+    "max_snapshot_mb": 32,
+    "pids_limit": 64,
+    "timeout_sec": {timeout_sec},
+    "human_wait_timeout_sec": 3600
+  }}
+}}"#
+    )
+}
+
+fn driver_request(
+    run_id: String,
+    rootfs: &Path,
+    work_directory: PathBuf,
+    command: Vec<String>,
+    uid: u32,
+    gid: u32,
+    ca_bundle_source: PathBuf,
+) -> SandboxLaunchRequest {
+    SandboxLaunchRequest {
+        run_id,
+        fencing_token: "1".to_string(),
+        rootfs: rootfs.to_path_buf(),
+        work_directory,
+        command,
+        uid,
+        gid,
+        ca_bundle_source: Some(ca_bundle_source),
+        read_only_mount_sources: BTreeMap::new(),
+        host_gateway_directory: None,
+    }
+}
+
+fn prepare_kata_work_directory(path: &Path) -> TestResult {
+    fs::create_dir_all(path)?;
+    fs::write(path.join("sentinel"), b"xf24-work-directory\n")?;
+    Ok(())
+}
+
+fn assert_ca_report(report: &str, label: &str) -> TestResult {
+    require_contains(report, "ca_bundle_read: OK:", label)?;
+    require_contains(report, "ca_bundle_write: BLOCKED:", label)?;
+    require_absent(report, "ca_bundle_write: WRITABLE", label)?;
+    for variable in CA_BUNDLE_ENV_VARS {
+        require_contains(
+            report,
+            &format!("ca_env {variable}={CA_BUNDLE_MOUNT_PATH}"),
+            label,
+        )?;
+    }
+    Ok(())
+}
+
+fn assert_no_process_mentioning(needle: &str, label: &str) -> TestResult {
+    let entries = fs::read_dir("/proc")?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.chars().all(|character| character.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(bytes) = fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let command_line = String::from_utf8_lossy(&bytes)
+            .split('\0')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if command_line.contains(needle) {
+            return Err(test_error(format!(
+                "{label}: leftover process pid={name} cmdline={command_line}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ctr_containers_listing(lab: &KataLab, namespace: &str) -> Result<String, TestError> {
+    let args = vec!["containers".to_string(), "ls".to_string()];
+    let output = ctr_base_command(lab, namespace, &args).output()?;
+    if !output.status.success() {
+        return Err(test_error(format!(
+            "ctr containers ls failed: {}",
+            output_text(&output)
+        )));
+    }
+    Ok(format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
+}
+
+#[test]
+fn gvisor_policy_driver_enforces_limits_ca_mount_timeout_and_cleanup() -> TestResult {
+    let work = work_root()?;
+    let runsc = work.join("gvisor").join("runsc");
+    if !runsc.is_file() {
+        return Err(test_error(format!(
+            "runsc binary does not exist: {}; run mise run test:system:sandbox-linux",
+            runsc.display()
+        )));
+    }
+    let rootfs_path = work.join("rootfs");
+    if !rootfs_path.is_dir() {
+        return Err(test_error(format!(
+            "gVisor rootfs does not exist: {}; run mise run test:system:sandbox-linux",
+            rootfs_path.display()
+        )));
+    }
+    let rootfs = fs::canonicalize(rootfs_path)?;
+    let (uid, gid) = current_uid_gid()?;
+    let suffix = unique_suffix()?;
+    let root_directory = WorkDirectory::create(&work, "xf24-gvisor", suffix)?;
+    let root = root_directory.path();
+    let ca_source = root.join("ca-bundle.pem");
+    fs::write(&ca_source, b"XF24-CA-BUNDLE\n")?;
+    let tcp_listeners = TcpHostListeners::bind_loopback(2)?;
+    let mut command = vec!["/xf5-probe".to_string()];
+    command.extend(tcp_listeners.probe_args());
+    let policy = parse_sandbox_policy_json(&driver_policy_json("userspace_kernel", 5))
+        .map_err(|error| test_error(error.to_string()))?;
+    let driver = GvisorDriver::new(&runsc);
+    let work_directory = root.join("sandbox");
+    let request = driver_request(
+        format!("xf24-gvisor-{suffix}"),
+        &rootfs,
+        work_directory.clone(),
+        command,
+        uid,
+        gid,
+        ca_source.clone(),
+    );
+    let plan = driver
+        .plan_launch(&policy, &request)
+        .map_err(|error| test_error(error.to_string()))?;
+    assert_eq!(plan.runtime, "gvisor");
+    assert_eq!(plan.isolation_tier, "userspace_kernel");
+    let output = execute_sandbox_plan(&plan, &ProcessSandboxRunner::new())
+        .map_err(|error| test_error(error.to_string()))?;
+    assert_eq!(output.exit_code, Some(0));
+    let report = output.stdout;
+    println!("xf24: gvisor_driver_report\n{report}");
+    validate_isolation_report(
+        &report,
+        "gVisor driver report",
+        "uname.release=4.19.0-gvisor",
+        "vsock socket(AF_VSOCK): FAILED:Address family not supported by protocol",
+    )?;
+    require_contains(
+        &report,
+        "meminfo: MemTotal:         131072 kB",
+        "gVisor driver report",
+    )?;
+    assert_ca_report(&report, "gVisor driver report")?;
+    tcp_listeners.assert_blocked_in_report(&report, "gVisor driver report")?;
+    tcp_listeners.assert_no_accepts()?;
+    if work_directory.exists() {
+        return Err(test_error(format!(
+            "gVisor cleanup left work directory {}",
+            work_directory.display()
+        )));
+    }
+    assert_no_process_mentioning(&plan.container_name, "gVisor normal cleanup")?;
+
+    // Timeout enforcement must terminate the sandbox and clean up.
+    let timeout_work = root.join("timeout-sandbox");
+    let timeout_policy = parse_sandbox_policy_json(&driver_policy_json("userspace_kernel", 1))
+        .map_err(|error| test_error(error.to_string()))?;
+    let timeout_request = driver_request(
+        format!("xf24-gvisor-timeout-{suffix}"),
+        &rootfs,
+        timeout_work.clone(),
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 30".to_string(),
+        ],
+        uid,
+        gid,
+        ca_source.clone(),
+    );
+    let timeout_plan = driver
+        .plan_launch(&timeout_policy, &timeout_request)
+        .map_err(|error| test_error(error.to_string()))?;
+    let started = Instant::now();
+    let timeout_error = match execute_sandbox_plan(&timeout_plan, &ProcessSandboxRunner::new()) {
+        Ok(_) => return Err(test_error("gVisor timeout policy did not terminate")),
+        Err(error) => error,
+    };
+    if timeout_error.code() != "SANDBOX_TIMEOUT" {
+        return Err(test_error(format!(
+            "expected gVisor timeout error, got {timeout_error}"
+        )));
+    }
+    if started.elapsed() > Duration::from_secs(15) {
+        return Err(test_error(format!(
+            "gVisor timeout took too long: {:?}",
+            started.elapsed()
+        )));
+    }
+    if timeout_work.exists() {
+        return Err(test_error("gVisor timeout cleanup left work directory"));
+    }
+    assert_no_process_mentioning(&timeout_plan.container_name, "gVisor timeout cleanup")?;
+
+    // Crash cleanup: kill the driver process while the sandbox runs, then
+    // run idempotent cleanup and confirm the per-run state is gone.
+    let crash_work = root.join("crash-sandbox");
+    let crash_policy = parse_sandbox_policy_json(&driver_policy_json("userspace_kernel", 60))
+        .map_err(|error| test_error(error.to_string()))?;
+    let crash_request = driver_request(
+        format!("xf24-gvisor-crash-{suffix}"),
+        &rootfs,
+        crash_work.clone(),
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 60".to_string(),
+        ],
+        uid,
+        gid,
+        ca_source,
+    );
+    let crash_plan = driver
+        .plan_launch(&crash_policy, &crash_request)
+        .map_err(|error| test_error(error.to_string()))?;
+    let runner = ProcessSandboxRunner::new();
+    let mut process = runner
+        .spawn(&crash_plan)
+        .map_err(|error| test_error(error.to_string()))?;
+    thread::sleep(Duration::from_secs(2));
+    process
+        .terminate()
+        .map_err(|error| test_error(error.to_string()))?;
+    runner
+        .cleanup(&crash_plan.cleanup)
+        .map_err(|error| test_error(error.to_string()))?;
+    runner
+        .cleanup(&crash_plan.cleanup)
+        .map_err(|error| test_error(error.to_string()))?;
+    if crash_work.exists() {
+        return Err(test_error("gVisor crash cleanup left work directory"));
+    }
+    assert_no_process_mentioning(&crash_plan.container_name, "gVisor crash cleanup")?;
+    Ok(())
+}
+
+#[test]
+fn kata_policy_driver_enforces_limits_ca_mount_timeout_and_cleanup() -> TestResult {
+    require_lab_container()?;
+    let work = work_root()?;
+    let rootfs_path = work.join("rootfs");
+    if !rootfs_path.is_dir() {
+        return Err(test_error(format!(
+            "Kata rootfs does not exist: {}; run mise run test:system:sandbox-linux",
+            rootfs_path.display()
+        )));
+    }
+    let rootfs = fs::canonicalize(&rootfs_path)?;
+    let suffix = unique_suffix()?;
+    let root_directory = WorkDirectory::create(&work, "xf24-kata", suffix)?;
+    let root = root_directory.path();
+    let ca_source = root.join("ca-bundle.pem");
+    fs::write(&ca_source, b"XF24-CA-BUNDLE\n")?;
+    let lab = KataLab::start(&work.join(format!("kata-xf24-{suffix}")))?;
+    let namespace = format!("xf24-sandbox-{suffix}");
+    let driver = KataDriver::new(lab.socket(), namespace.clone()).with_ctr_binary("/usr/bin/ctr");
+    let tcp_listeners = TcpHostListeners::bind_loopback(2)?;
+    let mut command = vec!["/xf5-probe".to_string()];
+    command.extend(tcp_listeners.probe_args());
+    let policy = parse_sandbox_policy_json(&driver_policy_json("microvm", 5))
+        .map_err(|error| test_error(error.to_string()))?;
+    let work_directory = root.join("sandbox");
+    prepare_kata_work_directory(&work_directory)?;
+    let request = driver_request(
+        format!("xf24-kata-{suffix}"),
+        &rootfs,
+        work_directory.clone(),
+        command.clone(),
+        0,
+        0,
+        ca_source.clone(),
+    );
+    let plan = driver
+        .plan_launch(&policy, &request)
+        .map_err(|error| test_error(error.to_string()))?;
+    assert_eq!(plan.runtime, "kata");
+    assert_eq!(plan.isolation_tier, "microvm");
+    let output = execute_sandbox_plan(&plan, &ProcessSandboxRunner::new())
+        .map_err(|error| test_error(error.to_string()))?;
+    assert_eq!(output.exit_code, Some(0));
+    let report = output.stdout;
+    println!("xf24: kata_driver_report\n{report}");
+    validate_isolation_report(
+        &report,
+        "Kata driver report",
+        "uname.release=6.18.62",
+        "vsock socket(AF_VSOCK): OK",
+    )?;
+    require_contains(
+        &report,
+        "cgroup /sys/fs/cgroup/memory.max: 134217728",
+        "Kata driver report",
+    )?;
+    require_contains(
+        &report,
+        "cgroup /sys/fs/cgroup/cpu.max: 100000 100000",
+        "Kata driver report",
+    )?;
+    require_contains(
+        &report,
+        "cgroup /sys/fs/cgroup/pids.max: 64",
+        "Kata driver report (PIDs limit must be propagated; `max` is a failure)",
+    )?;
+    require_contains(
+        &report,
+        "cgroup_write /sys/fs/cgroup/cpu.max: BLOCKED:",
+        "Kata driver report (cgroup mount must be read-only)",
+    )?;
+    require_contains(
+        &report,
+        "cgroup_write /sys/fs/cgroup/pids.max: BLOCKED:",
+        "Kata driver report (cgroup mount must be read-only)",
+    )?;
+    require_absent(
+        &report,
+        "cgroup_write /sys/fs/cgroup/cpu.max: WRITABLE",
+        "Kata driver report",
+    )?;
+    require_absent(
+        &report,
+        "cgroup_write /sys/fs/cgroup/pids.max: WRITABLE",
+        "Kata driver report",
+    )?;
+    assert_ca_report(&report, "Kata driver report")?;
+    tcp_listeners.assert_blocked_in_report(&report, "Kata driver report")?;
+    tcp_listeners.assert_no_accepts()?;
+    if work_directory.exists() {
+        return Err(test_error(format!(
+            "Kata cleanup left work directory {}",
+            work_directory.display()
+        )));
+    }
+    let listings = ctr_containers_listing(&lab, &namespace)?;
+    require_absent(
+        &listings,
+        &plan.container_name,
+        "ctr containers after cleanup",
+    )?;
+    assert_no_process_mentioning(&plan.container_name, "Kata normal cleanup")?;
+
+    // Timeout enforcement must kill the VM and clean up.
+    let timeout_work = root.join("timeout-sandbox");
+    prepare_kata_work_directory(&timeout_work)?;
+    let timeout_policy = parse_sandbox_policy_json(&driver_policy_json("microvm", 2))
+        .map_err(|error| test_error(error.to_string()))?;
+    let timeout_request = driver_request(
+        format!("xf24-kata-timeout-{suffix}"),
+        &rootfs,
+        timeout_work.clone(),
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 30".to_string(),
+        ],
+        0,
+        0,
+        ca_source.clone(),
+    );
+    let timeout_plan = driver
+        .plan_launch(&timeout_policy, &timeout_request)
+        .map_err(|error| test_error(error.to_string()))?;
+    let started = Instant::now();
+    let timeout_error = match execute_sandbox_plan(&timeout_plan, &ProcessSandboxRunner::new()) {
+        Ok(_) => return Err(test_error("Kata timeout policy did not terminate")),
+        Err(error) => error,
+    };
+    if timeout_error.code() != "SANDBOX_TIMEOUT" {
+        return Err(test_error(format!(
+            "expected Kata timeout error, got {timeout_error}"
+        )));
+    }
+    if started.elapsed() > Duration::from_secs(30) {
+        return Err(test_error(format!(
+            "Kata timeout took too long: {:?}",
+            started.elapsed()
+        )));
+    }
+    if timeout_work.exists() {
+        return Err(test_error("Kata timeout cleanup left work directory"));
+    }
+    let listings = ctr_containers_listing(&lab, &namespace)?;
+    require_absent(
+        &listings,
+        &timeout_plan.container_name,
+        "ctr containers after timeout cleanup",
+    )?;
+    assert_no_process_mentioning(&timeout_plan.container_name, "Kata timeout cleanup")?;
+
+    // Crash cleanup: kill the ctr client while the VM runs, then run cleanup
+    // twice (idempotency) and confirm no container or per-run directory remains.
+    let crash_work = root.join("crash-sandbox");
+    prepare_kata_work_directory(&crash_work)?;
+    let crash_policy = parse_sandbox_policy_json(&driver_policy_json("microvm", 60))
+        .map_err(|error| test_error(error.to_string()))?;
+    let crash_request = driver_request(
+        format!("xf24-kata-crash-{suffix}"),
+        &rootfs,
+        crash_work.clone(),
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 60".to_string(),
+        ],
+        0,
+        0,
+        ca_source,
+    );
+    let crash_plan = driver
+        .plan_launch(&crash_policy, &crash_request)
+        .map_err(|error| test_error(error.to_string()))?;
+    let runner = ProcessSandboxRunner::new();
+    let mut process = runner
+        .spawn(&crash_plan)
+        .map_err(|error| test_error(error.to_string()))?;
+    thread::sleep(Duration::from_secs(2));
+    process
+        .terminate()
+        .map_err(|error| test_error(error.to_string()))?;
+    runner
+        .cleanup(&crash_plan.cleanup)
+        .map_err(|error| test_error(error.to_string()))?;
+    runner
+        .cleanup(&crash_plan.cleanup)
+        .map_err(|error| test_error(error.to_string()))?;
+    if crash_work.exists() {
+        return Err(test_error("Kata crash cleanup left work directory"));
+    }
+    let listings = ctr_containers_listing(&lab, &namespace)?;
+    require_absent(
+        &listings,
+        &crash_plan.container_name,
+        "ctr containers after crash cleanup",
+    )?;
+    assert_no_process_mentioning(&crash_plan.container_name, "Kata crash cleanup")?;
     Ok(())
 }

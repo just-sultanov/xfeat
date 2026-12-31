@@ -27,7 +27,12 @@ use crate::stale_read::{STALE_READ_TIMEOUT_HTTP_STATUS, StaleReadOutcome};
 use crate::xtdb_placement::XtdbPlacementError;
 
 pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &Bytes) -> Result<T, AuthError> {
-    serde_json::from_slice(bytes.as_ref())
+    let text = std::str::from_utf8(bytes.as_ref())
+        .map_err(|error| AuthError::validation(format!("invalid JSON request body: {error}")))?;
+    let value = xfeat_core::parse_strict_json_value(text).map_err(|error| {
+        AuthError::validation(format!("invalid JSON request body: {}", error.message()))
+    })?;
+    serde_json::from_value(value)
         .map_err(|error| AuthError::validation(format!("invalid JSON request body: {error}")))
 }
 
@@ -351,6 +356,7 @@ pub(crate) async fn min_tx_id_middleware(
 mod tests {
     use super::*;
     use axum::http::{HeaderName, StatusCode};
+    use serde_json::Value;
 
     #[test]
     fn header_i64_trims_and_validates_integer_header() {
@@ -442,5 +448,28 @@ mod tests {
             Ok(rendered) => assert_eq!(rendered, "123"),
             Err(_) => panic!("watermark header should be valid ASCII"),
         }
+    }
+    #[test]
+    fn parse_json_rejects_duplicate_keys_and_trailing_content() {
+        let duplicate =
+            Bytes::from_static(br#"{"policy":{"sandbox_policy":{"version":1,"version":1}}}"#);
+        let error = match parse_json::<Value>(&duplicate) {
+            Ok(_) => panic!("duplicate keys must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "VALIDATION_FAILED");
+        assert!(
+            error.message().contains("duplicate JSON key"),
+            "unexpected duplicate-key error: {}",
+            error.message()
+        );
+        let trailing = Bytes::from_static(br#"{"a":1} trailing"#);
+        let error = match parse_json::<Value>(&trailing) {
+            Ok(_) => panic!("trailing content must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "VALIDATION_FAILED");
     }
 }

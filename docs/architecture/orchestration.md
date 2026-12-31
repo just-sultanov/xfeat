@@ -214,7 +214,7 @@ network:
       "crates.io:443",
     ] # Git servers (git.internal) are NOT added here — access to Git goes strictly through the host-side Git gateway
   secret_proxy_bindings:
-    - mode: base_url_rewrite # base_url_rewrite (single upstream_url) | ephemeral_ca_mitm (ro-mount of the CA bundle + SSL_CERT_FILE/NODE_EXTRA_CA_CERTS)
+    - mode: base_url_rewrite # base_url_rewrite (single upstream_url) | ephemeral_ca_mitm (ro-mount of /run/xfeat/ca-bundle.pem + SSL_CERT_FILE/NODE_EXTRA_CA_CERTS/REQUESTS_CA_BUNDLE; requires rootfs_read_only: true)
       local_upstream_env: "ANTHROPIC_BASE_URL"
       secret_id: "0193f1a0-7000-7000-8000-000000000002" # UUID from secrets; the host upstream_url must be included in secrets.allowed_hosts
       upstream_url: "https://api.anthropic.com:443"
@@ -231,6 +231,8 @@ approvals:
   require_human_for:
     ["git.push_protected", "shell.network_new_domain", "deploy.*"]
 ```
+
+**Parsing, validation and canonical hash:** the policy is strict JSON (`version` defaults to `1`; any other version is rejected). Unknown fields, duplicate JSON keys, unknown runtime/tier values and `host_direct`/`runc` are explicit errors at every level, never silent defaults, including the HTTP API boundary. Each `base_url_rewrite` binding must have exactly one valid `https` `upstream_url` with a host and no path, query, fragment or userinfo, and `local_upstream_env` values must be unique; `ephemeral_ca_mitm` requires `rootfs_read_only: true`, the read-only mount `/run/xfeat/ca-bundle.pem` and forwarding of `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE`. The workspace path is fixed to `/workspace`; policy paths use only normalized absolute ASCII path characters and reject reserved system paths (`/proc`, `/sys`, `/dev`, `/etc`, non-CA `/run/xfeat`), workspace/mount collisions, overlapping ancestor/descendant mounts, and any mount that would shadow `/run/xfeat/ca-bundle.pem`. Policy layers parse structurally and cross-field effective checks run after the full floor merge (weakening remains rejected per step). The floor merge preserves all parent read-only mounts and permits a child to add only that fixed CA mount; `allow_nested_docker` is a permission (`parent && child`: parent `false` + child `true` is `SANDBOX_POLICY_WEAKENING`); resource values must be positive and `max_snapshot_mb <= disk_mb`. Drivers reject an invalid policy, mount the Kata cgroup view read-only, validate host paths/sources (absolute, normalized, non-root, no symlinks, dedicated non-overlapping per-run `work_directory`) and apply the documented safe defaults when resource fields are omitted (`cpu_cores = 1`, `memory_mb = 512`, `pids_limit = 64`, `timeout_sec = 300`). Launch plans re-validate serialized OCI config, driver arguments and cleanup ownership/absence before any process spawn; cleanup fails closed on ownership/label mismatch or non-successful status unless absence is verified. The canonical policy bytes are compact JSON in the fixed field order with `version` included and arrays preserved in policy order (allowlist/binding order is semantic); `sandbox_policy_sha256` is the lowercase 64-character SHA-256 of those bytes and matches the hash of the uploaded canonical policy blob.
 
 **Runtime selection behind the `SandboxDriver` trait:**
 

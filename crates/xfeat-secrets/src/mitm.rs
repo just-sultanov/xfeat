@@ -62,12 +62,8 @@ fn apply_handshake_timeouts(stream: &TcpStream) {
     let _ = stream.set_write_timeout(Some(HANDLER_TIMEOUT));
 }
 
-/// Environment variables that point guest clients at the mounted ephemeral CA bundle.
-pub const CA_BUNDLE_ENV_VARS: &[&str] =
-    &["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"];
-
-/// Mount path inside the sandbox for the read-only ephemeral CA bundle.
-pub const CA_BUNDLE_MOUNT_PATH: &str = "/run/xfeat/ca-bundle.pem";
+/// Environment variables and mount path are single-sourced from `xfeat-core`.
+pub use xfeat_core::{CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH};
 
 /// Optional `ephemeral_ca_mitm` front-end for HTTP clients that cannot use `BASE_URL`.
 ///
@@ -131,7 +127,10 @@ mod tests {
     use rustls::{ServerConfig, ServerConnection, StreamOwned};
     use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
-    use super::{apply_handshake_timeouts, build_server_config, generate_ca, issue_leaf};
+    use super::{
+        CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, apply_handshake_timeouts, build_server_config,
+        generate_ca, issue_leaf,
+    };
     use crate::TlsClient;
 
     fn attempt_loopback_handshake(
@@ -204,5 +203,15 @@ mod tests {
             "different host must fail certificate hostname verification"
         );
         Ok(())
+    }
+    #[test]
+    fn ca_bundle_constants_are_single_sourced_from_core() {
+        assert_eq!(CA_BUNDLE_MOUNT_PATH, xfeat_core::CA_BUNDLE_MOUNT_PATH);
+        assert_eq!(CA_BUNDLE_ENV_VARS, xfeat_core::CA_BUNDLE_ENV_VARS);
+        assert_eq!(
+            CA_BUNDLE_ENV_VARS,
+            ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"]
+        );
+        assert_eq!(CA_BUNDLE_MOUNT_PATH, "/run/xfeat/ca-bundle.pem");
     }
 }

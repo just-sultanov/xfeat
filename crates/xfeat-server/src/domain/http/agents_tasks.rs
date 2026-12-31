@@ -11,7 +11,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use xfeat_core::{AgentRuntimeKind, NodeSelector, TaskStatus};
+use xfeat_core::{AgentRuntimeKind, NodeSelector, SandboxPolicy, TaskStatus};
 use xfeat_xtdb::{
     AuditEventInput, IdempotentTaskDependencyOutcome, IdempotentTaskDependencyRemovalOutcome,
     MAX_DAG_CAS_ATTEMPTS, TaskDependencyOutcome, TaskDependencyRemovalOutcome,
@@ -252,6 +252,22 @@ fn validate_agent_node_selector(
     Ok((serde_json::to_value(&selector)?, selector))
 }
 
+fn validate_agent_policy_layers(
+    floor: &SandboxPolicy,
+    organization_policy: &SandboxPolicy,
+    project_policy: Option<&SandboxPolicy>,
+    agent_policy: &SandboxPolicy,
+) -> Result<(), AuthError> {
+    let mut layers = vec![floor.clone(), organization_policy.clone()];
+    if let Some(project_policy) = project_policy {
+        layers.push(project_policy.clone());
+    }
+    layers.push(agent_policy.clone());
+    SandboxPolicy::merge_floor_layers(&layers)
+        .map(|_| ())
+        .map_err(map_app_error)
+}
+
 pub(super) async fn create_agent(
     State(service): State<IamService>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -291,21 +307,30 @@ pub(super) async fn create_agent(
     )
     .await?;
     require_can_manage_agent(&ctx, request.project_id, team_lead, organization_id)?;
-    if let Some(project_id) = request.project_id
-        && fetch_project(&client, project_id).await?.is_none()
-    {
-        return Err(AuthError::not_found("project not found"));
-    }
+    let project_policy = match request.project_id {
+        Some(project_id) => {
+            let Some(project) = fetch_project(&client, project_id).await? else {
+                return Err(AuthError::not_found("project not found"));
+            };
+            Some(parse_sandbox_policy(
+                &project.sandbox_policy,
+                "project sandbox_policy",
+            )?)
+        }
+        None => None,
+    };
     let floor = policy_floor(&summary.parent_policy_floor)?;
     let organization_policy = organization_sandbox_policy(&summary.policy)?;
     let agent_policy = match request.sandbox_policy {
         Some(value) => parse_sandbox_policy(&value, "sandbox_policy")?,
         None => xfeat_core::SandboxPolicy::default(),
     };
-    floor
-        .merge_floor(&organization_policy)
-        .and_then(|base| base.merge_floor(&agent_policy))
-        .map_err(map_app_error)?;
+    validate_agent_policy_layers(
+        &floor,
+        &organization_policy,
+        project_policy.as_ref(),
+        &agent_policy,
+    )?;
     let (node_selector, _selector) =
         validate_agent_node_selector(request.node_selector, runtime_kind)?;
     let default_repositories = request.default_repositories.unwrap_or_else(|| json!([]));
@@ -543,11 +568,18 @@ pub(super) async fn update_agent(
         Some(value) => value,
         None => current.project_id,
     };
-    if let Some(project_id) = project_id
-        && fetch_project(&client, project_id).await?.is_none()
-    {
-        return Err(AuthError::not_found("project not found"));
-    }
+    let project_policy = match project_id {
+        Some(project_id) => {
+            let Some(project) = fetch_project(&client, project_id).await? else {
+                return Err(AuthError::not_found("project not found"));
+            };
+            Some(parse_sandbox_policy(
+                &project.sandbox_policy,
+                "project sandbox_policy",
+            )?)
+        }
+        None => None,
+    };
     let runtime_text = request
         .agent_runtime_kind
         .unwrap_or_else(|| current.agent_runtime_kind.clone());
@@ -573,10 +605,12 @@ pub(super) async fn update_agent(
         Some(value) => parse_sandbox_policy(&value, "sandbox_policy")?,
         None => parse_sandbox_policy(&current.sandbox_policy, "stored sandbox_policy")?,
     };
-    floor
-        .merge_floor(&organization_policy)
-        .and_then(|base| base.merge_floor(&agent_policy))
-        .map_err(map_app_error)?;
+    validate_agent_policy_layers(
+        &floor,
+        &organization_policy,
+        project_policy.as_ref(),
+        &agent_policy,
+    )?;
     let sandbox_policy = serde_json::to_value(&agent_policy)?;
     let view = AgentView {
         id: agent_id,
@@ -1652,5 +1686,61 @@ pub(super) async fn remove_task_dependency(
             Err(AuthError::not_found("task dependency not found"))
         }
         Err(error) => Err(map_xtdb_error(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_layer_participates_in_agent_policy_weakening_checks() {
+        let floor = SandboxPolicy::default();
+        let organization_policy = SandboxPolicy::default();
+        let project_policy = match parse_sandbox_policy(
+            &json!({"network": {"egress_allowlist": ["api.anthropic.com:443"]}}),
+            "project",
+        ) {
+            Ok(policy) => policy,
+            Err(error) => panic!("project policy fixture: {}", error.message()),
+        };
+        let weak_agent = match parse_sandbox_policy(
+            &json!({"network": {"egress_allowlist": ["evil.example:443"]}}),
+            "agent",
+        ) {
+            Ok(policy) => policy,
+            Err(error) => panic!("agent policy fixture: {}", error.message()),
+        };
+        let error = match validate_agent_policy_layers(
+            &floor,
+            &organization_policy,
+            Some(&project_policy),
+            &weak_agent,
+        ) {
+            Ok(()) => panic!("project-scoped agent weakening project policy must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "SANDBOX_POLICY_WEAKENING");
+        assert!(
+            validate_agent_policy_layers(&floor, &organization_policy, None, &weak_agent).is_ok(),
+            "global agent without a project layer is allowed"
+        );
+        let strong_agent = match parse_sandbox_policy(
+            &json!({"network": {"egress_allowlist": ["api.anthropic.com:443"]}}),
+            "agent",
+        ) {
+            Ok(policy) => policy,
+            Err(error) => panic!("strong agent fixture: {}", error.message()),
+        };
+        assert!(
+            validate_agent_policy_layers(
+                &floor,
+                &organization_policy,
+                Some(&project_policy),
+                &strong_agent
+            )
+            .is_ok()
+        );
     }
 }

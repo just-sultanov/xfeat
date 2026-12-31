@@ -2631,13 +2631,31 @@ components:
           format: date-time
     SandboxPolicy:
       type: object
+      description: >-
+        Declarative policy version 1. Strict JSON parsing rejects unknown fields,
+        duplicate keys and unknown runtime/tier values (`host_direct` and `runc`
+        are not valid values). Cross-field validation is enforced by the server and
+        core beyond this generic schema: each `base_url_rewrite` binding requires
+        one valid `https` `upstream_url` without path, query, fragment or userinfo
+        with a unique `local_upstream_env`; `ephemeral_ca_mitm` requires
+        `filesystem.rootfs_read_only: true`, a read-only mount at
+        `/run/xfeat/ca-bundle.pem` and driver forwarding of `SSL_CERT_FILE`,
+        `NODE_EXTRA_CA_CERTS` and `REQUESTS_CA_BUNDLE`; the workspace path is
+        fixed to `/workspace`; read-only mounts reject reserved system paths
+        (`/proc`, `/sys`, `/dev`, `/etc`, non-CA `/run/xfeat`); `allow_nested_docker`
+        is a permission that a child policy cannot enable; resource limits must
+        be positive and `max_snapshot_mb <= disk_mb`.
       additionalProperties: false
       properties:
         version:
           type: integer
-          enum: [1]
+          minimum: 1
+          maximum: 1
+          default: 1
+          description: Only version 1 is supported; an omitted version defaults to 1.
         isolation:
           type: object
+          additionalProperties: false
           properties:
             required_isolation_tier:
               type: string
@@ -2646,24 +2664,118 @@ components:
               type: boolean
         filesystem:
           type: object
+          additionalProperties: false
+          properties:
+            rootfs_read_only:
+              type: boolean
+              enum: [true]
+            workspace_mount:
+              type: object
+              additionalProperties: false
+              required: [path, mode, ephemeral]
+              properties:
+                path:
+                  type: string
+                  enum: ["/workspace"]
+                  description: Fixed ephemeral workspace path.
+                mode:
+                  type: string
+                  enum: [rw, ro]
+                ephemeral:
+                  type: boolean
+                  enum: [true]
+            read_only_mounts:
+              type: array
+              description: >-
+                Safe normalized absolute guest paths; reserved system paths and
+                workspace collisions are rejected by policy validation.
+              items:
+                type: string
+                pattern: "^/[A-Za-z0-9._/-]*$"
+            denied_host_paths:
+              type: array
+              items:
+                type: string
+                minLength: 1
         network:
           type: object
+          additionalProperties: false
           properties:
             default:
               type: string
               enum: [deny]
             egress_allowlist:
               type: array
+              description: Allowlist entries use host:port syntax (for example api.anthropic.com:443).
               items:
                 type: string
+                pattern: "^[A-Za-z0-9._*-]+:[0-9]+$"
             secret_proxy_bindings:
               type: array
               items:
                 type: object
+                additionalProperties: false
+                required: [mode, local_upstream_env, secret_id, upstream_url, inject_header]
+                properties:
+                  mode:
+                    type: string
+                    enum: [base_url_rewrite, ephemeral_ca_mitm]
+                  local_upstream_env:
+                    type: string
+                    pattern: "^[A-Za-z_][A-Za-z0-9_]*$"
+                  secret_id:
+                    type: string
+                    format: uuid
+                  upstream_url:
+                    type: string
+                    format: uri
+                    pattern: "^https://[^/?#@]+(?::[0-9]+)?/?$"
+                    description: >-
+                      Single valid https upstream URL with optional port and no
+                      path, query, fragment or userinfo.
+                  inject_header:
+                    type: string
+                    pattern: "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
         resources:
           type: object
+          additionalProperties: false
+          properties:
+            cpu_cores:
+              type: integer
+              minimum: 1
+              maximum: 1024
+            memory_mb:
+              type: integer
+              minimum: 1
+              maximum: 16777216
+            disk_mb:
+              type: integer
+              minimum: 1
+              maximum: 16777216
+            max_snapshot_mb:
+              type: integer
+              minimum: 1
+              maximum: 16777216
+            pids_limit:
+              type: integer
+              minimum: 1
+              maximum: 4194304
+            timeout_sec:
+              type: integer
+              minimum: 1
+              maximum: 31536000
+            human_wait_timeout_sec:
+              type: integer
+              minimum: 1
+              maximum: 31536000
         approvals:
           type: object
+          additionalProperties: false
+          properties:
+            require_human_for:
+              type: array
+              items:
+                type: string
         require_attested_sandbox:
           type: boolean
     Project:
