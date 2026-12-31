@@ -111,15 +111,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Verified container-backed harnesses on hosted ubuntu-latest (Docker Engine + Compose preinstalled).
+        # Verified integration suites on hosted ubuntu-latest (Docker Engine + Compose preinstalled;
+        # xfeat-secrets and xfeat-git are Docker-free host suites).
         # Excluded for now: spike:xf5:test, spike:xf7:test, spike:xf8:test, spike:xf9:test,
         # spike:xf10:test and spike:xf13:test (KVM/gVisor/macOS microVM, heavy or unverified;
         # see deploy/ci/README.md and ADR-0021).
         task:
-          - spike:xf6:test
           - test:integration -- -p xfeat-pg
           - test:integration -- -p xfeat-xtdb
           - test:integration -- -p xfeat-store
+          - test:integration -- -p xfeat-secrets
+          - test:integration -- -p xfeat-git
           - test:integration -- -p xfeat-server
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -35,25 +35,22 @@
   - DNS is scripted and the socket dialer maps the expected pinned global `SocketAddr` (`93.184.216.34:443`, the legacy public IPv4 address of the IANA `example.com` domain, used only as a scripted DNS answer) to the local TLS server, asserting that only the pinned numeric address is dialed; no packet is sent to that third-party address;
   - the secret value is the clearly fake test fixture `sk-ant-test-fixture-only-...`, never a real key; no real Claude Code binary is installed on the host and no real API call was made;
   - `claude` was not found on the host (`which claude` returned no path), so real CLI acceptance remains a manual follow-up outside CI (roadmap Block 2).
-- Host limitation: `mise` reports `cargo:sqlx-cli@0.9.1 (missing)` and its auto-install fails on this host because `pkg-config`/OpenSSL headers are unavailable. The spike was therefore run with `mise run --skip-tools secrets:spike`; the canonical command remains `mise run secrets:spike` after `mise run setup` installs the pinned toolchain.
+- Host limitation: at spike time, `mise` reported `cargo:sqlx-cli@0.9.1 (missing)` and its auto-install failed on that host because `pkg-config`/OpenSSL headers were unavailable. The original spike was therefore run with the then-current spike task and `--skip-tools`; the canonical command for the migrated Docker-free suite is now `mise run test:integration -- -p xfeat-secrets` after `mise run setup` installs the pinned toolchain.
 
 ## Reproduction
 
-From the repository root:
+From the repository root, the migrated Docker-free integration suite runs with:
 
 ```bash
-mise run --skip-tools secrets:spike   # local host workaround; canonical: mise run secrets:spike
+mise run test:integration -- -p xfeat-secrets
 mise run check
 ```
 
-`mise run secrets:spike` runs:
+`mise run test:integration -- -p xfeat-secrets` runs the `xfeat-secrets` integration targets, including `tests/egress.rs` (six tests, no `#[ignore]`, default parallel execution). The unit tests in `src/` run with `mise run test:unit`.
 
-```bash
-cargo test -p xfeat-secrets --lib
-cargo test -p xfeat-secrets --test egress_spike -- --ignored --test-threads=1 --nocapture
-```
+The implementation lives in [`crates/xfeat-secrets`](../../crates/xfeat-secrets): `src/dns.rs` (strict `is_global` filter and IP pinning), `src/tls.rs` (rustls client with hostname/certificate validation), `src/proxy.rs` (`base_url_rewrite` Secretless Proxy), `src/mitm.rs` (optional `ephemeral_ca_mitm`), and `tests/egress.rs` (DoD integration tests).
 
-The implementation lives in [`crates/xfeat-secrets`](../../crates/xfeat-secrets): `src/dns.rs` (strict `is_global` filter and IP pinning), `src/tls.rs` (rustls client with hostname/certificate validation), `src/proxy.rs` (`base_url_rewrite` Secretless Proxy), `src/mitm.rs` (optional `ephemeral_ca_mitm`), and `tests/egress_spike.rs` (DoD integration tests).
+Historical note: the evidence excerpts and outcomes below are preserved verbatim from the original 2026-12-28 spike run on Ubuntu 22.04.5; the test assertions are unchanged, and the suite now runs as ordinary Docker-free integration tests.
 
 ## Evidence
 

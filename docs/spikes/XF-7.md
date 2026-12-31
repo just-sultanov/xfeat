@@ -24,7 +24,7 @@
 - Host: Ubuntu 22.04.5 LTS, Linux `6.8.0-163-generic` x86_64, non-root user, Docker `29.9.3`, host Git `2.34.1`, OpenSSH `8.9p1 Ubuntu-3ubuntu0.18`, containerd/ctr `2.4.2`.
 - Toolchain from `rust-toolchain.toml` / `mise.toml`: Rust `1.100.1` (used for the final `git:spike` run and static musl builds), `zig 0.17.1`; the `x86_64-unknown-linux-musl` Rust target is installed by the task if missing.
 - New crate dependencies pinned by `Cargo.lock`: `tar 0.4.46` (`filetime 0.2.30`, `xattr 1.7.0`), `tempfile 3.27.0` (tests), and in `xfeat-secrets`: `ed25519-dalek 2.2.0`, `sha2 0.10.9`.
-- Pinned sandbox artifacts verified by SHA-256 in `mise run git:spike` (same pins as `XF-5`):
+- Pinned sandbox artifacts verified by SHA-256 in `mise run git:spike` (now the guest/Kata sandbox provisioner pending `#158`; same pins as `XF-5`):
   - gVisor `release-20261228.0` (`gvisor-x86_64.tar.zstd`) — SHA-256 `aa9c5deff6f0c112ebccf9342ecf595a875e4a94fc576ae723cdec42a627834d`; `runsc version release-20261228.0`;
   - Kata Containers `4.5.0` (`kata-go-static-4.5.0-amd64.tar.zst`) — SHA-256 `f4159b24c3057f8426f4054cec3cd3721aa6b050b0ca836a3f2e3bf64f213dcf`; `kata-runtime 4.5.0` commit `9320643bebdd1a668e3924dca2763521047f418c`;
   - privileged Kata lab image `debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979`.
@@ -33,24 +33,21 @@
   - Git push tests use local bare repositories and generated commits signed by a deterministic test bot seed (`[7; 32]`), never a real key or credential;
   - the signing key is an in-memory host `BotSigningKey`; no private key is placed in the rootfs or guest environment;
   - Kata uses the privileged Docker lab with `/dev/kvm`, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr` and `--shm-size=4g`, as in `XF-5`; the host user cannot access `/dev/vhost-vsock` directly.
-- Host limitation: `mise` reports `cargo:sqlx-cli@0.9.1 (missing)` and its auto-install fails on this host without `pkg-config`/OpenSSL headers. The spike was run with `mise run --skip-tools git:spike`; the canonical command is `mise run git:spike` after `mise run setup`. For the same reason the check suite components were validated locally with `mise run --skip-tools rust:check`, `mise run --skip-tools lint`, `fnox check --all` and `fnox exec -- docker compose -f deploy/docker-compose.dev.yml config --quiet` (the outer `mise run check` also attempts the missing `sqlx-cli` install through its nested `mise run`).
+- Host limitation: at spike time, `mise` reported `cargo:sqlx-cli@0.9.1 (missing)` and its auto-install failed on that host without `pkg-config`/OpenSSL headers. The original spike was run with the then-current spike task and `--skip-tools`; the canonical setup command remains `mise run setup`. For the same reason the check suite components were validated locally with `mise run --skip-tools rust:check`, `mise run --skip-tools lint`, `fnox check --all` and `fnox exec -- docker compose -f deploy/docker-compose.dev.yml config --quiet` (the outer `mise run check` also attempts the missing `sqlx-cli` install through its nested `mise run`). The host-side suites are now migrated to Docker-free `mise run test:integration -- -p xfeat-secrets` and `mise run test:integration -- -p xfeat-git`; `mise run git:spike` remains the guest/Kata sandbox provisioner pending migration to `mise run test:system:git-sandbox` (`#158`).
 
 ## Reproduction
 
-From the repository root on Linux x86_64 with Docker, host `containerd`/`ctr`, `git`, `ssh-keygen`, `zig`, `/dev/kvm`, `/dev/vhost-vsock` and `/dev/fuse` available:
+From the repository root, the migrated host-side suites are Docker-free and need no extra environment:
 
 ```bash
-mise run --skip-tools git:spike   # local host workaround; canonical: mise run git:spike
+mise run test:integration -- -p xfeat-secrets
+mise run test:integration -- -p xfeat-git
 mise run check
 ```
 
-`mise run git:spike` runs the host-side tests, builds static musl guest binaries and test binaries, builds a minimal rootfs, then runs:
+The remaining guest/Kata sandbox provisioning task, `mise run git:spike` (`spike:xf7:test`), runs on Linux x86_64 with Docker, host `containerd`/`ctr`, `git`, `ssh-keygen`, `zig`, `/dev/kvm`, `/dev/vhost-vsock` and `/dev/fuse` available, and is pending migration to `mise run test:system:git-sandbox` (`#158`). It builds static musl guest binaries and test binaries, builds a minimal rootfs, then runs:
 
 ```bash
-cargo test -p xfeat-secrets --lib
-cargo test -p xfeat-secrets --test ssh_signing_spike -- --test-threads=1 --nocapture
-cargo test -p xfeat-git --lib
-cargo test -p xfeat-git --test gateway_spike -- --nocapture
 cargo build -p xfeat-git --target x86_64-unknown-linux-musl --bin xf7-git-gateway-hook --bin xf7-sandbox-test
 cargo build -p xfeat-secrets --target x86_64-unknown-linux-musl --bin xf7-gpg-ssh-stub
 # compile xf7-vsock-client / xf7-vsock-bridge with static zig cc
@@ -63,10 +60,10 @@ The implementation lives in:
 
 - [`crates/xfeat-git`](../../crates/xfeat-git): `materialize.rs`, `branch.rs`, `gateway.rs`, `lfs.rs`, the real `pre-receive` hook binary `xf7-git-gateway-hook`, and the guest sandbox driver `xf7-sandbox-test`;
 - [`crates/xfeat-secrets/src/ssh_signing.rs`](../../crates/xfeat-secrets/src/ssh_signing.rs) and `src/bin/xf7-gpg-ssh-stub.rs`;
-- [`crates/xfeat-git/tests/gateway_spike.rs`](../../crates/xfeat-git/tests/gateway_spike.rs), [`crates/xfeat-git/tests/sandbox_spike.rs`](../../crates/xfeat-git/tests/sandbox_spike.rs) and [`crates/xfeat-secrets/tests/ssh_signing_spike.rs`](../../crates/xfeat-secrets/tests/ssh_signing_spike.rs);
+- [`crates/xfeat-git/tests/gateway.rs`](../../crates/xfeat-git/tests/gateway.rs), [`crates/xfeat-git/tests/sandbox_spike.rs`](../../crates/xfeat-git/tests/sandbox_spike.rs) and [`crates/xfeat-secrets/tests/ssh_signing.rs`](../../crates/xfeat-secrets/tests/ssh_signing.rs);
 - [`crates/xfeat-git/guest/xf7_vsock_client.c`](../../crates/xfeat-git/guest/xf7_vsock_client.c) and `xf7_vsock_bridge.c` (static musl helpers for the Kata `vsock` transport).
 
-The key output excerpts are below; the run is reproducible with `mise run git:spike`.
+The key output excerpts are below; they are preserved verbatim as historical evidence from the original spike run. The host-side suites are reproducible with `mise run test:integration -- -p xfeat-secrets` and `mise run test:integration -- -p xfeat-git`; the guest/Kata sandbox suite remains `mise run git:spike` pending `#158`.
 
 ## Evidence
 
@@ -84,7 +81,7 @@ The filter-disabling step is defense-in-depth beyond the pinned `filter.lfs.smud
 
 ### 2. Host-side Git gateway with real `git push`
 
-`gateway_spike.rs` builds a real bare upstream, a gateway bare repository with a real `pre-receive` hook (`xf7-git-gateway-hook`), and a guest working repository, then pushes commits created/signed with the host bot key. Observed marker from the final run:
+`gateway.rs` builds a real bare upstream, a gateway bare repository with a real `pre-receive` hook (`xf7-git-gateway-hook`), and a guest working repository, then pushes commits created/signed with the host bot key. Observed marker from the final run:
 
 ```text
 xf7: gateway accepted signed fast-forward push OID=925698c463862c9b7197749c9d3613d96b2c81e9; blocked main/tags/notes/push-option/forged/wrong-parent/stale-fence/deletion/stale-lease
@@ -125,7 +122,7 @@ Unit tests in `lfs.rs` prove:
 
 ### 5. Both sandboxes: gVisor and Kata
 
-The sandbox test driver runs real Git `commit -S` through the signing stub, attempts a signed tag, and runs the compiled musl `cargo test` binaries for `xfeat-git` lib and `gateway_spike` inside each sandbox. Evidence excerpts from the final log:
+The sandbox test driver runs real Git `commit -S` through the signing stub, attempts a signed tag, and runs the compiled musl `cargo test` binaries for `xfeat-git` lib and `gateway` inside each sandbox. Evidence excerpts from the final log:
 
 **gVisor (`runsc --network=none --host-uds=open`, read-only rootfs, `--host-uds` isolated hostdir):**
 

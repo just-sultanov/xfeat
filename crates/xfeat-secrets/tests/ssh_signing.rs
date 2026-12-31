@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::net::UnixListener;
