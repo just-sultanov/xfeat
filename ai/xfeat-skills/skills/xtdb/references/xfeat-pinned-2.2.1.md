@@ -17,7 +17,7 @@ XFeat-only reference. It pins the XTDB version, source precedence, verified evid
 ## Pinned version and image
 
 - **Version:** XTDB `2.2.1` (MPL-2.0; JVM/Arrow/S3; bitemporal single source of truth for domain data and history per `docs/adr/0001-xtdb-postgres-ssot.md` and `docs/adr/0002-xtdb-isolation-modes-and-worm-audit.md`).
-- **Pinned image everywhere in `deploy/docker-compose.dev.yml` and the spikes:**
+- **Pinned image everywhere in `deploy/docker-compose.dev.yml`, the integration fixtures and the system suites:**
   `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c`
 - The image reports `Starting 2.2.1 [73ec0f0]` at startup. The `xtdb-aws` variant is used because the standalone image does not include the Kafka log module (`docs/spikes/XF-1.md`).
 - Companion pinned stack: Apache Kafka `4.4.0` (`sha256:833b867a...`), SeaweedFS `4.59` (`sha256:99e4fa17...`), PostgreSQL `19` + `pgvector 1.0` (`pgvector/pgvector:1.0.0-pg19@sha256:98295009...`), Keycloak `26.8.4`, Caddy `2.11.9`; Rust `1.100.1`, `tokio-postgres 0.7.19`, `deadpool-postgres 0.15.0`, `chrono 0.4.46`, `uuid 1.30.0`, `serde_json 1.0.157`. Exact pins are a compatible verified set; floating `latest` is forbidden and upgrades require re-verification of the semantics in this file.

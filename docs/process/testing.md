@@ -2,7 +2,7 @@
 
 XFeat uses a three-layer test architecture defined by [ADR-0022](../adr/0022-three-layer-test-architecture.md) and constrained by [ADR-0016](../adr/0016-unified-devex-mise-fnox.md). Tests belong to exactly one layer: unit, integration or system. The layer decides where a test lives, which command runs it and which isolation rules apply.
 
-The command surface described here (`test:unit`, `test:integration`, `test`, `test:system` and `test:system:<suite>`) is established by ADR-0022 and implemented by the `#141` migration tasks (including `#149` for the command surface, `#143`–`#148` for the shared support crate and `#156` for the system layer). Confirm available tasks with `mise tasks --no-global`. The runtime `mise run check` remains Docker-free and runs only the unit layer.
+The command surface described here (`test:unit`, `test:integration`, `test`, `test:system` and `test:system:<suite>`) is established by ADR-0022 and implemented in `mise.toml` and `mise-tasks/` (the shared support crate lives in `crates/xfeat-test-support/`, and the system layer in `crates/xfeat-system-tests/` and `mise-tasks/test/system/`). Discover available tasks with `mise tasks --no-global`. The runtime `mise run check` remains Docker-free and runs only the unit layer.
 
 ## Test layers
 
@@ -18,7 +18,7 @@ The command surface described here (`test:unit`, `test:integration`, `test`, `te
 - **Location:** `#[cfg(test)]` modules next to the code in `crates/<crate>/src/**`; a pure target under `crates/<crate>/tests/<feature>.rs` is allowed only when it needs no external service.
 - **Naming:** descriptive behavior names; test targets use feature names, never `spike*`.
 - **Rules:** deterministic, fast, no Docker, no network, no `#[ignore]`, no `XFEAT_*` environment contract.
-- **Command:** `mise run test:unit` runs `cargo test --locked --workspace --lib --bins`. `mise run rust:test` delegates to `test:unit` or is replaced so the definition exists once. `mise run check` and the CI `checks` job run only this layer.
+- **Command:** `mise run test:unit` runs `cargo test --locked --workspace --lib --bins`. `mise run rust:test` delegates to `test:unit`, so the definition exists once. `mise run check` and the CI `checks` job run only this layer.
 
 ### Integration layer
 
@@ -128,7 +128,7 @@ The workspace pins `testcontainers` with the `watchdog` feature enabled. Integra
 
 - **Drop cleanup:** fixtures remove containers and their anonymous volumes; stack helpers order fields so XTDB, Kafka and SeaweedFS containers drop before the shared network owner, and the network is removed after the last container using it drops. A caller-owned named `XtdbVolume` is removed when its last handle drops, after the container mounting it has been removed. Panic unwinding runs `Drop`, so a panicking test still removes containers, anonymous volumes and the stack network; the `stacks` contract test verifies this with a child process.
 - **Watchdog decision:** the `watchdog` feature is already enabled in `[workspace.dependencies]` for `testcontainers` and remains enabled. On the first Unix SIGINT, SIGTERM or SIGQUIT the watchdog stops and force-removes registered containers with their anonymous volumes, re-raises the signal and exits. It removes neither testcontainers networks nor named `XtdbVolume` handles because those are released by Rust `Drop`, which does not run on a signal. The `stacks` contract test verifies the SIGTERM behavior, asserts the residual network and named volume, removes them and confirms a clean state.
-- **SIGKILL limitation:** SIGKILL cannot be intercepted in-process and leaves containers, anonymous volumes, networks and named volumes behind; scripted evidence for this limitation is recorded in the closing pull request rather than asserted as an automated test. On hosted CI each integration matrix job runs on an ephemeral runner whose Docker state is discarded after the job; see [CI matrix and hosted limits](#ci-matrix-and-hosted-limits). Hosted verification of the new integration targets and full-stack resource fit is tracked by `#163` and is not yet claimed here.
+- **SIGKILL limitation:** SIGKILL cannot be intercepted in-process and leaves containers, anonymous volumes, networks and named volumes behind; scripted evidence for this limitation is recorded in the closing pull request rather than asserted as an automated test. On hosted CI each integration matrix job runs on an ephemeral runner whose Docker state is discarded after the job; see [CI matrix and hosted limits](#ci-matrix-and-hosted-limits). Hosted verification of the integration targets and full-stack resource fit was recorded under `#163` in hosted CI run `53015673545` (13 of 13 jobs successful, including all seven integration matrix jobs and the hosted-verifiable `test:system:smoke` suite); manual system suites remain unverified on hosted runners.
 - **Residual cleanup:** resources use these names and labels:
   - containers: `xfeat-pg-<token>`, `xfeat-seaweedfs-data-<token>`, `xfeat-seaweedfs-worm-<token>`, `xfeat-kafka-<token>` and `xfeat-xtdb-<token>`, labelled `xfeat.test.service` and `xfeat.test.instance=<token>`;
   - networks: stack networks `xfeat-stack-net-<token>` and fixture-owned `xfeat-seaweedfs-net-<token>`, `xfeat-kafka-net-<token>` and `xfeat-xtdb-net-<token>`;
@@ -168,25 +168,25 @@ System suites generate ephemeral tokens, secrets and unique resource names at ru
 - Hosted-verifiable system suites listed in `hosted_suites` may join the matrix under their suite names after hosted verification; KVM, gVisor and macOS microVM suites remain manual.
 - Standard hosted `ubuntu-latest` provides 4 CPU, 16 GB RAM and 14 GB disk; GitHub Free limits a public repository to 20 concurrent jobs and 6 hours per job. Every integration job must fit the 14 GB disk.
 - Linux containers run only on Ubuntu hosted runners. Standard hosted runners do not provide KVM, gVisor or a macOS microVM; see [ADR-0021](../adr/0021-hosted-ci-runners-and-containerized-integration-tests.md) and [deploy/ci/README.md](../../deploy/ci/README.md).
-- The CI matrix migration from `spike:*` entries to layer commands is tracked under `#141` and `#163`; do not update the workflow or `deploy/ci/README.md` from this guide alone.
+- The CI matrix in `.github/workflows/ci.yml` uses layer commands and is documented in [deploy/ci/README.md](../../deploy/ci/README.md); keep the workflow, `deploy/ci/README.md` and this guide in sync and update them together when a hosted-verifiable suite or matrix entry changes.
 
 ## Anti-patterns
 
 Do not add any of these:
 
-- `#[ignore]` spike targets that are only reachable through a shell harness.
+- `#[ignore]` targets that are only reachable through a shell harness; the legacy spike harness has been removed.
 - Private `XFEAT_XFNN_*` environment-variable contracts between tests and scripts.
 - Duplicated `wait_*` shell loops for PostgreSQL, SeaweedFS, Kafka or XTDB readiness.
 - Shell-exported connection URLs consumed by tests instead of typed fixture values.
 - Fixed host ports or fixed container names.
 - System suites that depend on an already-running `mise run dev:up` stack, read `fnox` or accept caller-exported private environment variables.
-- Tests that require `--test-threads=1`.
-- Permanent tests under `mise-tasks/spike/xfNN/test`.
+- Unit or integration tests that require `--test-threads=1` to work around shared-stack, fixture or fixed-port/container-name collisions; Layer 3 guest-internal harnesses and single filtered guest runs may serialize where the isolated guest environment requires it, with the reason documented.
+- Permanent tests under a spike shell-harness task directory; the legacy `mise-tasks/spike/` harness has been removed.
 - Floating `latest` image tags or image pins copied into individual tests.
 
 ## Spike reports are historical evidence
 
-`docs/spikes/XF-<N>.md` is the historical spike, gate and clearance evidence report. It is not a test harness location, and permanent tests never live under `mise-tasks/spike/xfNN/test`. New tasks add tests to the unit, integration or system layer described above; see [Issue workflow](issue-workflow.md) and [Spike and clearance evidence](../spikes/README.md).
+`docs/spikes/XF-<N>.md` is the historical spike, gate and clearance evidence report. It is not a test harness location, and permanent tests never live under a spike task directory; the legacy `mise-tasks/spike/` harness has been removed. New tasks add tests to the unit, integration or system layer described above; see [Issue workflow](issue-workflow.md) and [Spike and clearance evidence](../spikes/README.md).
 
 ## Related documents
 
