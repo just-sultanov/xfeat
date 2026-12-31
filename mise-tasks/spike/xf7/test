@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Run XF-7 safe Git, Git gateway and SSH signing proxy spike tests"
+#MISE description="Provision XF-7 gVisor/Kata sandboxes and run the guest sandbox spike tests"
 #MISE alias="git:spike"
 #MISE tags=["spike"]
 set -euo pipefail
@@ -100,12 +100,6 @@ SH
 chmod +x "$work_directory/tools/x86_64-linux-musl-gcc" "$work_directory/tools/x86_64-linux-musl-ar"
 export PATH="$work_directory/tools:$PATH"
 
-# Host-side library and end-to-end tests.
-cargo test -p xfeat-secrets --lib
-cargo test -p xfeat-secrets --test ssh_signing_spike -- --test-threads=1 --nocapture
-cargo test -p xfeat-git --lib
-cargo test -p xfeat-git --test gateway_spike -- --nocapture
-
 # Static guest binaries compiled for Alpine/musl-like sandbox execution.
 cargo build -p xfeat-git --target x86_64-unknown-linux-musl --bin xf7-git-gateway-hook --bin xf7-sandbox-test
 cargo build -p xfeat-secrets --target x86_64-unknown-linux-musl --bin xf7-gpg-ssh-stub
@@ -141,8 +135,8 @@ for line in sys.stdin:
 
 lib_test_binary="$(cargo test -p xfeat-git --lib --target x86_64-unknown-linux-musl --no-run --message-format=json \
   | locate_test_binary xfeat_git)"
-gateway_test_binary="$(cargo test -p xfeat-git --test gateway_spike --target x86_64-unknown-linux-musl --no-run --message-format=json \
-  | locate_test_binary gateway_spike)"
+gateway_test_binary="$(cargo test -p xfeat-git --test gateway --target x86_64-unknown-linux-musl --no-run --message-format=json \
+  | locate_test_binary gateway)"
 spike_test_binary="$(cargo test -p xfeat-git --test sandbox_spike --no-run --message-format=json \
   | locate_test_binary sandbox_spike)"
 if [ -z "$lib_test_binary" ] || [ ! -x "$lib_test_binary" ]; then
@@ -150,7 +144,7 @@ if [ -z "$lib_test_binary" ] || [ ! -x "$lib_test_binary" ]; then
   exit 1
 fi
 if [ -z "$gateway_test_binary" ] || [ ! -x "$gateway_test_binary" ]; then
-  echo "spike:xf7:test: could not locate the gateway_spike integration test binary" >&2
+  echo "spike:xf7:test: could not locate the gateway integration test binary" >&2
   exit 1
 fi
 if [ -z "$spike_test_binary" ] || [ ! -x "$spike_test_binary" ]; then

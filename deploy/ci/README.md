@@ -6,26 +6,27 @@ All build, test and verification commands go through `mise run ...`; workflows o
 
 ## Workflow jobs
 
-| Job                | Runner (`runs-on`)     | Purpose                                                                                                                                                         |
-| ------------------ | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `changes`          | `ubuntu-latest`        | Detect whether dev-stack paths changed.                                                                                                                         |
-| `checks`           | `ubuntu-latest`        | Run `mise run check`: toolchain, Cargo workspace, Rust checks, `fnox`, Compose model and linters.                                                               |
-| `compose`          | `ubuntu-latest`        | When the dev-stack definition changed (or on `workflow_dispatch`), run `mise run dev:up` and `mise run dev:down`.                                               |
-| `macos-platform`   | `macos-latest`         | Verify the pinned mise toolchain on hosted macOS arm64 via `mise run ci:platform-check`.                                                                        |
-| `windows-platform` | `windows-latest`       | Verify the pinned mise toolchain on hosted Windows x64 via `mise run ci:platform-check` (Git Bash, `shell: bash`).                                              |
-| `integration`      | `ubuntu-latest` matrix | Run verified container-backed integration harnesses, one separate ephemeral job per matrix entry (`timeout-minutes: 60`, `fail-fast: false`, `fetch-depth: 0`). |
+| Job                | Runner (`runs-on`)     | Purpose                                                                                                                                                                                                                                                                                 |
+| ------------------ | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `changes`          | `ubuntu-latest`        | Detect whether dev-stack paths changed.                                                                                                                                                                                                                                                 |
+| `checks`           | `ubuntu-latest`        | Run `mise run check`: toolchain, Cargo workspace, Rust checks, `fnox`, Compose model and linters.                                                                                                                                                                                       |
+| `compose`          | `ubuntu-latest`        | When the dev-stack definition changed (or on `workflow_dispatch`), run `mise run dev:up` and `mise run dev:down`.                                                                                                                                                                       |
+| `macos-platform`   | `macos-latest`         | Verify the pinned mise toolchain on hosted macOS arm64 via `mise run ci:platform-check`.                                                                                                                                                                                                |
+| `windows-platform` | `windows-latest`       | Verify the pinned mise toolchain on hosted Windows x64 via `mise run ci:platform-check` (Git Bash, `shell: bash`).                                                                                                                                                                      |
+| `integration`      | `ubuntu-latest` matrix | Run verified integration suites, one separate ephemeral job per matrix entry (`timeout-minutes: 60`, `fail-fast: false`, `fetch-depth: 0`); container-backed entries use the preinstalled Docker Engine and Compose, while `xfeat-secrets` and `xfeat-git` are Docker-free host suites. |
 
 The `integration` matrix contains:
 
-- `spike:xf6:test`
 - `test:integration -- -p xfeat-pg`
 - `test:integration -- -p xfeat-xtdb`
 - `test:integration -- -p xfeat-store`
+- `test:integration -- -p xfeat-secrets`
+- `test:integration -- -p xfeat-git`
 - `test:integration -- -p xfeat-server`
 
-Each matrix entry gets its own ephemeral `ubuntu-latest` runner, so PostgreSQL/XTDB containers and host ports do not conflict across tasks, and one failing harness does not cancel the others.
+Each matrix entry gets its own ephemeral `ubuntu-latest` runner, so PostgreSQL/XTDB containers and host ports do not conflict across tasks, and one failing suite does not cancel the others.
 
-These harnesses are not in the hosted integration matrix yet:
+These suites are not in the hosted integration matrix yet:
 
 - `spike:xf5:test`, `spike:xf7:test`, `spike:xf8:test`, `spike:xf9:test`, `spike:xf10:test` and `spike:xf13:test` need KVM/gVisor, a macOS microVM (`libkrun`/`krunkit`) or heavy resources, or have not been verified on hosted runners.
 

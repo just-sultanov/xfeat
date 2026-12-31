@@ -1,7 +1,10 @@
+#![cfg(unix)]
+
+use std::env::current_exe;
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use xfeat_git::gateway::{GatewayConfig, ZERO_OID, run_pre_receive_hook_for_peer};
@@ -12,6 +15,26 @@ type TestResult = Result<(), TestError>;
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
+}
+
+fn gateway_hook_binary() -> Result<PathBuf, TestError> {
+    let compile_time_path = PathBuf::from(env!("CARGO_BIN_EXE_xf7-git-gateway-hook"));
+    if compile_time_path.is_file() {
+        return Ok(compile_time_path);
+    }
+    let executable = current_exe()?;
+    let parent = executable
+        .parent()
+        .ok_or_else(|| test_error("test executable has no parent directory"))?;
+    let sibling_path = parent.join("xf7-git-gateway-hook");
+    if sibling_path.is_file() {
+        return Ok(sibling_path);
+    }
+    Err(test_error(format!(
+        "xf7-git-gateway-hook not found at {} or {}",
+        compile_time_path.display(),
+        sibling_path.display()
+    )))
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<String, TestError> {
@@ -224,8 +247,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     };
     let config_path = gateway_bare.join("xf7-gateway.conf");
     fs::write(&config_path, config.to_text())?;
-    let hook_bin = std::env::var("XFEAT_XF7_GATEWAY_HOOK")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_xf7-git-gateway-hook").to_string());
+    let hook_bin = gateway_hook_binary()?;
     let hooks_dir = gateway_bare.join("hooks");
     fs::create_dir_all(&hooks_dir)?;
     let hook_path = hooks_dir.join("pre-receive");
@@ -233,7 +255,7 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
         &hook_path,
         format!(
             "#!/bin/sh\nexec {} {}\n",
-            shell_quote(&hook_bin),
+            shell_quote(&hook_bin.to_string_lossy()),
             shell_quote(&config_path.to_string_lossy())
         ),
     )?;
