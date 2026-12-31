@@ -1,8 +1,8 @@
 //! XF-17 integration test for `S3BlobStore`: tenant-prefixed SeaweedFS upload
 //! and two-phase `s3_blob_references` `pending -> pinned`.
 //!
-//! Run with `mise run spike:xf17:test` against the pinned SeaweedFS 4.59 and
-//! PostgreSQL 19 images.
+//! Run with `mise run test:integration -- -p xfeat-store` against the pinned
+//! SeaweedFS 4.59 and PostgreSQL 19 images.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -18,6 +18,8 @@ use xfeat_store::{
     BlobStoreContext, BlobStoreError, S3BlobStore, S3Client, S3Config, S3Error,
     organization_blob_prefix,
 };
+use xfeat_test_support::seaweedfs::{BLOBS_BUCKET, SeaweedFsRole};
+use xfeat_test_support::stacks::{PostgresXtdbKafkaS3Stack, SharedStack};
 
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
@@ -25,16 +27,10 @@ type TestResult<T = ()> = Result<T, TestError>;
 const KEY_ID: &str = "xf17-store-k1";
 const KEY: [u8; 32] = [0x55; 32];
 
+static STACK: SharedStack<PostgresXtdbKafkaS3Stack> = SharedStack::new();
+
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
-}
-
-fn required_env(name: &str) -> TestResult<String> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
-}
-
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -48,17 +44,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
     output
 }
 
-#[ignore = "requires PostgreSQL/SeaweedFS XF-17 stack; run mise run spike:xf17:test"]
 #[tokio::test]
 async fn two_phase_blob_references_are_tenant_isolated() -> TestResult {
+    let stack = STACK
+        .get_or_try_init(PostgresXtdbKafkaS3Stack::start)
+        .await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
     let owner = PgPoolOptions::new()
         .max_connections(2)
-        .connect(&required_env("XFEAT_XF17_OWNER_URL")?)
+        .connect(&configuration.owner_url)
         .await?;
     xfeat_pg::MIGRATOR.run(&owner).await?;
     let app = PgPoolOptions::new()
         .max_connections(4)
-        .connect(&required_env("XFEAT_XF17_APP_URL")?)
+        .connect(&configuration.application_url)
         .await?;
 
     let organization_uuid = Uuid::now_v7();
@@ -103,12 +103,13 @@ async fn two_phase_blob_references_are_tenant_isolated() -> TestResult {
     let user_id = UserId::from_uuid(Uuid::now_v7())?;
     let context = BlobStoreContext::interactive_user(organization_id, user_id);
     let signer = Arc::new(TenantSigner::new(KEY_ID, KEY));
+    let data_perimeter = stack.seaweedfs().perimeter(SeaweedFsRole::Data);
     let s3 = S3Client::new(S3Config {
-        endpoint: env_or("XFEAT_XF17_S3_DATA_URL", "http://127.0.0.1:38333"),
-        region: "us-east-1".to_string(),
-        access_key_id: env_or("XFEAT_XF17_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
-        secret_access_key: env_or("XFEAT_XF17_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
-        bucket: "xfeat-blobs".to_string(),
+        endpoint: data_perimeter.s3_endpoint.clone(),
+        region: data_perimeter.region.clone(),
+        access_key_id: data_perimeter.credentials.access_key_id.clone(),
+        secret_access_key: data_perimeter.credentials.secret_access_key.clone(),
+        bucket: BLOBS_BUCKET.to_string(),
     })?;
     let store = S3BlobStore::new(s3, app.clone(), signer.clone());
 
@@ -209,10 +210,10 @@ async fn two_phase_blob_references_are_tenant_isolated() -> TestResult {
     });
     let failing_s3 = S3Client::new(S3Config {
         endpoint: format!("http://127.0.0.1:{fake_s3_port}"),
-        region: "us-east-1".to_string(),
-        access_key_id: env_or("XFEAT_XF17_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
-        secret_access_key: env_or("XFEAT_XF17_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
-        bucket: "xfeat-blobs".to_string(),
+        region: data_perimeter.region.clone(),
+        access_key_id: data_perimeter.credentials.access_key_id.clone(),
+        secret_access_key: data_perimeter.credentials.secret_access_key.clone(),
+        bucket: BLOBS_BUCKET.to_string(),
     })?;
     let failing_store = S3BlobStore::new(failing_s3, app.clone(), signer.clone());
     let failed_upload_run_id = Uuid::now_v7();

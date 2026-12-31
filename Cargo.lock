@@ -8847,6 +8847,7 @@ dependencies = [
  "uuid",
  "xfeat-core",
  "xfeat-pg",
+ "xfeat-test-support",
  "xfeat-xtdb",
  "zeroize",
 ]

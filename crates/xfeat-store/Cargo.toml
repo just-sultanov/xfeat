@@ -28,4 +28,5 @@ xfeat-pg.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+xfeat-test-support.workspace = true
 xfeat-xtdb.workspace = true

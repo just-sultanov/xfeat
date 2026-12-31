@@ -137,7 +137,7 @@ Updated 2026-12-29: the workflow was migrated from self-hosted runner jobs to st
 - `compose` — hosted `ubuntu-latest`, gated on `changes` (`dev_stack == 'true'`): `mise run dev:up`, then `mise run dev:down`; manual `workflow_dispatch` runs always run it;
 - `macos-platform` — hosted `macos-latest`: `mise run ci:platform-check`;
 - `windows-platform` — hosted `windows-latest`: `mise run ci:platform-check` (shell `bash`);
-- `integration` — hosted `ubuntu-latest` matrix with `fail-fast: false`, one ephemeral job per task: `spike:xf6:test`, `test:integration -- -p xfeat-pg`, `spike:xf17:test`, `test:integration -- -p xfeat-server`.
+- `integration` — hosted `ubuntu-latest` matrix with `fail-fast: false`, one ephemeral job per task: `spike:xf6:test`, `test:integration -- -p xfeat-pg`, `test:integration -- -p xfeat-xtdb`, `test:integration -- -p xfeat-store`, `test:integration -- -p xfeat-server`.
 
 The former gated self-hosted jobs (`kvm-sandbox`, `macos-runner`, `windows-runner`) and the `XFEAT_SELF_HOSTED_RUNNERS` variable were removed; no self-hosted runner pool is configured. KVM/Kata/gVisor prerequisites are not part of hosted CI: standard GitHub-hosted Ubuntu runners do not officially support nested virtualization (experimental) and do not guarantee privileged devices, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr`, `--shm-size=4g` and stable KVM. `mise run ci:kvm-check` remains a manual prerequisite check for a future KVM-capable runner (dedicated or bare-metal), and the `XF-30` gate ("3 consecutive runs in CI with a KVM runner") stays open. Runner capabilities, limits and the excluded harnesses are documented in `deploy/ci/README.md` and ADR-0021. All build/test steps go through `mise` tasks; no `Makefile`/`justfile` exists.
 
