@@ -247,13 +247,18 @@ fn validate_update_organization(
     if let Some(sandbox_policy) = policy
         .as_ref()
         .and_then(|policy| policy.get("sandbox_policy"))
+        .filter(|sandbox_policy| !sandbox_policy.is_null())
     {
-        let proposed: xfeat_core::SandboxPolicy = serde_json::from_value(sandbox_policy.clone())
-            .map_err(|error| AuthError::validation(format!("invalid sandbox_policy: {error}")))?;
-        let floor: xfeat_core::SandboxPolicy = serde_json::from_value(
+        let proposed = xfeat_core::SandboxPolicy::from_json_value_structure(sandbox_policy.clone())
+            .map_err(|error| {
+                AuthError::validation(format!("invalid sandbox_policy: {}", error.message()))
+            })?;
+        let floor = xfeat_core::SandboxPolicy::from_json_value_structure(
             current_summary.parent_policy_floor.clone(),
         )
-        .map_err(|error| AuthError::validation(format!("invalid parent policy floor: {error}")))?;
+        .map_err(|error| {
+            AuthError::validation(format!("invalid parent policy floor: {}", error.message()))
+        })?;
         floor.merge_floor(&proposed).map_err(|error| {
             AuthError::new(
                 error.http_status(),
@@ -1895,5 +1900,50 @@ mod tests {
                 "X-Allow-Stale-Read",
             ]
         );
+    }
+    #[test]
+    fn update_organization_rejects_cross_field_invalid_sandbox_policy() {
+        let context = test_auth_context(OrganizationRole::OrganizationAdmin, false);
+        let summary = test_organization_summary(json!({}));
+        for invalid in [
+            json!({"resources": {"cpu_cores": 0}}),
+            json!({"network": {"egress_allowlist": ["api.example.com"]}}),
+            json!({"network": {"secret_proxy_bindings": [{
+                "mode": "base_url_rewrite",
+                "local_upstream_env": "API_URL",
+                "secret_id": "0193f1a0-7000-7000-8000-000000000002",
+                "upstream_url": "ssh://example.com",
+                "inject_header": "x-api-key"
+            }]}}),
+        ] {
+            let request = UpdateOrganizationRequest {
+                policy: Some(json!({"sandbox_policy": invalid})),
+                ..test_update_request()
+            };
+            let result = validate_update_organization(&context, &summary, request);
+            assert!(
+                result.is_err(),
+                "invalid sandbox_policy must be rejected: {invalid}"
+            );
+            if let Err(error) = result {
+                assert_eq!(error.status(), 422);
+                assert_eq!(error.code(), "VALIDATION_FAILED");
+                assert!(error.message().starts_with("invalid sandbox_policy: "));
+            }
+        }
+    }
+    #[test]
+    fn update_organization_treats_null_sandbox_policy_as_default() {
+        let context = test_auth_context(OrganizationRole::OrganizationAdmin, false);
+        let summary = test_organization_summary(json!({}));
+        let request = UpdateOrganizationRequest {
+            policy: Some(json!({"sandbox_policy": null})),
+            ..test_update_request()
+        };
+        let validated = match validate_update_organization(&context, &summary, request) {
+            Ok(validated) => validated,
+            Err(error) => panic!("null sandbox_policy must be accepted: {error}"),
+        };
+        assert!(validated.policy.is_some());
     }
 }

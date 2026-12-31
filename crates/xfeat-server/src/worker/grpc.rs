@@ -911,11 +911,22 @@ async fn load_organization_policy(
     })
 }
 
-fn organization_policy_from_value(value: &Value) -> SandboxPolicy {
-    value
-        .get("sandbox_policy")
-        .and_then(|policy| serde_json::from_value::<SandboxPolicy>(policy.clone()).ok())
-        .unwrap_or_default()
+fn parse_stored_policy_layer(value: &Value, field: &str) -> Result<SandboxPolicy, Status> {
+    SandboxPolicy::from_json_value_structure(value.clone()).map_err(|error| {
+        Status::invalid_argument(format!("invalid stored {field}: {}", error.message()))
+    })
+}
+
+fn organization_policy_from_value(value: &Value) -> Result<SandboxPolicy, Status> {
+    if !value.is_object() {
+        return Err(Status::invalid_argument(
+            "invalid stored organizations.policy: expected a JSON object",
+        ));
+    }
+    match value.get("sandbox_policy") {
+        None | Some(Value::Null) => Ok(SandboxPolicy::default()),
+        Some(policy) => parse_stored_policy_layer(policy, "organizations.policy.sandbox_policy"),
+    }
 }
 
 async fn load_policy_layers(
@@ -926,9 +937,9 @@ async fn load_policy_layers(
     agent_id: Uuid,
 ) -> Result<(Vec<SandboxPolicy>, Value, Value, Value), Status> {
     let organization = load_organization_policy(service, organization_id).await?;
-    let parent_floor: SandboxPolicy =
-        serde_json::from_value(organization.parent_policy_floor.clone()).unwrap_or_default();
-    let organization_policy = organization_policy_from_value(&organization.policy);
+    let parent_floor =
+        parse_stored_policy_layer(&organization.parent_policy_floor, "parent_policy_floor")?;
+    let organization_policy = organization_policy_from_value(&organization.policy)?;
 
     let project_rows = client
         .query(
@@ -943,10 +954,12 @@ async fn load_policy_layers(
         .first()
         .ok_or_else(|| Status::not_found("project not found"))?;
     let project_policy_text: String = row_value(project_row, "sandbox_policy")?;
-    let project_policy_document: Value = serde_json::from_str(&project_policy_text)
-        .map_err(|error| Status::internal(format!("invalid project policy JSON: {error}")))?;
-    let mut project_policy: SandboxPolicy =
-        serde_json::from_value(project_policy_document.clone()).unwrap_or_default();
+    let project_policy_document: Value = xfeat_core::parse_strict_json_value(&project_policy_text)
+        .map_err(|error| {
+            Status::internal(format!("invalid project policy JSON: {}", error.message()))
+        })?;
+    let mut project_policy =
+        parse_stored_policy_layer(&project_policy_document, "project sandbox_policy")?;
     let project_required_attested: String = row_value(project_row, "require_attested_sandbox")?;
     if project_required_attested == "true" {
         project_policy.require_attested_sandbox = Some(true);
@@ -973,10 +986,11 @@ async fn load_policy_layers(
         .first()
         .ok_or_else(|| Status::not_found("agent not found"))?;
     let agent_policy_text: String = row_value(agent_row, "sandbox_policy")?;
-    let agent_policy_document: Value = serde_json::from_str(&agent_policy_text)
-        .map_err(|error| Status::internal(format!("invalid agent policy JSON: {error}")))?;
-    let agent_policy: SandboxPolicy =
-        serde_json::from_value(agent_policy_document.clone()).unwrap_or_default();
+    let agent_policy_document: Value = xfeat_core::parse_strict_json_value(&agent_policy_text)
+        .map_err(|error| {
+            Status::internal(format!("invalid agent policy JSON: {}", error.message()))
+        })?;
+    let agent_policy = parse_stored_policy_layer(&agent_policy_document, "agent sandbox_policy")?;
 
     let agent_snapshot = json!({
         "agent_id": agent_id,
@@ -1188,7 +1202,14 @@ impl WorkerGrpcService {
                 tiers.push(tier);
             }
         }
-        tiers.sort_by_key(|value| std::cmp::Reverse(isolation_tier_rank(value)));
+        let mut tier_ranks = Vec::with_capacity(tiers.len());
+        for tier in &tiers {
+            let rank = isolation_tier_rank(tier)
+                .map_err(|rank_error| Status::internal(rank_error.message().to_string()))?;
+            tier_ranks.push((rank, tier.clone()));
+        }
+        tier_ranks.sort_by_key(|left| std::cmp::Reverse(left.0));
+        let tiers: Vec<String> = tier_ranks.into_iter().map(|(_, tier)| tier).collect();
         if tiers.is_empty() {
             return Err(error());
         }
@@ -2410,7 +2431,9 @@ impl WorkerGrpcService {
             .map(str::to_string)
             .unwrap_or_else(|| "sha256:unresolved".to_string());
         let selector: xfeat_core::NodeSelector =
-            serde_json::from_str(&active.effective_node_selector).unwrap_or_default();
+            serde_json::from_str(&active.effective_node_selector).map_err(|error| {
+                Status::invalid_argument(format!("invalid stored effective_node_selector: {error}"))
+            })?;
         let required_isolation_tier = selector
             .required_isolation_tier
             .or_else(|| {
@@ -2424,6 +2447,8 @@ impl WorkerGrpcService {
             .selected_sandbox_runtime
             .clone()
             .ok_or_else(|| Status::failed_precondition("run has no selected_sandbox_runtime"))?;
+        SandboxRuntime::parse(&selected_sandbox_runtime)
+            .map_err(|error| Status::invalid_argument(error.message().to_string()))?;
         let prompt_bundle = json!({
             "run_id": run_id,
             "organization_id": node.organization_id,
@@ -2441,8 +2466,12 @@ impl WorkerGrpcService {
             .map_err(|error| Status::internal(error.to_string()))?;
         let agent_config_bytes = serde_json::to_vec(&agent_snapshot)
             .map_err(|error| Status::internal(error.to_string()))?;
-        let policy_bytes =
-            serde_json::to_vec(&policy).map_err(|error| Status::internal(error.to_string()))?;
+        let policy_bytes = policy
+            .canonical_bytes()
+            .map_err(|error| Status::invalid_argument(error.message().to_string()))?;
+        let canonical_policy_sha256 = policy
+            .canonical_sha256_hex()
+            .map_err(|error| Status::invalid_argument(error.message().to_string()))?;
         let blob_context = BlobStoreContext {
             organization_id,
             principal: TenantPrincipal::RunWorker,
@@ -2477,6 +2506,11 @@ impl WorkerGrpcService {
             )
             .await
             .map_err(|error| Status::unavailable(error.to_string()))?;
+        if policy_blob.sha256_hex != canonical_policy_sha256 {
+            return Err(Status::internal(
+                "canonical sandbox policy hash does not match uploaded policy blob hash",
+            ));
+        }
         let pinned_keys = vec![
             prompt_blob.s3_key.clone(),
             agent_blob.s3_key.clone(),
@@ -2531,7 +2565,7 @@ impl WorkerGrpcService {
             sql_literal(&selected_sandbox_runtime),
             sql_literal(sandbox_attestation.as_str()),
             sql_literal(&policy_blob.s3_key),
-            sql_literal(&policy_blob.sha256_hex),
+            sql_literal(&canonical_policy_sha256),
             sql_literal(&workspace_repositories_text),
             sql_literal(&sandbox_image_digest),
             sql_literal(&prompt_blob.s3_key),
@@ -2643,7 +2677,7 @@ impl WorkerGrpcService {
             selected_sandbox_runtime: selected_sandbox_runtime.clone(),
             sandbox_attestation_status: sandbox_attestation.as_str().to_string(),
             effective_sandbox_policy_s3_key: policy_blob.s3_key,
-            sandbox_policy_sha256: policy_blob.sha256_hex,
+            sandbox_policy_sha256: canonical_policy_sha256,
             workspace_repositories,
             sandbox_image_digest,
             memory_references: json!([]),
@@ -3777,10 +3811,8 @@ impl WorkerGrpcService {
     }
 }
 
-fn isolation_tier_rank(value: &str) -> u8 {
-    IsolationTier::parse(value)
-        .map(IsolationTier::rank)
-        .unwrap_or(1)
+fn isolation_tier_rank(value: &str) -> Result<u8, xfeat_core::AppError> {
+    IsolationTier::parse(value).map(IsolationTier::rank)
 }
 
 fn claim_cleanup_queue_status(status: &str) -> Option<&'static str> {
@@ -4253,23 +4285,106 @@ mod tests {
     }
 
     #[test]
-    fn isolation_tier_rank_prefers_microvm_and_keeps_stable_order() {
-        assert_eq!(isolation_tier_rank("microvm"), 2);
-        assert_eq!(isolation_tier_rank("userspace_kernel"), 1);
-        assert_eq!(isolation_tier_rank("host_direct"), 1);
-        let mut tiers = vec![
-            "userspace_kernel".to_string(),
-            "other".to_string(),
-            "microvm".to_string(),
-        ];
-        tiers.sort_by_key(|value| std::cmp::Reverse(isolation_tier_rank(value)));
+    fn stored_policy_layers_parse_strictly_and_use_canonical_hash() {
+        let invalid_tier = json!({"isolation": {"required_isolation_tier": "host_direct"}});
+        let error = match parse_stored_policy_layer(&invalid_tier, "test policy") {
+            Ok(_) => panic!("invalid tier must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("invalid stored test policy"));
+
+        let unknown_field = json!({"surprise": true});
+        assert!(parse_stored_policy_layer(&unknown_field, "test policy").is_err());
+        let invalid_url = json!({
+            "network": {
+                "secret_proxy_bindings": [{
+                    "mode": "base_url_rewrite",
+                    "local_upstream_env": "API_URL",
+                    "secret_id": "0193f1a0-7000-7000-8000-000000000002",
+                    "upstream_url": "http://api.example.com/v1",
+                    "inject_header": "x-api-key"
+                }]
+            }
+        });
+        assert!(parse_stored_policy_layer(&invalid_url, "test policy").is_err());
+
+        let reordered = json!({
+            "resources": { "timeout_sec": 77, "cpu_cores": 2 },
+            "version": 1
+        });
+        let parsed = match parse_stored_policy_layer(&reordered, "test policy") {
+            Ok(policy) => policy,
+            Err(error) => panic!("valid policy rejected: {}", error.message()),
+        };
+        let canonical = match parsed.canonical_sha256_hex() {
+            Ok(hash) => hash,
+            Err(error) => panic!("canonical hash failed: {}", error.message()),
+        };
+        let expected = match xfeat_core::SandboxPolicy::from_json_str(
+            r#"{"version":1,"resources":{"cpu_cores":2,"timeout_sec":77}}"#,
+        ) {
+            Ok(policy) => policy,
+            Err(error) => panic!("expected policy parse failed: {}", error.message()),
+        };
+        let expected_hash = match expected.canonical_sha256_hex() {
+            Ok(hash) => hash,
+            Err(error) => panic!("expected hash failed: {}", error.message()),
+        };
+        assert_eq!(canonical, expected_hash);
+        assert_eq!(canonical.len(), 64);
+        assert!(
+            canonical
+                .chars()
+                .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character))
+        );
+        let layers = resolve_policy_test_layers(&parsed);
+        assert_eq!(layers, parsed);
+
+        for invalid_wrapper in [json!([]), json!("string"), json!(42)] {
+            let error = match organization_policy_from_value(&invalid_wrapper) {
+                Ok(_) => panic!("non-object stored organizations.policy must fail"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains("organizations.policy"));
+        }
+    }
+
+    fn resolve_policy_test_layers(policy: &SandboxPolicy) -> SandboxPolicy {
+        match SandboxPolicy::merge_floor_layers(&[
+            SandboxPolicy::default(),
+            SandboxPolicy::default(),
+            policy.clone(),
+            SandboxPolicy::default(),
+        ]) {
+            Ok(merged) => merged,
+            Err(error) => panic!("valid layers must merge: {}", error.message()),
+        }
+    }
+
+    #[test]
+    fn isolation_tier_rank_prefers_microvm_and_rejects_unknown_values() {
+        assert_eq!(isolation_tier_rank("microvm"), Ok(2));
+        assert_eq!(isolation_tier_rank("userspace_kernel"), Ok(1));
+        let unknown = isolation_tier_rank("host_direct");
+        assert!(unknown.is_err());
+        if let Err(error) = unknown {
+            assert_eq!(error.code(), "UNKNOWN_ISOLATION_TIER");
+        }
+        let mut ranked = Vec::new();
+        for tier in ["userspace_kernel", "microvm"] {
+            let rank = match isolation_tier_rank(tier) {
+                Ok(rank) => rank,
+                Err(error) => panic!("valid tier failed: {}", error.message()),
+            };
+            ranked.push((rank, tier.to_string()));
+        }
+        ranked.sort_by_key(|left| std::cmp::Reverse(left.0));
+        let tiers: Vec<String> = ranked.into_iter().map(|(_, tier)| tier).collect();
         assert_eq!(
             tiers,
-            vec![
-                "microvm".to_string(),
-                "userspace_kernel".to_string(),
-                "other".to_string()
-            ]
+            vec!["microvm".to_string(), "userspace_kernel".to_string()]
         );
     }
 }

@@ -972,6 +972,57 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
             .text_field(&["id"])
             .ok_or_else(|| test_error("missing agent one id"))?,
     )?;
+    let weaker_project_agent = send_post_json(
+        &client,
+        &format!("{base}/v1/agents"),
+        &owner_headers,
+        &json!({
+            "organization_id": head_organization,
+            "owner_team_id": team_id,
+            "project_id": project_one_id,
+            "name": "agent-weaker-than-project",
+            "agent_runtime_kind": "mock_deterministic",
+            "sandbox_policy": {
+                "network": { "egress_allowlist": ["evil.example:443"] }
+            },
+            "node_selector": {
+                "allowed_sandbox_runtimes": ["kata"],
+                "required_isolation_tier": "microvm"
+            },
+        }),
+    )
+    .await?;
+    assert_eq!(
+        weaker_project_agent.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        weaker_project_agent.body
+    );
+    assert_eq!(
+        weaker_project_agent.error_code().as_deref(),
+        Some("SANDBOX_POLICY_WEAKENING")
+    );
+    let weaker_project_agent_update = send_patch_json(
+        &client,
+        &format!("{base}/v1/agents/{agent_one_id}"),
+        &owner_headers,
+        &json!({
+            "sandbox_policy": {
+                "network": { "egress_allowlist": ["evil.example:443"] }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(
+        weaker_project_agent_update.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        weaker_project_agent_update.body
+    );
+    assert_eq!(
+        weaker_project_agent_update.error_code().as_deref(),
+        Some("SANDBOX_POLICY_WEAKENING")
+    );
     let agent_two = send_post_json(
         &client,
         &format!("{base}/v1/agents"),

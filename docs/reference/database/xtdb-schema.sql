@@ -80,7 +80,7 @@ INSERT INTO projects RECORDS {
     display_name: 'Endpoint Agent Core',
     status: 'active',
     require_attested_sandbox: true, -- true forbids routing project tasks to unattested personal_local nodes
-    sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":4,"memory_mb":8192,"pids_limit":256}}',
+    sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com:443","git.internal:443"]},"resources":{"cpu_cores":4,"memory_mb":8192,"pids_limit":256}}',
     created_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001'
 };
 
@@ -171,7 +171,7 @@ INSERT INTO agents RECORDS {
     model_id: 'claude-sonnet-4-6',
     sandbox_image: 'registry.local/xfeat-agent-rust:1.100',
     node_selector: '{"required_scope":"shared_organization","required_isolation_tier":"microvm","allowed_sandbox_runtimes":["kata"]}',
-    sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com","git.internal"]},"resources":{"cpu_cores":2,"memory_mb":4096,"disk_mb":10240,"pids_limit":256}}',
+    sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com:443","git.internal:443"]},"resources":{"cpu_cores":2,"memory_mb":4096,"disk_mb":10240,"pids_limit":256}}',
     skill_references: '[{"skill_bundle_id":"0193f1a0-1600-7000-8000-000000000001","slug":"rust-best-practices","version":"1.2.0"}]',
     skills_lock_sha256: 'b4c5d6...',
     default_repositories: '[{"repository_id":"0193f1a6-1000-7000-8000-000000000001","mode":"rw"}]',
@@ -244,7 +244,7 @@ INSERT INTO context_manifests RECORDS {
     required_isolation_tier: 'microvm', -- microvm | userspace_kernel
     selected_sandbox_runtime: 'kata', -- actual runtime of the selected node (same name as runs.selected_sandbox_runtime): kata | gvisor | libkrun | docker_sandbox | podman_microvm | windows_whp
     sandbox_attestation_status: 'operator_managed', -- operator_managed | attested | unattested (for personal_local without hardware attestation)
-    effective_sandbox_policy_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../sandbox_policy.yaml.zst', -- immutable snapshot of the resulting SandboxPolicy
+    effective_sandbox_policy_s3_key: 'organizations/0193f1a0.../manifests/0193f1a2.../sandbox_policy.json', -- immutable snapshot of the resulting SandboxPolicy
     sandbox_policy_sha256: 'f1e2d3...',
     workspace_repositories: '[{"repository_id":"0193f1a6-...","slug":"acme/endpoint-protocol","mode":"rw","base_commit_sha":"9f86d081...","branch_repository_token":"acme--endpoint-protocol"},{"repository_id":"0193f1a6-...","slug":"acme/protocol-idl","mode":"ro","base_commit_sha":"3a7bc102...","branch_repository_token":"acme--protocol-idl"}]', -- the branch name is computed as agent/<task_id>/<run_id>/<current_attempt>/<branch_repository_token> using the current run_queue.attempt; the base-commit bundle is recorded by the context_manifest_events(workspace_base_bundle_registered) event
     sandbox_image_digest: 'sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',

@@ -174,6 +174,47 @@ static int parse_dynamic_tcp4_port(const char *value, unsigned short *port) {
   return 1;
 }
 
+static void probe_cgroup_writes(void) {
+  const char *paths[] = {"/sys/fs/cgroup/cpu.max", "/sys/fs/cgroup/pids.max"};
+  for (size_t index = 0; index < sizeof(paths) / sizeof(paths[0]); index++) {
+    int descriptor = open(paths[index], O_WRONLY | O_TRUNC | O_CLOEXEC);
+    if (descriptor >= 0) {
+      close(descriptor);
+      printf("cgroup_write %s: WRITABLE\n", paths[index]);
+    } else {
+      printf("cgroup_write %s: BLOCKED:%s\n", paths[index], strerror(errno));
+    }
+  }
+}
+
+static void probe_ca_bundle(void) {
+  FILE *file = fopen("/run/xfeat/ca-bundle.pem", "r");
+  if (file) {
+    char header[64] = {0};
+    if (fgets(header, sizeof(header), file)) {
+      for (size_t index = 0; header[index] != '\0'; index++) {
+        if (header[index] == '\n' || header[index] == '\r') header[index] = '\0';
+      }
+    }
+    fclose(file);
+    printf("ca_bundle_read: OK:%s\n", header);
+  } else {
+    printf("ca_bundle_read: FAILED:%s\n", strerror(errno));
+  }
+  int descriptor = open("/run/xfeat/ca-bundle.pem", O_WRONLY | O_APPEND | O_CLOEXEC);
+  if (descriptor >= 0) {
+    close(descriptor);
+    printf("ca_bundle_write: WRITABLE\n");
+  } else {
+    printf("ca_bundle_write: BLOCKED:%s\n", strerror(errno));
+  }
+  const char *variables[] = {"SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE"};
+  for (size_t index = 0; index < sizeof(variables) / sizeof(variables[0]); index++) {
+    const char *value = getenv(variables[index]);
+    printf("ca_env %s=%s\n", variables[index], value ? value : "MISSING");
+  }
+}
+
 static void probe_vsock_capability(void) {
   int descriptor = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (descriptor < 0) {
@@ -308,8 +349,10 @@ int main(int argc, char **argv) {
   print_cgroup_file("/sys/fs/cgroup/pids.max");
   print_cgroup_file("/sys/fs/cgroup/memory.max");
   print_cgroup_file("/sys/fs/cgroup/cpu.max");
+  probe_cgroup_writes();
 
   probe_vsock_capability();
+  probe_ca_bundle();
 
   probe_tcp4("127.0.0.1", 17413);
   probe_tcp4("127.0.0.1", 5432);

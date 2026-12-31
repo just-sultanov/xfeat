@@ -17,7 +17,7 @@ use xfeat_xtdb::{XtdbError, organization_database_name};
 
 use super::{
     begin_bootstrap_idempotency_for_tx, bootstrap_replay_response, map_sql_error, parse_json_body,
-    parse_organization_uuid, validate_display_name, validate_slug,
+    parse_organization_uuid, parse_sandbox_policy, validate_display_name, validate_slug,
 };
 use crate::auth::AuthError;
 use crate::auth::crypto::random_bytes;
@@ -388,13 +388,24 @@ async fn provision_organization(
     if !input.policy.is_object() {
         return Err(AuthError::validation("policy must be a JSON object"));
     }
-    if !input.parent_policy_floor.is_object()
-        || serde_json::from_value::<SandboxPolicy>(input.parent_policy_floor.clone()).is_err()
-    {
+    let parent_floor_layer = if input.parent_policy_floor.is_object() {
+        SandboxPolicy::from_json_value_structure(input.parent_policy_floor.clone()).map_err(
+            |_| AuthError::validation("parent_policy_floor must be a valid SandboxPolicy object"),
+        )?
+    } else {
         return Err(AuthError::validation(
             "parent_policy_floor must be a valid SandboxPolicy object",
         ));
-    }
+    };
+    let organization_layer = match input.policy.get("sandbox_policy") {
+        None | Some(Value::Null) => SandboxPolicy::default(),
+        Some(sandbox_policy) => SandboxPolicy::from_json_value_structure(sandbox_policy.clone())
+            .map_err(|_| {
+                AuthError::validation("policy.sandbox_policy must be a valid SandboxPolicy object")
+            })?,
+    };
+    SandboxPolicy::merge_floor_layers(&[parent_floor_layer, organization_layer])
+        .map_err(super::map_app_error)?;
     let key = super::idempotency_key_header(request.headers)?;
     if let Some(key) = key.as_deref() {
         crate::idempotency::validate_idempotency_key(key)?;
@@ -779,11 +790,20 @@ pub(super) async fn create_child_organization(
                 .map(str::to_string)
         });
     let floor = request.parent_policy_floor.unwrap_or_else(|| json!({}));
-    if serde_json::from_value::<SandboxPolicy>(floor.clone()).is_err() {
-        return Err(AuthError::validation(
-            "parent_policy_floor must be a valid SandboxPolicy object",
-        ));
-    }
+    let parent_floor_layer =
+        SandboxPolicy::from_json_value_structure(floor.clone()).map_err(|_| {
+            AuthError::validation("parent_policy_floor must be a valid SandboxPolicy object")
+        })?;
+    let policy = request.policy.unwrap_or_else(|| json!({}));
+    let organization_layer = match policy.get("sandbox_policy") {
+        None | Some(Value::Null) => SandboxPolicy::default(),
+        Some(sandbox_policy) => SandboxPolicy::from_json_value_structure(sandbox_policy.clone())
+            .map_err(|_| {
+                AuthError::validation("policy.sandbox_policy must be a valid SandboxPolicy object")
+            })?,
+    };
+    SandboxPolicy::merge_floor_layers(&[parent_floor_layer, organization_layer])
+        .map_err(super::map_app_error)?;
     let input = ProvisionOrganizationInput {
         parent_organization_id: Some(parent_organization_id.as_uuid()),
         slug,
@@ -794,7 +814,7 @@ pub(super) async fn create_child_organization(
         xtdb_cluster_id: request.xtdb_cluster_id,
         xtdb_isolation_mode: request.xtdb_isolation_mode,
         retention_days: request.retention_days.unwrap_or(90),
-        policy: request.policy.unwrap_or_else(|| json!({})),
+        policy,
         parent_policy_floor: floor,
     };
     let children_path = format!("/v1/organizations/{parent_uuid}/children");
@@ -891,16 +911,15 @@ pub(super) struct UpdatePolicyFloorRequest {
 }
 
 fn parse_proposed_policy_floor(value: &Value) -> Result<SandboxPolicy, AuthError> {
-    serde_json::from_value(value.clone()).map_err(|error| {
-        AuthError::validation(format!(
-            "parent_policy_floor is not a SandboxPolicy: {error}"
-        ))
-    })
+    parse_sandbox_policy(value, "parent_policy_floor")
 }
 
 fn parse_stored_policy_floor(value: Value) -> Result<SandboxPolicy, AuthError> {
-    serde_json::from_value(value).map_err(|error| {
-        AuthError::internal(format!("stored parent policy floor is invalid: {error}"))
+    SandboxPolicy::from_json_value_structure(value).map_err(|error| {
+        AuthError::internal(format!(
+            "stored parent policy floor is invalid: {}",
+            error.message()
+        ))
     })
 }
 
@@ -1471,7 +1490,7 @@ mod tests {
         assert!(
             error
                 .message()
-                .starts_with("parent_policy_floor is not a SandboxPolicy: ")
+                .starts_with("parent_policy_floor is not a valid SandboxPolicy: ")
         );
     }
 
@@ -1583,5 +1602,70 @@ mod tests {
         assert_eq!(error.code(), "INVALID_INVITATION_TOKEN");
         assert_eq!(error.message(), "invalid or expired invitation token");
         assert_eq!(error.reason(), None);
+    }
+    #[test]
+    fn strict_policy_floor_parsers_reject_cross_field_invalid_policies() {
+        for invalid in [
+            json!({"resources": {"cpu_cores": 0}}),
+            json!({"network": {"secret_proxy_bindings": [{
+                "mode": "base_url_rewrite",
+                "local_upstream_env": "API_URL",
+                "secret_id": "0193f1a0-7000-7000-8000-000000000002",
+                "upstream_url": "http://api.example.com/v1",
+                "inject_header": "x-api-key"
+            }]}}),
+            json!({"filesystem": {"workspace_mount": {"path": "/proc", "mode": "rw", "ephemeral": true}}}),
+            json!({"isolation": {"required_isolation_tier": "host_direct"}}),
+        ] {
+            let proposed = parse_proposed_policy_floor(&invalid);
+            assert!(
+                proposed.is_err(),
+                "proposed policy must be rejected: {invalid}"
+            );
+            if let Err(error) = proposed {
+                assert_eq!(error.status(), 422);
+                assert_eq!(error.code(), "VALIDATION_FAILED");
+            }
+            let stored = parse_stored_policy_floor(invalid.clone());
+            assert!(stored.is_err(), "stored policy must be rejected: {invalid}");
+            if let Err(error) = stored {
+                assert_eq!(error.status(), 500);
+                assert_eq!(error.code(), "INTERNAL_ERROR");
+            }
+        }
+    }
+    #[test]
+    fn policy_floor_layers_validate_only_after_effective_merge() {
+        let binding_layer = json!({"network": {"secret_proxy_bindings": [{
+            "mode": "ephemeral_ca_mitm",
+            "local_upstream_env": "HTTPS_PROXY",
+            "secret_id": "0193f1a0-7000-7000-8000-000000000002",
+            "upstream_url": "https://api.anthropic.com:443",
+            "inject_header": "x-api-key"
+        }]}});
+        let ca_layer = json!({"filesystem": {
+            "rootfs_read_only": true,
+            "read_only_mounts": ["/run/xfeat/ca-bundle.pem"]
+        }});
+        let parsed_binding = match parse_proposed_policy_floor(&binding_layer) {
+            Ok(policy) => policy,
+            Err(error) => panic!("binding layer must parse structurally: {}", error.message()),
+        };
+        let parsed_ca = match parse_stored_policy_floor(ca_layer) {
+            Ok(policy) => policy,
+            Err(error) => panic!(
+                "CA layer must parse structurally: {}",
+                error.reason().unwrap_or("")
+            ),
+        };
+        assert!(validate_policy_floor_not_weakened(&parsed_ca, &parsed_binding).is_ok());
+        assert!(validate_policy_floor_not_weakened(&parsed_binding, &parsed_ca).is_ok());
+        let Err(error) =
+            validate_policy_floor_not_weakened(&SandboxPolicy::default(), &parsed_binding)
+        else {
+            panic!("effective policy without CA mount must be rejected");
+        };
+        assert_eq!(error.status(), 422);
+        assert_eq!(error.code(), "INVALID_SANDBOX_POLICY");
     }
 }

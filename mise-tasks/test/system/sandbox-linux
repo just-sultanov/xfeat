@@ -126,7 +126,9 @@ main() {
   rm -rf "$work_directory/rootfs"
   mkdir -p "$work_directory/rootfs"
   tar -xzf "$alpine_archive" -C "$work_directory/rootfs"
-  mkdir -p "$work_directory/rootfs/workspace" "$work_directory/rootfs/run/xf5-host" "$work_directory/rootfs/sys/fs/cgroup"
+  mkdir -p "$work_directory/rootfs/workspace" "$work_directory/rootfs/run/xfeat" \
+    "$work_directory/rootfs/run/xf5-host" "$work_directory/rootfs/sys/fs/cgroup"
+  : > "$work_directory/rootfs/run/xfeat/ca-bundle.pem"
 
   mise exec -- zig cc -target x86_64-linux-musl -static -Os \
     -o "$work_directory/bin/xf5-probe" \

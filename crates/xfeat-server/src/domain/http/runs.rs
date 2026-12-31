@@ -248,6 +248,14 @@ pub(super) async fn create_task_run(
     let parent_floor = policy_floor(&summary.parent_policy_floor)?;
     let organization_policy = organization_sandbox_policy(&summary.policy)?;
     let project_policy = parse_sandbox_policy(&project.sandbox_policy, "project sandbox_policy")?;
+    let agent_policy = parse_sandbox_policy(&agent.sandbox_policy, "agent sandbox_policy")?;
+    SandboxPolicy::merge_floor_layers(&[
+        parent_floor.clone(),
+        organization_policy.clone(),
+        project_policy.clone(),
+        agent_policy,
+    ])
+    .map_err(map_app_error)?;
     let parent_layer = NodeSelector::from_sandbox_policy(&parent_floor, false);
     let organization_layer = NodeSelector::from_sandbox_policy(
         &organization_policy,
