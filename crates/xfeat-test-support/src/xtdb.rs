@@ -44,10 +44,12 @@
 //! `/var/lib/xtdb` volume and any fixture-owned network. [`XtdbVolume`] is an
 //! Arc-backed named Docker volume `xfeat-xtdb-data-<token>` mounted at
 //! `/var/lib/xtdb` when supplied; it is removed when its last handle drops
-//! after the fixture has removed the container. [`XtdbVolume::run_shell`] runs
-//! a one-off helper container from the pinned image with the same volume and
-//! `/bin/sh -c <script>`, removes the helper before returning, and reports the
-//! captured output and exit status.
+//! after the fixture has removed the container. [`XtdbLaunchOptions::with_tmpfs_data`]
+//! mounts a bounded memory-backed tmpfs at `/var/lib/xtdb` instead of the
+//! anonymous or named volume for fsync-sensitive benchmarks. [`XtdbVolume::run_shell`]
+//! runs a one-off helper container from the pinned image with the same volume
+//! and `/bin/sh -c <script>`, removes the helper before returning, and reports
+//! the captured output and exit status.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -92,6 +94,7 @@ const VOLUME_SHELL_CONTAINER_NAME_PREFIX: &str = "xfeat-xtdb-shell-";
 const NETWORK_NAME_PREFIX: &str = "xfeat-xtdb-net-";
 const VOLUME_NAME_PREFIX: &str = "xfeat-xtdb-data-";
 const DATA_DIRECTORY_PATH: &str = "/var/lib/xtdb";
+const DATA_TMPFS_OPTIONS: &str = "rw,size=512m,mode=1777";
 const SERVICE_LABEL_KEY: &str = "xfeat.test.service";
 const INSTANCE_LABEL_KEY: &str = "xfeat.test.instance";
 const MODE_LABEL_KEY: &str = "xfeat.test.mode";
@@ -312,6 +315,7 @@ impl fmt::Display for XtdbKafkaS3 {
 
 struct XtdbVolumeInner {
     name: String,
+    remove_on_drop: bool,
 }
 
 impl fmt::Debug for XtdbVolumeInner {
@@ -325,7 +329,9 @@ impl fmt::Debug for XtdbVolumeInner {
 
 impl Drop for XtdbVolumeInner {
     fn drop(&mut self) {
-        remove_named_volume_after_drop(self.name.clone());
+        if self.remove_on_drop {
+            remove_named_volume_after_drop(self.name.clone());
+        }
     }
 }
 
@@ -373,7 +379,10 @@ impl XtdbVolume {
             .await
             .map_err(|error| test_error(format!("failed to create xtdb volume {name}: {error}")))?;
         Ok(Self {
-            inner: Arc::new(XtdbVolumeInner { name }),
+            inner: Arc::new(XtdbVolumeInner {
+                name,
+                remove_on_drop: true,
+            }),
         })
     }
 
@@ -558,6 +567,9 @@ pub struct XtdbLaunchOptions {
     pub kafka_s3: Option<XtdbKafkaS3>,
     /// Optional named volume mounted at `/var/lib/xtdb`.
     pub volume: Option<XtdbVolume>,
+    /// Whether to mount a memory-backed tmpfs at `/var/lib/xtdb`. Mutually
+    /// exclusive with [`Self::volume`].
+    pub tmpfs_data: bool,
     /// Optional non-empty database skip list for `XTDB_SKIP_DBS`.
     pub skip_databases: Option<String>,
     /// Additional container environment entries applied after fixed entries.
@@ -573,6 +585,7 @@ impl XtdbLaunchOptions {
             network_name: None,
             kafka_s3: None,
             volume: None,
+            tmpfs_data: false,
             skip_databases: None,
             extra_environment: Vec::new(),
         }
@@ -618,6 +631,16 @@ impl XtdbLaunchOptions {
         self
     }
 
+    /// Uses a memory-backed tmpfs at `/var/lib/xtdb` instead of a volume.
+    ///
+    /// This avoids container-filesystem fsync latency for fsync-sensitive
+    /// benchmarks. Data is discarded when the container is removed.
+    #[must_use]
+    pub fn with_tmpfs_data(mut self) -> Self {
+        self.tmpfs_data = true;
+        self
+    }
+
     /// Sets the `XTDB_SKIP_DBS` value.
     #[must_use]
     pub fn with_skip_databases(mut self, databases: impl Into<String>) -> Self {
@@ -652,6 +675,11 @@ impl XtdbLaunchOptions {
                 self.mode.label()
             )));
         }
+        if self.tmpfs_data && self.volume.is_some() {
+            return Err(test_error(
+                "tmpfs data directory cannot be combined with a named volume",
+            ));
+        }
         if self
             .extra_environment
             .iter()
@@ -678,6 +706,7 @@ impl fmt::Debug for XtdbLaunchOptions {
             .field("network_name", &self.network_name)
             .field("kafka_s3", &self.kafka_s3)
             .field("volume", &self.volume)
+            .field("tmpfs_data", &self.tmpfs_data)
             .field("skip_databases", &self.skip_databases)
             .field("extra_environment_names", &extra_names)
             .finish()
@@ -687,8 +716,9 @@ impl fmt::Debug for XtdbLaunchOptions {
 /// Running XTDB container with typed endpoints and metadata.
 ///
 /// Dropping the fixture removes the container, its anonymous `/var/lib/xtdb`
-/// volume (when no named volume was supplied) and any fixture-owned network.
-/// A named volume handle is released only after the container is removed.
+/// volume (when neither a named volume nor tmpfs was supplied) and any
+/// fixture-owned network. A named volume handle is released only after the
+/// container is removed.
 pub struct XtdbFixture {
     container: ContainerAsync<GenericImage>,
     configuration: XtdbConfig,
@@ -772,6 +802,7 @@ impl XtdbFixture {
             network_name,
             kafka_s3,
             volume,
+            tmpfs_data,
             skip_databases,
             extra_environment,
         } = options;
@@ -793,6 +824,7 @@ impl XtdbFixture {
                 network_name: &network_name,
                 kafka_s3: kafka_s3.as_ref(),
                 volume_name: volume_name.as_deref(),
+                tmpfs_data,
                 skip_databases: skip_databases.as_deref(),
                 extra_environment: &extra_environment,
             },
@@ -1030,6 +1062,7 @@ struct ContainerRequestInput<'a> {
     network_name: &'a str,
     kafka_s3: Option<&'a XtdbKafkaS3>,
     volume_name: Option<&'a str>,
+    tmpfs_data: bool,
     skip_databases: Option<&'a str>,
     extra_environment: &'a [(String, String)],
 }
@@ -1044,10 +1077,16 @@ fn build_container_request(
         input.skip_databases,
         input.extra_environment,
     )?;
+    let tmpfs_data = input.tmpfs_data;
     let mut request = image
         .with_exposed_port(PGWIRE_PORT.tcp())
         .with_exposed_port(HEALTH_PORT.tcp())
-        .with_host_config_modifier(restrict_ports_to_loopback)
+        .with_host_config_modifier(move |host_config| {
+            restrict_ports_to_loopback(host_config);
+            if tmpfs_data {
+                configure_data_tmpfs(host_config);
+            }
+        })
         .with_container_name(format_container_name(input.instance_token))
         .with_label(SERVICE_LABEL_KEY, SERVICE_LABEL_VALUE)
         .with_label(INSTANCE_LABEL_KEY, input.instance_token)
@@ -1077,6 +1116,14 @@ fn restrict_ports_to_loopback(host_config: &mut HostConfig) {
             }]),
         );
     }
+}
+
+fn configure_data_tmpfs(host_config: &mut HostConfig) {
+    let tmpfs = host_config.tmpfs.get_or_insert_with(HashMap::new);
+    tmpfs.insert(
+        DATA_DIRECTORY_PATH.to_owned(),
+        DATA_TMPFS_OPTIONS.to_owned(),
+    );
 }
 
 async fn wait_until_ready(
@@ -1549,6 +1596,7 @@ mod tests {
                 network_name: &network_name,
                 kafka_s3: None,
                 volume_name: None,
+                tmpfs_data: false,
                 skip_databases: None,
                 extra_environment: &[],
             },
@@ -1625,6 +1673,7 @@ mod tests {
                 network_name: &network_name,
                 kafka_s3: None,
                 volume_name: Some(&volume_name),
+                tmpfs_data: false,
                 skip_databases: None,
                 extra_environment: &[],
             },
@@ -1637,6 +1686,76 @@ mod tests {
         assert_eq!(mount.mount_type(), MountType::Volume);
         assert_eq!(mount.source(), Some(volume_name.as_str()));
         assert_eq!(mount.target(), Some(DATA_DIRECTORY_PATH));
+        Ok(())
+    }
+
+    #[test]
+    fn container_request_with_tmpfs_data_configures_memory_backed_directory() -> TestResult<()> {
+        let token = generate_hex_token()?;
+        let network_name = format_network_name(&token);
+        let image = sample_image()?;
+        let request = build_container_request(
+            image,
+            &ContainerRequestInput {
+                instance_token: &token,
+                mode: XtdbMode::Local,
+                network_name: &network_name,
+                kafka_s3: None,
+                volume_name: None,
+                tmpfs_data: true,
+                skip_databases: None,
+                extra_environment: &[],
+            },
+        )?;
+        assert_eq!(request.mounts().count(), 0);
+        let host_config_modifier = request
+            .host_config_modifier()
+            .ok_or_else(|| test_error("host config modifier must be configured"))?;
+        let mut host_config = HostConfig::default();
+        host_config_modifier(&mut host_config);
+        assert_eq!(host_config.publish_all_ports, Some(false));
+        let tmpfs = host_config
+            .tmpfs
+            .as_ref()
+            .ok_or_else(|| test_error("tmpfs configuration must be present"))?;
+        assert_eq!(tmpfs.len(), 1);
+        assert_eq!(
+            tmpfs.get(DATA_DIRECTORY_PATH).map(String::as_str),
+            Some(DATA_TMPFS_OPTIONS)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn options_validation_accepts_tmpfs_data() {
+        let options = XtdbLaunchOptions::new(XtdbMode::Local).with_tmpfs_data();
+        assert!(options.validate().is_ok());
+        let debug = format!("{options:?}");
+        assert!(debug.contains("tmpfs_data: true"));
+    }
+
+    #[test]
+    fn options_validation_rejects_tmpfs_data_with_named_volume() -> TestResult<()> {
+        let test_volume = || XtdbVolume {
+            inner: Arc::new(XtdbVolumeInner {
+                name: "xfeat-xtdb-data-test-only".to_owned(),
+                remove_on_drop: false,
+            }),
+        };
+        XtdbLaunchOptions::new(XtdbMode::Local)
+            .with_volume(test_volume())
+            .validate()?;
+        let conflicting = XtdbLaunchOptions::new(XtdbMode::Local)
+            .with_tmpfs_data()
+            .with_volume(test_volume());
+        let error = conflicting
+            .validate()
+            .err()
+            .ok_or_else(|| test_error("tmpfs with a named volume must be rejected"))?;
+        assert_eq!(
+            error.to_string(),
+            "tmpfs data directory cannot be combined with a named volume"
+        );
         Ok(())
     }
 

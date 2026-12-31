@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Barrier;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use uuid::Uuid;
 
 use xfeat_test_support::stacks::SharedStack;
@@ -29,11 +29,16 @@ const DAG_EDGES_PER_WRITER: usize = 10;
 
 static STACK: SharedStack<XtdbFixture> = SharedStack::new();
 
-// The DAG CAS benchmark only uses the `!Local` node; bound its JVM heap so
-// hosted 4-CPU runners do not pay for unrelated Kafka/SeaweedFS services.
+// The DAG CAS benchmark only uses the `!Local` node. Keep its log/storage off
+// container-filesystem fsync, bound JVM threads to a 4-CPU runner, and use
+// C1 compilation so background C2 compiler threads do not starve the measured
+// transactions on a constrained CI runner.
 async fn start_local_xtdb() -> xfeat_test_support::TestResult<XtdbFixture> {
-    XtdbFixture::start_with(XtdbLaunchOptions::local().with_env("JDK_JAVA_OPTIONS", "-Xmx512m"))
-        .await
+    XtdbFixture::start_with(XtdbLaunchOptions::local().with_tmpfs_data().with_env(
+        "JDK_JAVA_OPTIONS",
+        "-Xms1g -Xmx1g -XX:+UseParallelGC -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=4",
+    ))
+    .await
 }
 
 fn test_error(message: impl Into<String>) -> TestError {
@@ -238,40 +243,44 @@ async fn read_dag_snapshot(
     project_id: Uuid,
 ) -> Result<(i64, Vec<Edge>), TestError> {
     // One query = one XTDB snapshot containing both the version and all edges.
-    let rows = client
-        .query(
-            &format!(
-                concat!(
-                    "SELECT CAST(d.version AS VARCHAR) AS version, ",
-                    "CAST(e.blocked_by_task_id AS VARCHAR) AS blocked_by_task_id, ",
-                    "CAST(e.task_id AS VARCHAR) AS task_id ",
-                    "FROM (SELECT version FROM dag_versions WHERE _id = {}) d ",
-                    "LEFT JOIN task_dependencies e ON e.project_id = UUID '{}'"
-                ),
-                sql_literal(scope_id),
-                project_id,
+    let messages = client
+        .simple_query(&format!(
+            concat!(
+                "SELECT CAST(d.version AS VARCHAR) AS version, ",
+                "CAST(e.blocked_by_task_id AS VARCHAR) AS blocked_by_task_id, ",
+                "CAST(e.task_id AS VARCHAR) AS task_id ",
+                "FROM (SELECT version FROM dag_versions WHERE _id = {}) d ",
+                "LEFT JOIN task_dependencies e ON e.project_id = UUID '{}'"
             ),
-            &[],
-        )
+            sql_literal(scope_id),
+            project_id,
+        ))
         .await?;
-    let first = rows
-        .first()
-        .ok_or_else(|| test_error(format!("dag_versions row {scope_id} not found")))?;
-    let version_text: String = first.try_get("version")?;
-    let version = version_text
-        .parse::<i64>()
-        .map_err(|error| test_error(format!("invalid version {version_text:?}: {error}")))?;
-    let mut edges = Vec::with_capacity(rows.len());
-    for row in rows {
-        let blocked_by_text: Option<String> = row.try_get("blocked_by_task_id")?;
-        let task_text: Option<String> = row.try_get("task_id")?;
+    let mut version = None;
+    let mut edges = Vec::new();
+    for message in messages {
+        let SimpleQueryMessage::Row(row) = message else {
+            continue;
+        };
+        if version.is_none() {
+            let version_text = row
+                .try_get("version")?
+                .ok_or_else(|| test_error(format!("dag_versions row {scope_id} has no version")))?;
+            version = Some(version_text.parse::<i64>().map_err(|error| {
+                test_error(format!("invalid version {version_text:?}: {error}"))
+            })?);
+        }
+        let blocked_by_text = row.try_get("blocked_by_task_id")?;
+        let task_text = row.try_get("task_id")?;
         if let (Some(blocked_by_text), Some(task_text)) = (blocked_by_text, task_text) {
             edges.push(Edge {
-                task_id: Uuid::parse_str(&task_text)?,
-                blocked_by_task_id: Uuid::parse_str(&blocked_by_text)?,
+                task_id: Uuid::parse_str(task_text)?,
+                blocked_by_task_id: Uuid::parse_str(blocked_by_text)?,
             });
         }
     }
+    let version =
+        version.ok_or_else(|| test_error(format!("dag_versions row {scope_id} not found")))?;
     Ok((version, edges))
 }
 
