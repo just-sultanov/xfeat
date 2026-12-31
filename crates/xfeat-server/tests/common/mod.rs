@@ -19,10 +19,6 @@ pub(crate) fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
 }
 
-pub(crate) fn required_env(name: &str) -> TestResult<String> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
-}
-
 pub(crate) fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }

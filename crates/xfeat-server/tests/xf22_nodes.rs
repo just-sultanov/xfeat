@@ -3,7 +3,8 @@
 //! CommitUsage `released -> committed_late`, Run-Scoped JWT intersection and
 //! zombie/stale-worker rejection on every active run-scoped RPC.
 //!
-//! Run with `mise run spike:xf22:test` against PostgreSQL 19 + XTDB 2.2.1.
+//! Run with `mise run test:integration -- -p xfeat-server` against
+//! PostgreSQL 19 + XTDB 2.2.1.
 
 #![allow(clippy::too_many_lines)]
 
@@ -20,8 +21,11 @@ use common::mock_s3::spawn_mock_s3;
 use common::nodes::{
     SeededNode, create_join_token, generate_csr, mtls_channel, public_tls_channel,
 };
-use common::postgres::{connect_owner, connect_pools, connect_superuser, reset_database, signer};
-use common::{TestResult, required_env, sql_literal, test_error};
+use common::postgres::{
+    connect_owner_from_config, connect_pools_from_config, connect_superuser_from_config,
+    reset_database, signer,
+};
+use common::{TestResult, sql_literal, test_error};
 use reqwest::StatusCode;
 use serde_json::json;
 use sqlx::PgPool;
@@ -39,12 +43,15 @@ use xfeat_server::worker::ca::NodeCertAuthority;
 use xfeat_server::worker::grpc::{EnrollRateLimiter, WorkerGrpcService, spawn_worker_grpc_server};
 use xfeat_server::{AuthService, BootstrapPolicy, IamService, spawn_api_server};
 use xfeat_store::{S3BlobStore, S3Client, S3Config};
+use xfeat_test_support::stacks::{PostgresXtdbLocalStack, SharedStack};
 use xfeat_xtdb::XtdbClient;
 
 const KEY_ID: &str = "xf22-k1";
 const KEY: [u8; 32] = [0x66; 32];
 const JWT_SEED: [u8; 32] = [0x22; 32];
 const PASSWORD: &str = "correct horse battery staple";
+
+static STACK: SharedStack<PostgresXtdbLocalStack> = SharedStack::new();
 
 #[allow(clippy::too_many_arguments)]
 async fn enroll_node(
@@ -210,21 +217,17 @@ async fn seed_run(
     Ok(run_id)
 }
 
-#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run spike:xf22:test"]
 #[tokio::test]
 async fn worker_registry_mtls_claim_prepare_fencing_and_usage() -> TestResult {
-    let owner = connect_owner("XFEAT_XF22_OWNER_URL", 2).await?;
-    let superuser = connect_superuser("XFEAT_XF22_SUPERUSER_URL", 2).await?;
+    let stack = STACK.get_or_try_init(PostgresXtdbLocalStack::start).await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
+    let owner = connect_owner_from_config(configuration, 2).await?;
+    let superuser = connect_superuser_from_config(configuration, 2).await?;
     reset_database(&owner, KEY_ID, KEY).await?;
-    let pools = connect_pools(
-        "XFEAT_XF22_APP_URL",
-        "XFEAT_XF22_PROJECTOR_URL",
-        "XFEAT_XF22_ADMIN_URL",
-        16,
-    )
-    .await?;
+    let pools = connect_pools_from_config(configuration, 16).await?;
     let signing = signer(KEY_ID, KEY);
-    let xtdb_port = required_env("XFEAT_XF22_XTDB_PORT")?.parse::<u16>()?;
+    let xtdb_port = stack.xtdb_config().pgwire_port();
 
     sqlx::query(
         "INSERT INTO xtdb_clusters \

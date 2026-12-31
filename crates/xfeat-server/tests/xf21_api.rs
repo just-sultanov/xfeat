@@ -2,7 +2,8 @@
 //! invitations, projects/effective policy, teams/team_memberships, agents,
 //! tasks/DAG, runs/cancel/manifest and audit events.
 //!
-//! Run with `mise run spike:xf21:test` against PostgreSQL 19 + XTDB 2.2.1.
+//! Run with `mise run test:integration -- -p xfeat-server` against
+//! PostgreSQL 19 + XTDB 2.2.1.
 
 #![allow(clippy::too_many_lines)]
 
@@ -24,8 +25,11 @@ use common::http::{
     Reply, auth_headers, build_router, http_client, send_delete, send_get, send_patch_json,
     send_post_json,
 };
-use common::postgres::{connect_owner, connect_pools, connect_superuser, reset_database, signer};
-use common::{SESSION_COOKIE, TestResult, required_env, test_error};
+use common::postgres::{
+    connect_owner_from_config, connect_pools_from_config, connect_superuser_from_config,
+    reset_database, signer,
+};
+use common::{SESSION_COOKIE, TestResult, test_error};
 use ed25519_dalek::Signer;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -38,6 +42,7 @@ use xfeat_server::{
     AuthMode, AuthService, AuthServiceConfig, BootstrapPolicy, IamService, OidcConfig,
     RateLimitPolicy, spawn_api_server,
 };
+use xfeat_test_support::stacks::{PostgresXtdbLocalStack, SharedStack};
 use xfeat_xtdb::{XtdbTenantRouter, organization_database_name};
 
 const KEY_ID: &str = "xf21-k1";
@@ -48,6 +53,8 @@ const RACE_PASSWORD: &str = "race-password";
 const INVALID_TOKEN_PASSWORD: &str = "not-a-token";
 const OIDC_ISSUER: &str = "https://idp.example";
 const OIDC_CLIENT_ID: &str = "xfeat-web";
+
+static STACK: SharedStack<PostgresXtdbLocalStack> = SharedStack::new();
 
 fn local_config() -> AuthServiceConfig {
     AuthServiceConfig {
@@ -232,19 +239,15 @@ async fn xtdb_version(
         .map_err(|error| test_error(error.to_string()))
 }
 
-#[ignore = "requires PostgreSQL 19 + XTDB 2.2.1; run mise run spike:xf21:test"]
 #[tokio::test]
 async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestResult {
-    let owner_pool = connect_owner("XFEAT_XF21_OWNER_URL", 2).await?;
-    let superuser = connect_superuser("XFEAT_XF21_SUPERUSER_URL", 2).await?;
+    let stack = STACK.get_or_try_init(PostgresXtdbLocalStack::start).await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
+    let owner_pool = connect_owner_from_config(configuration, 2).await?;
+    let superuser = connect_superuser_from_config(configuration, 2).await?;
     reset_database(&owner_pool, KEY_ID, KEY).await?;
-    let pools = connect_pools(
-        "XFEAT_XF21_APP_URL",
-        "XFEAT_XF21_PROJECTOR_URL",
-        "XFEAT_XF21_ADMIN_URL",
-        12,
-    )
-    .await?;
+    let pools = connect_pools_from_config(configuration, 12).await?;
     let signing = signer(KEY_ID, KEY);
     let auth = AuthService::new(local_config(), Arc::clone(&pools), Arc::clone(&signing))
         .map_err(|error| test_error(error.to_string()))?;
@@ -256,9 +259,7 @@ async fn domain_api_organizations_projects_teams_tasks_dag_and_audit() -> TestRe
     )
     .execute(&owner_pool)
     .await?;
-    let xtdb_port = required_env("XFEAT_XF21_XTDB_PORT")?
-        .parse::<u16>()
-        .map_err(|error| test_error(error.to_string()))?;
+    let xtdb_port = stack.xtdb_config().pgwire_port();
     let router = build_router(&pools, xtdb_port, "xf21-local-shared", "xf21-dsn").await?;
     let iam = IamService::new(auth.clone())
         .with_xtdb(Arc::clone(&router))
