@@ -9,6 +9,7 @@
 use std::error::Error;
 
 pub mod images;
+pub mod kafka;
 pub mod postgres;
 pub mod seaweedfs;
 
