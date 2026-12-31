@@ -21,7 +21,8 @@
 - Base commit: `2b7ace4` (`main` at task start; spike changes are in the same change as this record).
 - Host: Ubuntu 22.04.5 LTS, Linux `6.8.0-163-generic` x86_64, non-root user (no passwordless `sudo`), Docker `29.9.3`, containerd/ctr `2.4.2`, `/dev/kvm` and `/dev/fuse` accessible.
 - Toolchain from `rust-toolchain.toml` / `mise.toml`: Rust `1.100.1`, `zig 0.17.1`, `zstd` from the host, `python3 3.15.3`.
-- Pinned artifacts verified by SHA-256 in `mise run sandbox:linux-spike`:
+- Historical evidence note: the results below were recorded on 2026-12-28 under the former spike harness `mise run spike:xf5:test` (alias `sandbox:linux-spike`, removed in `XF-157`). The current system task is `mise run test:system:sandbox-linux`; execution during the `XF-157` migration is `[REQUIRES VERIFICATION]` because it needs a Linux x86_64 host with Docker, `/usr/bin/containerd`, `/usr/bin/ctr`, `/dev/kvm`, `/dev/vhost-vsock` and `/dev/fuse` and was not re-run on the macOS arm64 authoring host. The historical logs below are preserved as recorded (they show the fixed spike ports, for example TCP `17413`/`5432`/`5433` and vsock `5001`/`5002`); the migrated test uses dynamic host TCP and vsock ports with the same assertions.
+- Pinned artifacts verified by SHA-256 in `mise run test:system:sandbox-linux`:
   - gVisor `release-20261228.0` (`gvisor-x86_64.tar.zstd`) — SHA-256 `aa9c5deff6f0c112ebccf9342ecf595a875e4a94fc576ae723cdec42a627834d`; `runsc version release-20261228.0`; sandbox kernel `4.19.0-gvisor`;
   - Kata Containers `4.5.0` Go-shim static tarball (`kata-go-static-4.5.0-amd64.tar.zst`) — SHA-256 `f4159b24c3057f8426f4054cec3cd3721aa6b050b0ca836a3f2e3bf64f213dcf`; `kata-runtime 4.5.0` commit `9320643bebdd1a668e3924dca2763521047f418c`; guest kernel `6.18.62` (Ubuntu resolute image);
   - Alpine minirootfs `3.24.4` x86_64 — SHA-256 `cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012`, used as OCI rootfs with the static x86_64 musl guest probe;
@@ -30,19 +31,19 @@
 
 ## Reproduction
 
-From the repository root on Linux x86_64 with Docker, `/usr/bin/containerd`, `/usr/bin/ctr`, `/dev/kvm`, `/dev/vhost-vsock` and `/dev/fuse` available:
+The following commands reproduce the historical check from the repository root on Linux x86_64 with Docker, `/usr/bin/containerd`, `/usr/bin/ctr`, `/dev/kvm`, `/dev/vhost-vsock` and `/dev/fuse` available; current execution is `[REQUIRES VERIFICATION]` on hosts without those prerequisites, including the macOS arm64 authoring host used for the `XF-157` migration:
 
 ```bash
-mise run sandbox:linux-spike
+mise run test:system:sandbox-linux
 mise run check
 ```
 
-`mise run sandbox:linux-spike` downloads/verifies the three pinned artifacts into `target/xf5-spike/cache/`, extracts gVisor and Kata, builds the Alpine rootfs, compiles the static guest probe (`crates/xfeat-sandbox/guest/xf5_probe.c`) and host `AF_VSOCK` listener helper (`crates/xfeat-sandbox/guest/xf5_vsock_host.c`), runs the `xfeat-sandbox` library tests, then executes the `tests/linux_spike.rs` integration tests:
+`mise run test:system:sandbox-linux` downloads/verifies the three pinned artifacts into the task-managed `target/system-tests/sandbox-linux-<token>/cache/`, extracts gVisor and Kata, builds the Alpine rootfs, compiles the static guest probe (`crates/xfeat-sandbox/guest/xf5_probe.c`) and host `AF_VSOCK` listener helper (`crates/xfeat-sandbox/guest/xf5_vsock_host.c`), runs the `xfeat-sandbox` library tests, then executes the `crates/xfeat-system-tests/tests/sandbox_linux.rs` system tests:
 
 1. `gvisor_blocks_network_and_uses_per_sandbox_host_unix_gateway` on the host with `runsc --ignore-cgroups --network=none`;
 2. `kata_microvm_isolated_and_parallel_vsock_listeners_reject_neighbors` inside the pinned privileged Debian lab (`containerd --runtime io.containerd.kata.v2`).
 
-The harness implementation lives in `crates/xfeat-sandbox`; the Linux runtime/binding contract (`KATA_RUNTIME`, `KATA_ISOLATION_TIER`, `GVISOR_RUNTIME`, `GVISOR_ISOLATION_TIER`, `GVISOR_HOST_UDS_OPEN_FLAG`, `HostVsockBinding`) is in `crates/xfeat-sandbox/src/lib.rs`.
+The Linux driver lives in `crates/xfeat-system-tests/tests/sandbox_linux.rs`; the guest C fixtures remain in `crates/xfeat-sandbox/guest/`, and the Linux runtime/binding contract (`KATA_RUNTIME`, `KATA_ISOLATION_TIER`, `GVISOR_RUNTIME`, `GVISOR_ISOLATION_TIER`, `GVISOR_HOST_UDS_OPEN_FLAG`, `HostVsockBinding`) is in `crates/xfeat-sandbox/src/lib.rs`.
 
 ## Evidence
 
@@ -150,7 +151,7 @@ The Linux driver selection keeps ADR-0009 unchanged: Kata (`microvm`) with KVM a
 
 ## Outcome
 
-**go** — the Linux sandbox matrix from ADR-0009 is validated with the tracked `mise run sandbox:linux-spike` harness:
+**go** — the Linux sandbox matrix from ADR-0009 was validated on 2026-12-28 with the historical spike harness (now tracked as the `mise run test:system:sandbox-linux` system task):
 
 - gVisor runs rootless with read-only rootfs, writable ephemeral `/workspace`, default-deny network (`--network=none`), and a per-sandbox host Unix-socket gateway that is blocked by default and works with `--host-uds=open` plus an absolute root path.
 - Kata Containers runs a microVM with read-only rootfs, writable ephemeral `/workspace`, memory/CPU limits, default-deny network, and a host-side `vsock` listener that checks `sockaddr_vm.svm_cid == guest_cid` on every `accept()`.

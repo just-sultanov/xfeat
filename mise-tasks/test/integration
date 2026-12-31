@@ -6,4 +6,26 @@ set -euo pipefail
 repository_root="$(git rev-parse --show-toplevel)"
 cd "$repository_root"
 
-mise exec -- cargo test --locked --test '*' "$@"
+package_selected=0
+seen_separator=0
+if [ "$#" -gt 0 ]; then
+  for argument in "$@"; do
+    if [ "$seen_separator" -eq 1 ]; then
+      continue
+    fi
+    case "$argument" in
+      --)
+        seen_separator=1
+        ;;
+      -p|-p*|--package|--package=*)
+        package_selected=1
+        ;;
+    esac
+  done
+fi
+
+if [ "$package_selected" -eq 1 ]; then
+  mise exec -- cargo test --locked --test '*' "$@"
+else
+  mise exec -- cargo test --workspace --exclude xfeat-system-tests --locked --test '*' "$@"
+fi
