@@ -8853,7 +8853,11 @@ dependencies = [
 name = "xfeat-test-support"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "getrandom 0.4.4",
+ "hmac",
+ "reqwest 0.12.28",
+ "sha2 0.11.3",
  "sqlx",
  "testcontainers",
  "tokio",
