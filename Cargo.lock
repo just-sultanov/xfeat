@@ -8917,6 +8917,7 @@ dependencies = [
  "tokio-postgres",
  "uuid",
  "xfeat-pg",
+ "xfeat-test-support",
 ]
 
 [[package]]

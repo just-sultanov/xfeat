@@ -44,7 +44,10 @@
 //! `/var/lib/xtdb` volume and any fixture-owned network. [`XtdbVolume`] is an
 //! Arc-backed named Docker volume `xfeat-xtdb-data-<token>` mounted at
 //! `/var/lib/xtdb` when supplied; it is removed when its last handle drops
-//! after the fixture has removed the container.
+//! after the fixture has removed the container. [`XtdbVolume::run_shell`] runs
+//! a one-off helper container from the pinned image with the same volume and
+//! `/bin/sh -c <script>`, removes the helper before returning, and reports the
+//! captured output and exit status.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -85,12 +88,19 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(180);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const READINESS_RETRY_INTERVAL: Duration = Duration::from_millis(300);
 const CONTAINER_NAME_PREFIX: &str = "xfeat-xtdb-";
+const VOLUME_SHELL_CONTAINER_NAME_PREFIX: &str = "xfeat-xtdb-shell-";
 const NETWORK_NAME_PREFIX: &str = "xfeat-xtdb-net-";
 const VOLUME_NAME_PREFIX: &str = "xfeat-xtdb-data-";
 const DATA_DIRECTORY_PATH: &str = "/var/lib/xtdb";
 const SERVICE_LABEL_KEY: &str = "xfeat.test.service";
 const INSTANCE_LABEL_KEY: &str = "xfeat.test.instance";
 const MODE_LABEL_KEY: &str = "xfeat.test.mode";
+const ROLE_LABEL_KEY: &str = "xfeat.test.role";
+const VOLUME_LABEL_KEY: &str = "xfeat.test.volume";
+const VOLUME_SHELL_ROLE_LABEL_VALUE: &str = "volume-shell";
+const VOLUME_SHELL_ENTRYPOINT: &str = "/bin/sh";
+const VOLUME_SHELL_TIMEOUT: Duration = Duration::from_secs(120);
+const VOLUME_SHELL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONFIG_MODE: u32 = 0o644;
 const NODE_STARTED_MESSAGE: &str = "Node started";
 const NO_PROXY_ENV: &str = "NO_PROXY";
@@ -371,6 +381,106 @@ impl XtdbVolume {
     #[must_use]
     pub fn name(&self) -> &str {
         &self.inner.name
+    }
+
+    /// Runs a one-off shell command with this volume mounted at `/var/lib/xtdb`.
+    ///
+    /// A temporary helper container starts from the pinned XTDB image with
+    /// entrypoint `/bin/sh` and command `-c <script>`. The helper mounts the
+    /// named volume at `/var/lib/xtdb`, captures combined stdout and stderr,
+    /// requires a zero exit status, and is removed before this method returns
+    /// on success and on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when random bytes cannot be generated, the pinned image
+    /// reference cannot be parsed, the helper container cannot start, logs
+    /// cannot be read, the script does not exit with status zero within the
+    /// helper timeout, or helper-container removal fails.
+    pub async fn run_shell(&self, script: &str) -> TestResult<String> {
+        let instance_token = generate_hex_token()?;
+        let image = crate::images::generic_image(crate::images::XTDB).map_err(|error| {
+            test_error(format!("failed to parse xtdb image reference: {error}"))
+        })?;
+        let request = build_volume_shell_request(image, &self.inner.name, &instance_token, script);
+        let container = request.start().await.map_err(|error| {
+            test_error(format!(
+                "failed to start xtdb volume shell container: {error}"
+            ))
+        })?;
+        let outcome = read_volume_shell_output(&container).await;
+        let cleanup = container.rm().await;
+        match (outcome, cleanup) {
+            (Ok(output), Ok(())) => Ok(output),
+            (Ok(_), Err(error)) => Err(test_error(format!(
+                "failed to remove xtdb volume shell container: {error}"
+            ))),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup_error)) => Err(test_error(format!(
+                "{error}; failed to remove xtdb volume shell container: {cleanup_error}"
+            ))),
+        }
+    }
+}
+
+fn build_volume_shell_request(
+    image: GenericImage,
+    volume_name: &str,
+    instance_token: &str,
+    script: &str,
+) -> ContainerRequest<GenericImage> {
+    image
+        .with_entrypoint(VOLUME_SHELL_ENTRYPOINT)
+        .with_mount(Mount::volume_mount(volume_name, DATA_DIRECTORY_PATH))
+        .with_container_name(format_volume_shell_container_name(instance_token))
+        .with_host_config_modifier(|host_config| host_config.publish_all_ports = Some(false))
+        .with_label(SERVICE_LABEL_KEY, SERVICE_LABEL_VALUE)
+        .with_label(INSTANCE_LABEL_KEY, instance_token)
+        .with_label(ROLE_LABEL_KEY, VOLUME_SHELL_ROLE_LABEL_VALUE)
+        .with_label(VOLUME_LABEL_KEY, volume_name)
+        .with_cmd(["-c", script])
+}
+
+async fn read_volume_shell_output(container: &ContainerAsync<GenericImage>) -> TestResult<String> {
+    let exit_code = wait_for_volume_shell_exit(container).await?;
+    let (stdout, stderr) = read_logs(container).await?;
+    let output = combine_logs(&stdout, &stderr);
+    match exit_code {
+        Some(0) => Ok(output),
+        exit_code => Err(volume_shell_failure_error(exit_code, &output)),
+    }
+}
+
+async fn wait_for_volume_shell_exit(
+    container: &ContainerAsync<GenericImage>,
+) -> TestResult<Option<i64>> {
+    let deadline = tokio::time::Instant::now() + VOLUME_SHELL_TIMEOUT;
+    loop {
+        match container.exit_code().await {
+            Ok(Some(exit_code)) => return Ok(Some(exit_code)),
+            Ok(None) => {}
+            Err(error) => {
+                return Err(test_error(format!(
+                    "failed to inspect xtdb volume shell container exit code: {error}"
+                )));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep_until(tokio::time::Instant::now() + VOLUME_SHELL_POLL_INTERVAL).await;
+    }
+}
+
+fn volume_shell_failure_error(exit_code: Option<i64>, output: &str) -> crate::TestError {
+    match exit_code {
+        Some(code) => test_error(format!(
+            "xtdb volume shell command failed with exit code {code}: {output}"
+        )),
+        None => test_error(format!(
+            "xtdb volume shell command did not report a status code within {}s: {output}",
+            VOLUME_SHELL_TIMEOUT.as_secs()
+        )),
     }
 }
 
@@ -1189,6 +1299,10 @@ fn format_volume_name(instance_token: &str) -> String {
     format!("{VOLUME_NAME_PREFIX}{instance_token}")
 }
 
+fn format_volume_shell_container_name(instance_token: &str) -> String {
+    format!("{VOLUME_SHELL_CONTAINER_NAME_PREFIX}{instance_token}")
+}
+
 fn generate_hex_token() -> TestResult<String> {
     let mut bytes = [0_u8; TOKEN_BYTES];
     getrandom::fill(&mut bytes)
@@ -1936,5 +2050,80 @@ mod tests {
         assert!(redacted.contains("started with"));
         assert!(redacted.contains("secret"));
         Ok(())
+    }
+
+    #[test]
+    fn volume_shell_request_uses_pinned_image_mount_shell_and_labels() -> TestResult<()> {
+        let token = generate_hex_token()?;
+        let volume_name = format_volume_name(&token);
+        let script = "printf 'ok' > /var/lib/xtdb/value; cat /var/lib/xtdb/value";
+        let request = build_volume_shell_request(sample_image()?, &volume_name, &token, script);
+
+        assert_eq!(request.descriptor(), crate::images::XTDB);
+        assert_eq!(request.entrypoint(), Some(VOLUME_SHELL_ENTRYPOINT));
+        assert_eq!(
+            request
+                .cmd()
+                .map(|entry| entry.to_string())
+                .collect::<Vec<_>>(),
+            vec!["-c".to_owned(), script.to_owned()]
+        );
+        let expected_name = format_volume_shell_container_name(&token);
+        assert_eq!(
+            request.container_name().as_deref(),
+            Some(expected_name.as_str())
+        );
+        assert_eq!(expected_name, format!("xfeat-xtdb-shell-{token}"));
+        assert_eq!(
+            request.labels().get(SERVICE_LABEL_KEY).map(String::as_str),
+            Some(SERVICE_LABEL_VALUE)
+        );
+        assert_eq!(
+            request.labels().get(INSTANCE_LABEL_KEY).map(String::as_str),
+            Some(token.as_str())
+        );
+        assert_eq!(
+            request.labels().get(ROLE_LABEL_KEY).map(String::as_str),
+            Some(VOLUME_SHELL_ROLE_LABEL_VALUE)
+        );
+        assert_eq!(
+            request.labels().get(VOLUME_LABEL_KEY).map(String::as_str),
+            Some(volume_name.as_str())
+        );
+        let host_config_modifier = request
+            .host_config_modifier()
+            .ok_or_else(|| test_error("host config modifier must be configured"))?;
+        let mut host_config = HostConfig {
+            publish_all_ports: Some(true),
+            ..HostConfig::default()
+        };
+        host_config_modifier(&mut host_config);
+        assert_eq!(host_config.publish_all_ports, Some(false));
+        let mounts: Vec<_> = request.mounts().collect();
+        assert_eq!(mounts.len(), 1, "helper must mount one named volume");
+        let mount = mounts
+            .first()
+            .ok_or_else(|| test_error("named volume mount must be present"))?;
+        assert_eq!(mount.mount_type(), MountType::Volume);
+        assert_eq!(mount.source(), Some(volume_name.as_str()));
+        assert_eq!(mount.target(), Some(DATA_DIRECTORY_PATH));
+        assert!(request.expose_ports().is_empty());
+        assert_eq!(request.ready_conditions().len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn volume_shell_failure_error_contains_exit_code_and_combined_output() {
+        let failure = volume_shell_failure_error(Some(7), "stdout line\nstderr line");
+        let message = failure.to_string();
+        assert!(message.contains("exit code 7"));
+        assert!(message.contains("stdout line"));
+        assert!(message.contains("stderr line"));
+
+        let missing = volume_shell_failure_error(None, "partial output");
+        let message = missing.to_string();
+        assert!(message.contains("status code"));
+        assert!(message.contains("120s"));
+        assert!(message.contains("partial output"));
     }
 }

@@ -5,7 +5,11 @@
 //! `xfeat-blobs` and `xfeat-xtdb` buckets and an independent WORM perimeter
 //! for the Object-Locked `xfeat-audit-worm` bucket. Each perimeter receives
 //! freshly generated ephemeral S3 credentials (16 random bytes encoded as 32
-//! lowercase hexadecimal characters) and dynamic loopback-only host ports.
+//! lowercase hexadecimal characters) and a dynamic loopback-only S3 host port;
+//! the data perimeter also exposes its filer HTTP port `8888/tcp` on a second
+//! dynamic loopback-only host port, available through
+//! [`SeaweedFsFixture::data_filer_endpoint`]. The WORM perimeter publishes only
+//! its S3 port and remains S3-only in [`SeaweedFsPerimeter`].
 //!
 //! Readiness waits for the S3 gateway to answer `GET /` with HTTP status
 //! `403` through `WaitFor::http` and an explicit startup timeout; there are no
@@ -52,6 +56,8 @@ pub const DATA_NETWORK_ALIAS: &str = "seaweedfs";
 pub const WORM_NETWORK_ALIAS: &str = "s3worm";
 /// Container S3 gateway port published on a dynamic loopback host port.
 pub const S3_PORT: u16 = 8333;
+/// Container filer HTTP port published on a second dynamic loopback host port for the data perimeter.
+pub const FILER_PORT: u16 = 8888;
 /// S3 region configured for both perimeters.
 pub const S3_REGION: &str = "us-east-1";
 
@@ -219,6 +225,7 @@ pub struct SeaweedFsFixture {
     worm: ContainerAsync<GenericImage>,
     configuration: SeaweedFsConfig,
     network_name: String,
+    data_filer_endpoint: SocketAddr,
 }
 
 impl fmt::Debug for SeaweedFsFixture {
@@ -228,6 +235,7 @@ impl fmt::Debug for SeaweedFsFixture {
             .field("data_container_id", &self.data.id())
             .field("worm_container_id", &self.worm.id())
             .field("network_name", &self.network_name)
+            .field("data_filer_endpoint", &self.data_filer_endpoint)
             .field("config", &self.configuration)
             .finish_non_exhaustive()
     }
@@ -237,10 +245,11 @@ impl fmt::Display for SeaweedFsFixture {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "SeaweedFsFixture {{ data_container_id: {}, worm_container_id: {}, network_name: {}, config: {} }}",
+            "SeaweedFsFixture {{ data_container_id: {}, worm_container_id: {}, network_name: {}, data_filer_endpoint: {}, config: {} }}",
             self.data.id(),
             self.worm.id(),
             self.network_name,
+            self.data_filer_endpoint,
             self.configuration
         )
     }
@@ -296,6 +305,12 @@ impl SeaweedFsFixture {
     #[must_use]
     pub fn network_name(&self) -> &str {
         &self.network_name
+    }
+
+    /// Returns the data perimeter's loopback HTTP filer endpoint on its dynamic host port.
+    #[must_use]
+    pub fn data_filer_endpoint(&self) -> SocketAddr {
+        self.data_filer_endpoint
     }
 
     /// Returns the Docker container identifier for `role`.
@@ -392,6 +407,13 @@ async fn start_fixture(
     let data_endpoint = data.get_endpoint(S3_PORT.tcp()).await.map_err(|error| {
         container_error("failed to resolve seaweedfs data endpoint", error, &secrets)
     })?;
+    let data_filer_endpoint = data.get_endpoint(FILER_PORT.tcp()).await.map_err(|error| {
+        container_error(
+            "failed to resolve seaweedfs data filer endpoint",
+            error,
+            &secrets,
+        )
+    })?;
     let worm_endpoint = worm.get_endpoint(S3_PORT.tcp()).await.map_err(|error| {
         container_error("failed to resolve seaweedfs worm endpoint", error, &secrets)
     })?;
@@ -416,6 +438,7 @@ async fn start_fixture(
         worm,
         configuration,
         network_name,
+        data_filer_endpoint,
     })
 }
 
@@ -446,9 +469,16 @@ fn build_role_request(
     instance_token: &str,
     network_name: &str,
 ) -> ContainerRequest<GenericImage> {
+    let image = image.with_exposed_port(S3_PORT.tcp());
+    let image = if role == SeaweedFsRole::Data {
+        image.with_exposed_port(FILER_PORT.tcp())
+    } else {
+        image
+    };
     image
-        .with_exposed_port(S3_PORT.tcp())
-        .with_host_config_modifier(restrict_s3_port_to_loopback)
+        .with_host_config_modifier(move |host_config| {
+            restrict_ports_to_loopback(role, host_config);
+        })
         .with_ready_conditions(vec![WaitFor::http(
             HttpWaitStrategy::new("/")
                 .with_port(S3_PORT.tcp())
@@ -611,16 +641,22 @@ fn worm_bucket_script() -> String {
     format!("s3.bucket.create -name {AUDIT_WORM_BUCKET} -withLock")
 }
 
-fn restrict_s3_port_to_loopback(host_config: &mut HostConfig) {
+fn restrict_ports_to_loopback(role: SeaweedFsRole, host_config: &mut HostConfig) {
     host_config.publish_all_ports = Some(false);
     let bindings = host_config.port_bindings.get_or_insert_with(HashMap::new);
-    bindings.insert(
-        format!("{S3_PORT}/tcp"),
-        Some(vec![PortBinding {
-            host_ip: Some(LOOPBACK_HOST.to_owned()),
-            host_port: Some(String::new()),
-        }]),
-    );
+    let ports: &[u16] = match role {
+        SeaweedFsRole::Data => &[S3_PORT, FILER_PORT],
+        SeaweedFsRole::Worm => &[S3_PORT],
+    };
+    for port in ports {
+        bindings.insert(
+            format!("{port}/tcp"),
+            Some(vec![PortBinding {
+                host_ip: Some(LOOPBACK_HOST.to_owned()),
+                host_port: Some(String::new()),
+            }]),
+        );
+    }
 }
 
 fn format_endpoint(endpoint: SocketAddr) -> String {
@@ -662,6 +698,7 @@ mod tests {
         assert_eq!(DATA_NETWORK_ALIAS, "seaweedfs");
         assert_eq!(WORM_NETWORK_ALIAS, "s3worm");
         assert_eq!(S3_PORT, 8333);
+        assert_eq!(FILER_PORT, 8888);
         assert_eq!(S3_REGION, "us-east-1");
     }
 
@@ -755,24 +792,51 @@ mod tests {
     }
 
     #[test]
-    fn host_config_modifier_publishes_only_dynamic_loopback_s3_port() -> TestResult<()> {
-        let mut host_config = HostConfig::default();
-        restrict_s3_port_to_loopback(&mut host_config);
-        assert_eq!(host_config.publish_all_ports, Some(false));
-        let bindings = host_config
+    fn host_config_modifier_publishes_only_dynamic_loopback_ports_per_role() -> TestResult<()> {
+        let mut data_host_config = HostConfig::default();
+        restrict_ports_to_loopback(SeaweedFsRole::Data, &mut data_host_config);
+        assert_eq!(data_host_config.publish_all_ports, Some(false));
+        let bindings = data_host_config
             .port_bindings
             .as_ref()
-            .ok_or_else(|| test_error("port bindings must be configured"))?;
-        assert_eq!(bindings.len(), 1, "only the S3 port must be bound");
+            .ok_or_else(|| test_error("data port bindings must be configured"))?;
+        assert_eq!(
+            bindings.len(),
+            2,
+            "data perimeter must bind S3 and filer ports"
+        );
+        for port in [S3_PORT, FILER_PORT] {
+            let key = format!("{port}/tcp");
+            let entries = bindings
+                .get(&key)
+                .ok_or_else(|| test_error(format!("port binding {key} must be present")))?
+                .as_ref()
+                .ok_or_else(|| test_error(format!("port binding {key} list must be present")))?;
+            assert_eq!(entries.len(), 1, "port must have one host binding");
+            let binding = entries
+                .first()
+                .ok_or_else(|| test_error("port binding must exist"))?;
+            assert_eq!(binding.host_ip.as_deref(), Some(LOOPBACK_HOST));
+            assert_eq!(binding.host_port.as_deref(), Some(""));
+        }
+
+        let mut worm_host_config = HostConfig::default();
+        restrict_ports_to_loopback(SeaweedFsRole::Worm, &mut worm_host_config);
+        assert_eq!(worm_host_config.publish_all_ports, Some(false));
+        let bindings = worm_host_config
+            .port_bindings
+            .as_ref()
+            .ok_or_else(|| test_error("worm port bindings must be configured"))?;
+        assert_eq!(bindings.len(), 1, "only the WORM S3 port must be bound");
         let entries = bindings
             .get("8333/tcp")
-            .ok_or_else(|| test_error("S3 port binding must be present"))?
+            .ok_or_else(|| test_error("WORM S3 port binding must be present"))?
             .as_ref()
-            .ok_or_else(|| test_error("S3 port binding list must be present"))?;
-        assert_eq!(entries.len(), 1, "S3 port must have one host binding");
+            .ok_or_else(|| test_error("WORM S3 port binding list must be present"))?;
+        assert_eq!(entries.len(), 1, "WORM S3 port must have one host binding");
         let binding = entries
             .first()
-            .ok_or_else(|| test_error("S3 port binding must exist"))?;
+            .ok_or_else(|| test_error("WORM S3 port binding must exist"))?;
         assert_eq!(binding.host_ip.as_deref(), Some(LOOPBACK_HOST));
         assert_eq!(binding.host_port.as_deref(), Some(""));
         Ok(())
