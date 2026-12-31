@@ -10,4 +10,5 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+xfeat-sandbox.workspace = true
 xfeat-test-support.workspace = true

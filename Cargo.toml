@@ -89,6 +89,7 @@ xfeat-core = { path = "crates/xfeat-core" }
 xfeat-pg = { path = "crates/xfeat-pg" }
 xfeat-proto = { path = "crates/xfeat-proto" }
 xfeat-runtime = { path = "crates/xfeat-runtime" }
+xfeat-sandbox = { path = "crates/xfeat-sandbox" }
 xfeat-secrets = { path = "crates/xfeat-secrets" }
 xfeat-store = { path = "crates/xfeat-store" }
 xfeat-test-support = { path = "crates/xfeat-test-support" }

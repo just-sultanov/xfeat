@@ -8,6 +8,11 @@
 //! aligned with `xfeat-test-support`. Later suites add their Rust fixtures and
 //! drivers here.
 
+/// Returns whether a disposable-container marker permits touching container-global paths such as `/dev/log`.
+pub fn lab_container_log_capture_allowed(docker_marker: bool, container_marker: bool) -> bool {
+    docker_marker || container_marker
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +21,8 @@ mod tests {
 
     use xfeat_test_support::images::{ALL, KAFKA, POSTGRES, SEAWEEDFS, XTDB};
     use xfeat_test_support::{TestResult, test_error};
+
+    use super::lab_container_log_capture_allowed;
 
     const FORBIDDEN_ENVIRONMENT_PREFIX: &str = concat!("XFEAT_", "XF");
 
@@ -351,6 +358,23 @@ mod tests {
     }
 
     #[test]
+    fn lab_container_log_capture_requires_disposable_container_marker() -> TestResult<()> {
+        if lab_container_log_capture_allowed(false, false) {
+            return Err(test_error(
+                "missing container markers must deny /dev/log capture",
+            ));
+        }
+        if !lab_container_log_capture_allowed(true, false)
+            || !lab_container_log_capture_allowed(false, true)
+        {
+            return Err(test_error(
+                "Docker or container marker must allow /dev/log capture",
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn helper_library_contains_every_pinned_shared_image_reference() -> TestResult<()> {
         let system_directory = system_tasks_directory()?;
         let library_path = system_directory.join("_lib.sh");
@@ -651,9 +675,11 @@ mod tests {
                     library_path.display()
                 )));
             }
-            for task_name in ["_default", "smoke"] {
-                let task_path = system_directory.join(task_name);
-                let task_mode = fs::metadata(&task_path)?.permissions().mode();
+            for task_path in &files {
+                if task_path == &library_path {
+                    continue;
+                }
+                let task_mode = fs::metadata(task_path)?.permissions().mode();
                 if task_mode & 0o777 != 0o755 {
                     return Err(test_error(format!(
                         "{} must have executable mode 0755, found {:o}",

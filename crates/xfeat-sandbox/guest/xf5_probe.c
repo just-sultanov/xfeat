@@ -4,7 +4,7 @@
  * Default mode reports the guest kernel, read-only rootfs check, ephemeral
  * /workspace write/read, cgroup limits, AF_VSOCK capability, TCP reachability
  * of host loopback, database ports and the metadata address, plus any
- * `unix:<path>` arguments passed by the host.
+ * `unix:<path>` and `tcp4:<port>` arguments passed by the host.
  *
  * `vsock-client <own_port> <other_port> <token>` additionally connects to the
  * host vsock listener bound to this guest CID and then attempts to use the
@@ -159,6 +159,21 @@ static void probe_unix(const char *path) {
   }
 }
 
+static int parse_dynamic_tcp4_port(const char *value, unsigned short *port) {
+  if (value[0] == '\0') return 0;
+  for (const char *cursor = value; *cursor != '\0'; cursor++) {
+    if (*cursor < '0' || *cursor > '9') return 0;
+  }
+  errno = 0;
+  char *end = NULL;
+  unsigned long parsed = strtoul(value, &end, 10);
+  if (errno != 0 || end == value || *end != '\0' || parsed == 0 || parsed > 65535UL) {
+    return 0;
+  }
+  *port = (unsigned short)parsed;
+  return 1;
+}
+
 static void probe_vsock_capability(void) {
   int descriptor = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (descriptor < 0) {
@@ -306,7 +321,14 @@ int main(int argc, char **argv) {
   probe_tcp6("fd00:ec2::254", 80);
 
   for (int index = 1; index < argc; index++) {
-    if (strncmp(argv[index], "unix:", 5) == 0) probe_unix(argv[index] + 5);
+    if (strncmp(argv[index], "unix:", 5) == 0) {
+      probe_unix(argv[index] + 5);
+    } else if (strncmp(argv[index], "tcp4:", 5) == 0) {
+      unsigned short port = 0;
+      if (parse_dynamic_tcp4_port(argv[index] + 5, &port)) {
+        probe_tcp4("127.0.0.1", port);
+      }
+    }
   }
 
   if (vsock_mode) {
