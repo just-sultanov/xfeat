@@ -114,7 +114,7 @@ jobs:
         # Verified integration suites on hosted ubuntu-latest (Docker Engine + Compose preinstalled;
         # xfeat-secrets and xfeat-git are Docker-free host suites).
         # Excluded for now: test:system:sandbox-linux, test:system:git-sandbox, test:system:pause-resume, test:system:backup-restore,
-        # spike:xf10:test and spike:xf13:test (KVM/gVisor/macOS microVM, heavy or unverified;
+        # test:system:web and spike:xf13:test (KVM/gVisor/macOS microVM, heavy or unverified;
         # see deploy/ci/README.md and ADR-0021).
         task:
           - test:integration -- -p xfeat-pg

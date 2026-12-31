@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+#MISE description="Run macOS GPUI Desktop and Web WASM system tests"
+#MISE tags=["test"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
+. mise-tasks/test/system/_lib.sh
+
+redact="$repository_root/mise-tasks/evidence/redact"
+
+select_free_port() {
+  local port
+  if ! port="$(mise exec -- node -e '
+const net = require("net");
+const server = net.createServer();
+server.unref();
+server.on("error", (error) => {
+  console.error(error.message);
+  process.exit(1);
+});
+server.listen(0, "127.0.0.1", () => {
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    console.error("failed to resolve loopback port");
+    process.exit(1);
+  }
+  const port = address.port;
+  server.close(() => {
+    console.log(port);
+  });
+});
+')"; then
+    xfeat_system_error "failed to allocate a free loopback port"
+    return 1
+  fi
+  case "$port" in
+    '' | *[!0-9]*)
+      xfeat_system_error "allocated loopback port is not numeric: $port"
+      return 1
+      ;;
+  esac
+  if [ "$port" -le 0 ] || [ "$port" -gt 65535 ]; then
+    xfeat_system_error "allocated loopback port is out of range: $port"
+    return 1
+  fi
+  printf '%s\n' "$port"
+}
+
+require_playwright() {
+  local playwright_root=""
+  if ! playwright_root="$(mise where npm:playwright 2>/dev/null)"; then
+    xfeat_system_error "Playwright is missing; install it with: mise install"
+    return 1
+  fi
+  if [ -z "$playwright_root" ] || [ ! -d "$playwright_root/node_modules/playwright" ]; then
+    xfeat_system_error "Playwright module is missing under ${playwright_root:-<empty>}/node_modules/playwright; install it with: mise install"
+    return 1
+  fi
+  export NODE_PATH="$playwright_root/node_modules"
+  local browser_check_output=""
+  if ! browser_check_output="$(
+    mise exec -- node -e '
+const fs = require("fs");
+const { chromium, firefox } = require("playwright");
+const missing = [];
+for (const [name, browserType] of [
+  ["chromium", chromium],
+  ["firefox", firefox],
+]) {
+  const executable = browserType.executablePath();
+  if (!executable || !fs.existsSync(executable)) {
+    missing.push(name + ": " + (executable || "no executable path"));
+  }
+}
+if (missing.length > 0) {
+  console.error(missing.join("\n"));
+  process.exit(1);
+}
+' 2>&1
+  )"; then
+    xfeat_system_error "Playwright browsers (chromium and firefox) are missing; install them with: mise exec -- playwright install chromium firefox"
+    if [ -n "$browser_check_output" ]; then
+      printf '%s\n' "$browser_check_output" >&2
+    fi
+    return 1
+  fi
+}
+
+require_nightly_wasm_toolchain() {
+  if ! mise exec -- rustup run nightly-2026-12-20 rustc --version >/dev/null 2>&1; then
+    xfeat_system_error "nightly-2026-12-20 Rust toolchain is missing; install it with: mise install"
+    return 1
+  fi
+  local components=""
+  if ! components="$(mise exec -- rustup component list --toolchain nightly-2026-12-20 --installed 2>&1)"; then
+    xfeat_system_error "failed to list nightly-2026-12-20 components: $components"
+    return 1
+  fi
+  case $'\n'"$components"$'\n' in
+    *$'\nrust-src\n'*) ;;
+    *)
+      xfeat_system_error "nightly-2026-12-20 rust-src component is missing; install it with: mise exec -- rustup component add rust-src --toolchain nightly-2026-12-20"
+      return 1
+      ;;
+  esac
+  local targets=""
+  if ! targets="$(mise exec -- rustup target list --toolchain nightly-2026-12-20 --installed 2>&1)"; then
+    xfeat_system_error "failed to list nightly-2026-12-20 targets: $targets"
+    return 1
+  fi
+  case $'\n'"$targets"$'\n' in
+    *$'\nwasm32-unknown-unknown\n'*) ;;
+    *)
+      xfeat_system_error "nightly-2026-12-20 wasm32-unknown-unknown target is missing; install it with: mise exec -- rustup target add wasm32-unknown-unknown --toolchain nightly-2026-12-20"
+      return 1
+      ;;
+  esac
+}
+
+main() {
+  xfeat_system_require_os Darwin || exit 1
+
+  token=""
+  work_directory=""
+  web_port=""
+  caddy_pid=""
+
+  # shellcheck disable=SC2329 # invoked by the EXIT and signal traps inside main
+  cleanup() {
+    local status="${1:-$?}"
+    trap - EXIT INT TERM HUP
+    if [ -n "${caddy_pid:-}" ] && kill -0 "$caddy_pid" 2>/dev/null; then
+      kill "$caddy_pid" 2>/dev/null || true
+      wait "$caddy_pid" 2>/dev/null || true
+    fi
+    caddy_pid=""
+    case "$work_directory" in
+      "$repository_root"/target/system-tests/web-*)
+        if [ -d "$work_directory" ]; then
+          # Firefox on macOS creates ACLs that deny deletion under its profile home.
+          chmod -R -N "$work_directory" 2>/dev/null || true
+          if ! rm -rf -- "$work_directory"; then
+            xfeat_system_error "failed to remove work directory: $work_directory"
+          fi
+        fi
+        ;;
+    esac
+    exit "$status"
+  }
+  trap cleanup EXIT
+  trap 'cleanup 130' INT
+  trap 'cleanup 143' TERM
+  trap 'cleanup 129' HUP
+
+  local tool
+  for tool in git mise brotli node caddy playwright cargo rustc rustup wasm-bindgen wasm-opt curl awk tee wc tr sleep od rm mkdir cp cat chmod; do
+    if ! xfeat_system_require_command "$tool"; then
+      if [ "$tool" = "brotli" ]; then
+        xfeat_system_error "brotli is missing; install it with: brew install brotli"
+      fi
+      exit 1
+    fi
+  done
+
+  require_playwright || exit 1
+  require_nightly_wasm_toolchain || exit 1
+
+  token="$(xfeat_system_token)"
+  work_directory="$repository_root/target/system-tests/web-$token"
+  local evidence_dir="$work_directory/evidence"
+  local dist="$work_directory/dist"
+  local log="$work_directory/web.log"
+  local caddy_log="$work_directory/caddy.log"
+  local firefox_home="$work_directory/firefox-home"
+  mkdir -p "$work_directory" "$evidence_dir" "$dist" "$firefox_home"
+  : > "$log"
+
+  {
+    echo "XF10 toolchain"
+    mise exec -- rustc --version
+    mise exec -- cargo --version
+    mise exec -- wasm-bindgen --version
+    mise exec -- wasm-opt --version
+    mise exec -- caddy version
+    mise exec -- node --version
+    mise exec -- playwright --version
+    mise exec -- brotli --version
+    mise exec -- rustup run nightly-2026-12-20 rustc --version
+  } | tee -a "$log"
+
+  run_logged() {
+    "$@" 2>&1 | "$redact" | tee -a "$log"
+    return "${PIPESTATUS[0]}"
+  }
+
+  echo "XF10 shared crate tests (Desktop keyboard/focus/clipboard + AccessKit tree)" | tee -a "$log"
+  run_logged mise exec -- cargo test --locked -p xfeat-ui --lib -- --nocapture
+
+  echo "XF10 Desktop visual typing screenshot (Metal offscreen)" | tee -a "$log"
+  run_logged mise exec -- cargo run --locked -q -p xfeat-ui --example desktop_visual --features visual-test -- \
+    "$evidence_dir/desktop-typing.png"
+
+  echo "XF10 Desktop 500-row list benchmark (3 runs)" | tee -a "$log"
+  run_logged mise exec -- cargo build --locked -q -p xfeat-desktop
+  for run in 1 2 3; do
+    echo "desktop_run=$run" | tee -a "$log"
+    target/debug/xfeat-desktop --benchmark 2>&1 | tee -a "$log"
+  done
+
+  echo "XF10 Web WASM build" | tee -a "$log"
+  export RUSTFLAGS='-C target-feature=+atomics,+bulk-memory,+mutable-globals -C link-arg=--shared-memory -C link-arg=--import-memory -C link-arg=--max-memory=536870912 -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base'
+  export CARGO_PROFILE_RELEASE_LTO=true
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL=z
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+  export CARGO_PROFILE_RELEASE_PANIC=abort
+  run_logged mise exec -- rustup run nightly-2026-12-20 cargo build --locked -p xfeat-web \
+    --target wasm32-unknown-unknown --release -Z build-std=std,panic_abort
+
+  rm -rf "$dist"
+  mkdir -p "$dist"
+  cp crates/xfeat-web/web/index.html "$dist/index.html"
+  run_logged mise exec -- wasm-bindgen target/wasm32-unknown-unknown/release/xfeat_web.wasm \
+    --out-dir "$dist" --target web --no-typescript \
+    --remove-name-section --remove-producers-section
+  run_logged mise exec -- wasm-opt -Oz "$dist/xfeat_web_bg.wasm" -o "$dist/xfeat_web_bg.wasm"
+  run_logged mise exec -- brotli -q 11 -f "$dist/xfeat_web_bg.wasm" -o "$dist/xfeat_web_bg.wasm.br"
+
+  local wasm_bytes
+  local brotli_bytes
+  wasm_bytes="$(wc -c < "$dist/xfeat_web_bg.wasm" | tr -d ' ')"
+  brotli_bytes="$(wc -c < "$dist/xfeat_web_bg.wasm.br" | tr -d ' ')"
+  {
+    echo "wasm_opt_bytes=$wasm_bytes"
+    echo "brotli_bytes=$brotli_bytes"
+    echo "wasm_budget_bytes=10000000"
+  } | tee -a "$log"
+  if [ "$wasm_bytes" -gt 10000000 ]; then
+    xfeat_system_error "wasm size ${wasm_bytes} exceeds 10 MB budget"
+    exit 1
+  fi
+  wc -c "$dist"/* | "$redact" | tee -a "$log"
+
+  web_port="$(select_free_port)" || exit 1
+
+  XFEAT_WEB_ROOT="$dist" XFEAT_WEB_PORT="$web_port" mise exec -- caddy run --config crates/xfeat-web/Caddyfile \
+    > "$caddy_log" 2>&1 &
+  caddy_pid=$!
+  local ready=0
+  local attempt=0
+  while [ "$attempt" -lt 50 ]; do
+    attempt=$((attempt + 1))
+    if curl -sf --max-time 1 "http://127.0.0.1:${web_port}/" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$ready" -ne 1 ]; then
+    xfeat_system_error "Caddy did not start on 127.0.0.1:${web_port}"
+    cat "$caddy_log" >&2 || true
+    exit 1
+  fi
+
+  echo "XF10 Web browser spike (Chrome + Firefox)" | tee -a "$log"
+  export XFEAT_WEB_URL="http://127.0.0.1:${web_port}/index.html"
+  export XFEAT_WEB_EVIDENCE_DIR="$evidence_dir"
+  export XFEAT_WEB_FIREFOX_HOME="$firefox_home"
+  run_logged mise exec -- node crates/xfeat-web/tests/web.spec.cjs
+
+  echo "test:system:web: ok" | tee -a "$log"
+  exit 0
+}
+
+main "$@" 2>&1 | "$redact"

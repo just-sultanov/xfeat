@@ -2,7 +2,7 @@
 	admin off
 }
 
-http://127.0.0.1:8787 {
+http://127.0.0.1:{$XFEAT_WEB_PORT} {
 	root * {$XFEAT_WEB_ROOT}
 	header {
 		Cross-Origin-Opener-Policy "same-origin"
