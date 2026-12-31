@@ -128,18 +128,21 @@ The six services and buckets were created on the first start (`xfeat-blobs`, `xf
 
 ### CI pipeline
 
-Updated 2026-12-29: the workflow was migrated from self-hosted runner jobs to standard GitHub-hosted runners with a containerized integration matrix (ADR-0021).
+Updated 2026-12-29: the workflow was migrated from self-hosted runner jobs to standard GitHub-hosted runners with a containerized integration matrix (ADR-0021). Updated 2026-12-31 (`XF-163`): the matrix now uses the three-layer test commands (ADR-0022).
 
 `.github/workflows/ci.yml` defines:
 
 - `changes` — hosted `ubuntu-latest`: computes whether dev-stack paths changed;
-- `checks` — hosted `ubuntu-latest`: `mise run check`;
-- `compose` — hosted `ubuntu-latest`, gated on `changes` (`dev_stack == 'true'`): `mise run dev:up`, then `mise run dev:down`; manual `workflow_dispatch` runs always run it;
+- `checks` — hosted `ubuntu-latest`: `mise run check` (Docker-free unit layer and linters);
+- `compose` — hosted `ubuntu-latest`, gated on `changes` (`dev_stack == 'true'`, so dev-stack paths or `.github/workflows/ci.yml` changes; manual `workflow_dispatch` always runs it): `mise run dev:up`, then `mise run dev:down`; kept for dev-stack health independent of the self-contained test fixtures;
 - `macos-platform` — hosted `macos-latest`: `mise run ci:platform-check`;
 - `windows-platform` — hosted `windows-latest`: `mise run ci:platform-check` (shell `bash`);
-- `integration` — hosted `ubuntu-latest` matrix with `fail-fast: false`, one ephemeral job per task: `test:integration -- -p xfeat-pg`, `test:integration -- -p xfeat-xtdb`, `test:integration -- -p xfeat-store`, `test:integration -- -p xfeat-secrets`, `test:integration -- -p xfeat-git`, `test:integration -- -p xfeat-server`.
+- `integration` — hosted `ubuntu-latest` matrix with `fail-fast: false`, `timeout-minutes: 60`, `fetch-depth: 0`, one ephemeral job per crate: `test:integration -- -p xfeat-test-support`, `test:integration -- -p xfeat-pg`, `test:integration -- -p xfeat-xtdb`, `test:integration -- -p xfeat-store`, `test:integration -- -p xfeat-secrets`, `test:integration -- -p xfeat-git`, `test:integration -- -p xfeat-server`;
+- `system` — hosted `ubuntu-latest` matrix with `fail-fast: false`, `timeout-minutes: 60`, `fetch-depth: 0`, one ephemeral job running the hosted-verifiable suite `test:system:smoke` (registered in `hosted_suites`).
 
-The former gated self-hosted jobs (`kvm-sandbox`, `macos-runner`, `windows-runner`) and the `XFEAT_SELF_HOSTED_RUNNERS` variable were removed; no self-hosted runner pool is configured. KVM/Kata/gVisor prerequisites are not part of hosted CI: standard GitHub-hosted Ubuntu runners do not officially support nested virtualization (experimental) and do not guarantee privileged devices, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr`, `--shm-size=4g` and stable KVM. `mise run ci:kvm-check` remains a manual prerequisite check for a future KVM-capable runner (dedicated or bare-metal), and the `XF-30` gate ("3 consecutive runs in CI with a KVM runner") stays open. Runner capabilities, limits and the excluded harnesses are documented in `deploy/ci/README.md` and ADR-0021. All build/test steps go through `mise` tasks; no `Makefile`/`justfile` exists.
+The six explicit system suites stay out of hosted CI: `test:system:sandbox-linux` and `test:system:git-sandbox` need KVM/gVisor and Kata devices; `test:system:pause-resume` requires Linux x86_64, Docker and rootless user namespaces for gVisor `runsc` and is not verified on hosted `ubuntu-latest`; `test:system:backup-restore` uses direct `docker run` for five containers and seven named volumes to exercise the WORM restore path and requires at least 5 GiB free disk, not verified on hosted `ubuntu-latest` within the 14 GB/60-minute limits; `test:system:web` is Docker-free but needs macOS (`Darwin`), Playwright browsers, Caddy, `brotli`, nightly Rust/WASM tools and a GUI/GPU session, unverified on hosted macOS; and `test:system:macos-microvm` needs macOS arm64 `krunkit` with nested virtualization. The aggregate `mise run test:system` runs only hosted-verifiable suites registered in `hosted_suites` (currently `smoke`) and prints explicit-only notices for the others.
+
+The former gated self-hosted jobs (`kvm-sandbox`, `macos-runner`, `windows-runner`) and the `XFEAT_SELF_HOSTED_RUNNERS` variable were removed; no self-hosted runner pool is configured. KVM/Kata/gVisor prerequisites are not part of hosted CI: standard GitHub-hosted Ubuntu runners do not officially support nested virtualization (experimental) and do not guarantee privileged devices, `/dev/vhost-vsock`, `/dev/fuse`, host `containerd`/`ctr`, `--shm-size=4g` and stable KVM. `mise run ci:kvm-check` remains a manual prerequisite check for a future KVM-capable runner (dedicated or bare-metal), and the `XF-30` gate ("3 consecutive runs in CI with a KVM runner") stays open. Runner capabilities, limits and the excluded harnesses are documented in `deploy/ci/README.md` and ADR-0021. All build/test steps go through `mise` tasks; no `Makefile`/`justfile` exists. Hosted verification of the new integration and system jobs is tracked on `#163` in the pull request evidence; this historical XF-1 report does not claim it.
 
 ## Outcome
 

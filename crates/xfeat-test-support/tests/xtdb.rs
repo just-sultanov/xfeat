@@ -29,6 +29,27 @@ const LOCAL_FORBIDDEN_ENVIRONMENT_NAMES: [&str; 7] = [
     "XTDB_SKIP_DBS",
 ];
 
+#[test]
+fn port_binding_parser_ignores_unbound_exposed_ports() -> TestResult<()> {
+    let parsed =
+        parse_port_bindings("3000/tcp#;5432/tcp#127.0.0.1~49152;8080/tcp#127.0.0.1~49153;")?;
+    assert!(!parsed.contains_key("3000/tcp"));
+    assert_eq!(
+        parsed,
+        BTreeMap::from([
+            (
+                "5432/tcp".to_owned(),
+                vec![("127.0.0.1".to_owned(), "49152".to_owned())],
+            ),
+            (
+                "8080/tcp".to_owned(),
+                vec![("127.0.0.1".to_owned(), "49153".to_owned())],
+            ),
+        ])
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn xtdb_named_volume_is_removed_when_dropped_on_current_thread_runtime() -> TestResult<()> {
     let volume = XtdbVolume::create().await?;
@@ -653,6 +674,13 @@ fn verify_ports(inspection: &ContainerInspection, configuration: &XtdbConfig) ->
         !inspection.port_bindings.contains_key("3000/tcp"),
         "Flight SQL port must not have host bindings"
     );
+    assert!(
+        inspection
+            .port_bindings
+            .values()
+            .all(|bindings| !bindings.is_empty()),
+        "published ports must have at least one host binding"
+    );
 
     for (port_key, expected_host_port) in [
         ("5432/tcp", configuration.pgwire_endpoint.port()),
@@ -1068,6 +1096,36 @@ struct ContainerInspection {
     tmpfs: BTreeMap<String, String>,
 }
 
+fn parse_port_bindings(
+    port_bindings_text: &str,
+) -> TestResult<BTreeMap<String, Vec<(String, String)>>> {
+    let mut port_bindings = BTreeMap::new();
+    for entry in port_bindings_text
+        .trim()
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+    {
+        let (port_key, bindings_text) = entry
+            .split_once('#')
+            .ok_or_else(|| test_error("docker inspect returned malformed port data"))?;
+        let mut bindings = Vec::new();
+        for binding_text in bindings_text
+            .split(',')
+            .map(str::trim)
+            .filter(|binding| !binding.is_empty())
+        {
+            let (host_ip, host_port) = binding_text
+                .split_once('~')
+                .ok_or_else(|| test_error("docker inspect returned malformed port binding"))?;
+            bindings.push((host_ip.to_owned(), host_port.to_owned()));
+        }
+        if !bindings.is_empty() {
+            port_bindings.insert(port_key.to_owned(), bindings);
+        }
+    }
+    Ok(port_bindings)
+}
+
 fn inspect_container(container_id: &str) -> TestResult<ContainerInspection> {
     let metadata = docker_stdout(&[
         "inspect",
@@ -1132,28 +1190,7 @@ fn inspect_container(container_id: &str) -> TestResult<ContainerInspection> {
         "{{range $port, $bindings := .NetworkSettings.Ports}}{{$port}}#{{range $i, $binding := $bindings}}{{if $i}},{{end}}{{$binding.HostIp}}~{{$binding.HostPort}}{{end}};{{end}}",
         container_id,
     ])?;
-    let mut port_bindings = BTreeMap::new();
-    for entry in port_bindings_text
-        .trim()
-        .split(';')
-        .filter(|entry| !entry.is_empty())
-    {
-        let (port_key, bindings_text) = entry
-            .split_once('#')
-            .ok_or_else(|| test_error("docker inspect returned malformed port data"))?;
-        let mut bindings = Vec::new();
-        for binding_text in bindings_text
-            .split(',')
-            .map(str::trim)
-            .filter(|binding| !binding.is_empty())
-        {
-            let (host_ip, host_port) = binding_text
-                .split_once('~')
-                .ok_or_else(|| test_error("docker inspect returned malformed port binding"))?;
-            bindings.push((host_ip.to_owned(), host_port.to_owned()));
-        }
-        port_bindings.insert(port_key.to_owned(), bindings);
-    }
+    let port_bindings = parse_port_bindings(&port_bindings_text)?;
 
     let exposed_ports = docker_stdout(&[
         "inspect",
