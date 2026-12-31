@@ -118,7 +118,8 @@ jobs:
         task:
           - spike:xf6:test
           - test:integration -- -p xfeat-pg
-          - spike:xf17:test
+          - test:integration -- -p xfeat-xtdb
+          - test:integration -- -p xfeat-store
           - test:integration -- -p xfeat-server
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

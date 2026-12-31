@@ -13,6 +13,7 @@ use xfeat_test_support::xtdb::{
 use xfeat_test_support::{TestResult, test_error};
 
 const DATA_DIRECTORY_PATH: &str = "/var/lib/xtdb";
+const DATA_TMPFS_OPTIONS: &str = "rw,size=512m,mode=1777";
 const NAMED_VOLUME_PREFIX: &str = "xfeat-xtdb-data-";
 const CONTAINER_PREFIX: &str = "xfeat-xtdb-";
 const NETWORK_PREFIX: &str = "xfeat-xtdb-net-";
@@ -212,7 +213,13 @@ async fn xtdb_fixture_local_lifecycle_persistence_and_cleanup() -> TestResult<()
 
     // Owned network and anonymous data volume.
     let owned = XtdbFixture::start().await?;
-    let owned_validated = validate_fixture(&owned, XtdbMode::Local, None, &http).await?;
+    let owned_validated = validate_fixture(
+        &owned,
+        XtdbMode::Local,
+        ExpectedDataMount::AnonymousVolume,
+        &http,
+    )
+    .await?;
     let owned_token = owned_validated.instance_token.clone();
     assert_eq!(
         owned_validated.network_name,
@@ -227,7 +234,13 @@ async fn xtdb_fixture_local_lifecycle_persistence_and_cleanup() -> TestResult<()
     let external_network_name = format!("xfeat-xtdb-caller-{owned_token}");
     let mut caller_network = CallerNetwork::create(external_network_name.clone())?;
     let external = XtdbFixture::start_on_network(caller_network.name()?).await?;
-    let external_validated = validate_fixture(&external, XtdbMode::Local, None, &http).await?;
+    let external_validated = validate_fixture(
+        &external,
+        XtdbMode::Local,
+        ExpectedDataMount::AnonymousVolume,
+        &http,
+    )
+    .await?;
     assert_eq!(
         external_validated.network_name, external_network_name,
         "fixture must report the caller-provided network name"
@@ -285,8 +298,13 @@ async fn xtdb_fixture_local_lifecycle_persistence_and_cleanup() -> TestResult<()
 
     let first =
         XtdbFixture::start_with(XtdbLaunchOptions::local().with_volume(volume.clone())).await?;
-    let first_validated =
-        validate_fixture(&first, XtdbMode::Local, Some(&volume_name), &http).await?;
+    let first_validated = validate_fixture(
+        &first,
+        XtdbMode::Local,
+        ExpectedDataMount::NamedVolume(&volume_name),
+        &http,
+    )
+    .await?;
     assert_eq!(first.volume_name(), Some(volume_name.as_str()));
     execute_simple(
         &first_validated.config,
@@ -311,8 +329,13 @@ async fn xtdb_fixture_local_lifecycle_persistence_and_cleanup() -> TestResult<()
     );
 
     let second = XtdbFixture::start_with(XtdbLaunchOptions::local().with_volume(volume)).await?;
-    let second_validated =
-        validate_fixture(&second, XtdbMode::Local, Some(&volume_name), &http).await?;
+    let second_validated = validate_fixture(
+        &second,
+        XtdbMode::Local,
+        ExpectedDataMount::NamedVolume(&volume_name),
+        &http,
+    )
+    .await?;
     assert_eq!(second.volume_name(), Some(volume_name.as_str()));
     assert!(
         second_validated.instance_token != first_validated.instance_token,
@@ -346,9 +369,20 @@ async fn xtdb_fixture_local_lifecycle_persistence_and_cleanup() -> TestResult<()
     // Concurrent pair: distinct instances, networks, ports and volumes.
     let (concurrent_first, concurrent_second) =
         tokio::try_join!(XtdbFixture::start(), XtdbFixture::start())?;
-    let first_validated = validate_fixture(&concurrent_first, XtdbMode::Local, None, &http).await?;
-    let second_validated =
-        validate_fixture(&concurrent_second, XtdbMode::Local, None, &http).await?;
+    let first_validated = validate_fixture(
+        &concurrent_first,
+        XtdbMode::Local,
+        ExpectedDataMount::AnonymousVolume,
+        &http,
+    )
+    .await?;
+    let second_validated = validate_fixture(
+        &concurrent_second,
+        XtdbMode::Local,
+        ExpectedDataMount::AnonymousVolume,
+        &http,
+    )
+    .await?;
     assert_concurrent_instances(&first_validated, &second_validated)?;
 
     let first_for_cleanup = first_validated.clone();
@@ -375,6 +409,44 @@ async fn xtdb_fixture_local_lifecycle_persistence_and_cleanup() -> TestResult<()
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn xtdb_fixture_tmpfs_data_replaces_volume_and_cleans_up() -> TestResult<()> {
+    let http = HttpClient::builder().no_proxy().build()?;
+    let fixture = XtdbFixture::start_with(XtdbLaunchOptions::local().with_tmpfs_data()).await?;
+    let validated =
+        validate_fixture(&fixture, XtdbMode::Local, ExpectedDataMount::Tmpfs, &http).await?;
+    assert!(
+        validated.anonymous_volume_names.is_empty(),
+        "tmpfs data directory must not create an anonymous volume"
+    );
+    execute_simple(
+        &validated.config,
+        "INSERT INTO xf147_tmpfs (_id, marker) VALUES (1, 'tmpfs')",
+    )
+    .await?;
+    assert_eq!(
+        query_scalar(
+            &validated.config,
+            "SELECT marker FROM xf147_tmpfs WHERE _id = 1"
+        )
+        .await?,
+        "tmpfs",
+        "tmpfs-backed node must accept and return data"
+    );
+    let for_cleanup = validated.clone();
+    drop(fixture);
+    verify_owned_cleanup(&for_cleanup).await?;
+    verify_no_leftovers(std::slice::from_ref(&for_cleanup))?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedDataMount<'a> {
+    AnonymousVolume,
+    NamedVolume(&'a str),
+    Tmpfs,
+}
+
 #[derive(Clone)]
 struct ValidatedFixture {
     container_id: String,
@@ -388,7 +460,7 @@ struct ValidatedFixture {
 async fn validate_fixture(
     fixture: &XtdbFixture,
     expected_mode: XtdbMode,
-    expected_named_volume: Option<&str>,
+    expected_mount: ExpectedDataMount<'_>,
     http: &HttpClient,
 ) -> TestResult<ValidatedFixture> {
     let container_id = fixture.container_id().to_owned();
@@ -437,9 +509,11 @@ async fn validate_fixture(
         format!("http://127.0.0.1:{}/metrics", health_endpoint.port())
     );
 
-    match expected_named_volume {
-        Some(name) => assert_eq!(fixture.volume_name(), Some(name)),
-        None => assert_eq!(fixture.volume_name(), None),
+    match expected_mount {
+        ExpectedDataMount::NamedVolume(name) => assert_eq!(fixture.volume_name(), Some(name)),
+        ExpectedDataMount::AnonymousVolume | ExpectedDataMount::Tmpfs => {
+            assert_eq!(fixture.volume_name(), None);
+        }
     }
 
     let fixture_debug = format!("{fixture:?}");
@@ -502,7 +576,7 @@ async fn validate_fixture(
     );
 
     verify_ports(&inspection, &configuration)?;
-    let anonymous_volume_names = verify_mounts(&inspection, expected_named_volume)?;
+    let anonymous_volume_names = verify_mounts(&inspection, expected_mount)?;
 
     let logs = fixture.logs().await?;
     assert_eq!(logs, logs.trim(), "fixture logs must be trimmed");
@@ -621,13 +695,42 @@ fn verify_ports(inspection: &ContainerInspection, configuration: &XtdbConfig) ->
 
 fn verify_mounts(
     inspection: &ContainerInspection,
-    expected_named_volume: Option<&str>,
+    expected_mount: ExpectedDataMount<'_>,
 ) -> TestResult<Vec<String>> {
     let data_mounts: Vec<&MountInfo> = inspection
         .mounts
         .iter()
         .filter(|mount| mount.destination == DATA_DIRECTORY_PATH)
         .collect();
+    if matches!(expected_mount, ExpectedDataMount::Tmpfs) {
+        assert!(
+            data_mounts.is_empty(),
+            "tmpfs data directory must not add a volume mount"
+        );
+        assert_eq!(
+            inspection.tmpfs.len(),
+            1,
+            "tmpfs data directory must be the only tmpfs configuration"
+        );
+        assert_eq!(
+            inspection
+                .tmpfs
+                .get(DATA_DIRECTORY_PATH)
+                .map(String::as_str),
+            Some(DATA_TMPFS_OPTIONS),
+            "tmpfs data directory must use the bounded writable options"
+        );
+        return Ok(Vec::new());
+    }
+    let expected_named_volume = match expected_mount {
+        ExpectedDataMount::NamedVolume(name) => Some(name),
+        ExpectedDataMount::AnonymousVolume => None,
+        ExpectedDataMount::Tmpfs => {
+            return Err(test_error(
+                "tmpfs data directory must not use a volume mount",
+            ));
+        }
+    };
     assert_eq!(
         data_mounts.len(),
         1,
@@ -637,7 +740,10 @@ fn verify_mounts(
         return Err(test_error("data directory mount must be present"));
     };
     assert_eq!(mount.mount_type, "volume");
-    assert!(!mount.name.is_empty(), "volume mount must have a name");
+    assert!(
+        !inspection.tmpfs.contains_key(DATA_DIRECTORY_PATH),
+        "volume-backed data directory must not configure tmpfs"
+    );
     match expected_named_volume {
         Some(expected_name) => {
             assert_eq!(
@@ -959,6 +1065,7 @@ struct ContainerInspection {
     port_bindings: BTreeMap<String, Vec<(String, String)>>,
     exposed_ports: Vec<String>,
     mounts: Vec<MountInfo>,
+    tmpfs: BTreeMap<String, String>,
 }
 
 fn inspect_container(container_id: &str) -> TestResult<ContainerInspection> {
@@ -1089,6 +1196,24 @@ fn inspect_container(container_id: &str) -> TestResult<ContainerInspection> {
         });
     }
 
+    let tmpfs_text = docker_stdout(&[
+        "inspect",
+        "--format",
+        "{{range $path, $options := .HostConfig.Tmpfs}}{{$path}}~{{$options}};{{end}}",
+        container_id,
+    ])?;
+    let mut tmpfs = BTreeMap::new();
+    for entry in tmpfs_text
+        .trim()
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+    {
+        let (path, options) = entry
+            .split_once('~')
+            .ok_or_else(|| test_error("docker inspect returned malformed tmpfs data"))?;
+        tmpfs.insert(path.to_owned(), options.to_owned());
+    }
+
     Ok(ContainerInspection {
         name,
         service_label: service_label.to_owned(),
@@ -1099,6 +1224,7 @@ fn inspect_container(container_id: &str) -> TestResult<ContainerInspection> {
         port_bindings,
         exposed_ports,
         mounts,
+        tmpfs,
     })
 }
 

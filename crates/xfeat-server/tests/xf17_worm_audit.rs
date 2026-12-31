@@ -3,21 +3,25 @@
 //! rotation, Object Lock upload into `xfeat-audit-worm`, signature/chain
 //! verification and idempotency on exporter restart.
 //!
-//! Run with `mise run spike:xf17:test` against the pinned XTDB 2.2.1, PostgreSQL 19
-//! and SeaweedFS 4.59 images.
+//! Run with `mise run test:integration -- -p xfeat-server` against the pinned
+//! XTDB 2.2.1, PostgreSQL 19 and SeaweedFS 4.59 images.
+
+mod common;
 
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 
+use common::postgres::{connect_owner_from_config, connect_pools_from_config};
 use ed25519_dalek::SigningKey;
-use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 use xfeat_server::{
     AUDIT_GENESIS_HASH, AuditError, AuditExportPass, AuditKeyRing, WormAuditExporter,
     audit_manifest_key, audit_segment_key, verify_exported_chain, verify_segment,
 };
 use xfeat_store::{S3Client, S3Config};
+use xfeat_test_support::seaweedfs::{AUDIT_WORM_BUCKET, SeaweedFsRole};
+use xfeat_test_support::stacks::{PostgresXtdbKafkaS3Stack, SharedStack};
 use xfeat_xtdb::{
     KafkaClusterSettings, XtdbClusterConfig, XtdbClusterConnection, XtdbTenantRouter,
     organization_database_name,
@@ -26,23 +30,10 @@ use xfeat_xtdb::{
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
 
+static STACK: SharedStack<PostgresXtdbKafkaS3Stack> = SharedStack::new();
+
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
-}
-
-fn required_env(name: &str) -> TestResult<String> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
-}
-
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_string())
-}
-
-fn env_u16(name: &str, default: u16) -> u16 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(default)
 }
 
 fn test_signing_key(seed: u8) -> SigningKey {
@@ -69,18 +60,16 @@ async fn audit_object_snapshot(
     Ok(snapshot)
 }
 
-#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-17 stack; run mise run spike:xf17:test"]
 #[tokio::test]
 async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResult {
-    let owner = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF17_OWNER_URL")?)
+    let stack = STACK
+        .get_or_try_init(PostgresXtdbKafkaS3Stack::start)
         .await?;
-    xfeat_pg::MIGRATOR.run(&owner).await?;
-    let projector_pg = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF17_PROJECTOR_URL")?)
-        .await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
+    let owner = connect_owner_from_config(configuration, 2).await?;
+    let pools = connect_pools_from_config(configuration, 2).await?;
+    let projector_pg = pools.projector().clone();
 
     let organization_id = Uuid::now_v7();
     sqlx::query(
@@ -110,23 +99,24 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
         .execute(&owner)
         .await?;
 
-    let kafka_port = env_u16("XFEAT_XF17_XTDB_KAFKA_PORT", 35436);
+    let xtdb_endpoint = stack.xtdb().config().pgwire_endpoint;
+    let kafka_s3 = stack.kafka_s3();
+    let data_perimeter = stack.seaweedfs().perimeter(SeaweedFsRole::Data);
     let router = XtdbTenantRouter::new(vec![XtdbClusterConfig::shared_kafka(
         "xf17-shared",
-        XtdbClusterConnection::new("127.0.0.1", kafka_port, "xtdb"),
+        XtdbClusterConnection::new(xtdb_endpoint.ip().to_string(), xtdb_endpoint.port(), "xtdb"),
         KafkaClusterSettings {
             cluster_alias: "kafkaCluster".to_string(),
             remote_alias: "s3Remote".to_string(),
-            bucket: "xfeat-xtdb".to_string(),
-            endpoint: "http://seaweedfs:8333".to_string(),
-            region: "us-east-1".to_string(),
+            bucket: kafka_s3.bucket.clone(),
+            endpoint: kafka_s3.s3_endpoint.clone(),
+            region: kafka_s3.region.clone(),
             path_style_access_enabled: true,
             auto_create_topic: true,
-            preflight_s3_endpoint: Some(env_or("XFEAT_XF17_S3_DATA_URL", "http://127.0.0.1:38333")),
-            preflight_kafka_bootstrap_servers: Some(env_or(
-                "XFEAT_XF17_KAFKA_BOOTSTRAP_SERVERS",
-                "127.0.0.1:39092",
-            )),
+            preflight_s3_endpoint: Some(data_perimeter.s3_endpoint.clone()),
+            preflight_kafka_bootstrap_servers: Some(
+                stack.kafka().host_bootstrap_servers().to_string(),
+            ),
         },
         100,
     )])?;
@@ -189,12 +179,13 @@ async fn worm_audit_export_verify_rotation_and_restart_idempotency() -> TestResu
     ))
     .await?;
 
+    let worm_perimeter = stack.seaweedfs().perimeter(SeaweedFsRole::Worm);
     let worm = S3Client::new(S3Config {
-        endpoint: env_or("XFEAT_XF17_S3_WORM_URL", "http://127.0.0.1:38334"),
-        region: "us-east-1".to_string(),
-        access_key_id: env_or("XFEAT_XF17_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
-        secret_access_key: env_or("XFEAT_XF17_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
-        bucket: "xfeat-audit-worm".to_string(),
+        endpoint: worm_perimeter.s3_endpoint.clone(),
+        region: worm_perimeter.region.clone(),
+        access_key_id: worm_perimeter.credentials.access_key_id.clone(),
+        secret_access_key: worm_perimeter.credentials.secret_access_key.clone(),
+        bucket: AUDIT_WORM_BUCKET.to_string(),
     })?;
     let key_one = test_signing_key(11);
     let key_one_verifying = key_one.verifying_key();

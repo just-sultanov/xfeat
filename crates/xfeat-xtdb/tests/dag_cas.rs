@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Barrier;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::types::Type;
+use tokio_postgres::{Client, NoTls, Statement};
 use uuid::Uuid;
 
-use xfeat_test_support::stacks::{SharedStack, XtdbKafkaS3Stack};
-use xfeat_test_support::xtdb::{XtdbLaunchOptions, XtdbMode};
+use xfeat_test_support::stacks::SharedStack;
+use xfeat_test_support::xtdb::{XtdbFixture, XtdbLaunchOptions};
 use xfeat_xtdb::{
     LocalConfig, SecondaryDatabaseConfig, organization_database_name, organization_local_log_path,
     organization_local_storage_path,
@@ -26,14 +27,43 @@ type TestResult = Result<(), TestError>;
 
 const DAG_WRITERS: usize = 20;
 const DAG_EDGES_PER_WRITER: usize = 10;
+const DAG_SNAPSHOT_SQL: &str = concat!(
+    "SELECT d.version, e.blocked_by_task_id, e.task_id ",
+    "FROM (SELECT version FROM dag_versions WHERE _id = $1) d ",
+    "LEFT JOIN task_dependencies e ON e.project_id = CAST($2 AS UUID)"
+);
+const DAG_ASSERT_SQL: &str = concat!(
+    "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = $1 ",
+    "AND version = CAST($2 AS BIGINT)), 'dag version conflict'"
+);
+const DAG_INSERT_SQL: &str = concat!(
+    "INSERT INTO task_dependencies RECORDS { ",
+    "_id: $1, organization_id: CAST($2 AS UUID), project_id: CAST($3 AS UUID), ",
+    "task_id: CAST($4 AS UUID), blocked_by_task_id: CAST($5 AS UUID) }"
+);
+const DAG_UPDATE_SQL: &str = "UPDATE dag_versions SET version = version + 1 WHERE _id = $1";
 
-static STACK: SharedStack<XtdbKafkaS3Stack> = SharedStack::new();
+static STACK: SharedStack<XtdbFixture> = SharedStack::new();
 
-// Bound extra-node JVM memory so parallel tests and concurrent runs fit the local Docker VM.
-fn bounded_extra_node_options(stack: &XtdbKafkaS3Stack, mode: XtdbMode) -> XtdbLaunchOptions {
-    stack
-        .xtdb_launch_options(mode)
-        .with_env("JDK_JAVA_OPTIONS", "-Xmx512m")
+#[derive(Clone)]
+struct WriterClient {
+    client: Arc<Client>,
+    snapshot_statement: Statement,
+    assert_statement: Statement,
+    insert_statement: Statement,
+    update_statement: Statement,
+}
+
+// The DAG CAS benchmark only uses the `!Local` node. Keep its log/storage off
+// container-filesystem fsync, bound JVM threads to a 4-CPU runner, and use
+// C1 compilation so background C2 compiler threads do not starve the measured
+// transactions on a constrained CI runner.
+async fn start_local_xtdb() -> xfeat_test_support::TestResult<XtdbFixture> {
+    XtdbFixture::start_with(XtdbLaunchOptions::local().with_tmpfs_data().with_env(
+        "JDK_JAVA_OPTIONS",
+        "-Xms1g -Xmx1g -XX:+UseParallelGC -XX:TieredStopAtLevel=1 -XX:ActiveProcessorCount=4",
+    ))
+    .await
 }
 
 fn test_error(message: impl Into<String>) -> TestError {
@@ -233,42 +263,30 @@ fn count_cycles(vertex_count: usize, edges: &[Edge]) -> usize {
 }
 
 async fn read_dag_snapshot(
-    client: &Client,
+    writer: &WriterClient,
     scope_id: &str,
     project_id: Uuid,
 ) -> Result<(i64, Vec<Edge>), TestError> {
-    // One query = one XTDB snapshot containing both the version and all edges.
-    let rows = client
-        .query(
-            &format!(
-                concat!(
-                    "SELECT CAST(d.version AS VARCHAR) AS version, ",
-                    "CAST(e.blocked_by_task_id AS VARCHAR) AS blocked_by_task_id, ",
-                    "CAST(e.task_id AS VARCHAR) AS task_id ",
-                    "FROM (SELECT version FROM dag_versions WHERE _id = {}) d ",
-                    "LEFT JOIN task_dependencies e ON e.project_id = UUID '{}'"
-                ),
-                sql_literal(scope_id),
-                project_id,
-            ),
-            &[],
-        )
-        .await?;
+    // One prepared query = one XTDB snapshot containing both the version and
+    // all edges, without re-parsing and re-planning the SQL on every attempt.
+    let project_text = project_id.to_string();
+    let rows = writer
+        .client
+        .query(&writer.snapshot_statement, &[&scope_id, &project_text])
+        .await
+        .map_err(|error| test_error(format!("snapshot query failed: {error:?}")))?;
     let first = rows
         .first()
         .ok_or_else(|| test_error(format!("dag_versions row {scope_id} not found")))?;
-    let version_text: String = first.try_get("version")?;
-    let version = version_text
-        .parse::<i64>()
-        .map_err(|error| test_error(format!("invalid version {version_text:?}: {error}")))?;
+    let version: i64 = first.try_get("version")?;
     let mut edges = Vec::with_capacity(rows.len());
     for row in rows {
-        let blocked_by_text: Option<String> = row.try_get("blocked_by_task_id")?;
-        let task_text: Option<String> = row.try_get("task_id")?;
-        if let (Some(blocked_by_text), Some(task_text)) = (blocked_by_text, task_text) {
+        let blocked_by: Option<Uuid> = row.try_get("blocked_by_task_id")?;
+        let task_id: Option<Uuid> = row.try_get("task_id")?;
+        if let (Some(blocked_by_task_id), Some(task_id)) = (blocked_by, task_id) {
             edges.push(Edge {
-                task_id: Uuid::parse_str(&task_text)?,
-                blocked_by_task_id: Uuid::parse_str(&blocked_by_text)?,
+                task_id,
+                blocked_by_task_id,
             });
         }
     }
@@ -276,7 +294,7 @@ async fn read_dag_snapshot(
 }
 
 async fn commit_edge_with_cas(
-    client: &Client,
+    writer: &WriterClient,
     organization_id: Uuid,
     project_id: Uuid,
     scope_id: &str,
@@ -285,26 +303,56 @@ async fn commit_edge_with_cas(
 ) -> Result<(), EdgeError> {
     let request_id = Uuid::now_v7();
     let batch_id = Uuid::now_v7();
-    let sql = format!(
-        concat!(
-            "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{}', event_batch_id: '{}' }}); ",
-            "ASSERT EXISTS (SELECT 1 FROM dag_versions WHERE _id = {} AND version = {}), 'dag version conflict'; ",
-            "INSERT INTO task_dependencies RECORDS {{ _id: {}, organization_id: UUID '{}', project_id: UUID '{}', task_id: UUID '{}', blocked_by_task_id: UUID '{}' }}; ",
-            "UPDATE dag_versions SET version = version + 1 WHERE _id = {}; ",
-            "COMMIT;"
-        ),
-        request_id,
-        batch_id,
-        sql_literal(scope_id),
-        expected_version,
-        sql_literal(&edge.id()),
-        organization_id,
-        project_id,
-        edge.task_id,
-        edge.blocked_by_task_id,
-        sql_literal(scope_id),
+    let begin_sql = format!(
+        "BEGIN READ WRITE WITH (METADATA = {{ xfeat_request_id: '{request_id}', event_batch_id: '{batch_id}' }})"
     );
-    match client.batch_execute(&sql).await {
+    if let Err(error) = writer.client.batch_execute(&begin_sql).await {
+        return Err(EdgeError::Unexpected(error_text(&error)));
+    }
+    let expected_version_text = expected_version.to_string();
+    if let Err(error) = writer
+        .client
+        .execute(
+            &writer.assert_statement,
+            &[&scope_id, &expected_version_text],
+        )
+        .await
+    {
+        return if is_assert_failed(&error) {
+            Err(EdgeError::Conflict)
+        } else {
+            Err(EdgeError::Unexpected(error_text(&error)))
+        };
+    }
+    let edge_id = edge.id();
+    let organization_text = organization_id.to_string();
+    let project_text = project_id.to_string();
+    let task_text = edge.task_id.to_string();
+    let blocked_by_text = edge.blocked_by_task_id.to_string();
+    if let Err(error) = writer
+        .client
+        .execute(
+            &writer.insert_statement,
+            &[
+                &edge_id,
+                &organization_text,
+                &project_text,
+                &task_text,
+                &blocked_by_text,
+            ],
+        )
+        .await
+    {
+        return Err(EdgeError::Unexpected(error_text(&error)));
+    }
+    if let Err(error) = writer
+        .client
+        .execute(&writer.update_statement, &[&scope_id])
+        .await
+    {
+        return Err(EdgeError::Unexpected(error_text(&error)));
+    }
+    match writer.client.batch_execute("COMMIT").await {
         Ok(()) => Ok(()),
         Err(error) if is_assert_failed(&error) => Err(EdgeError::Conflict),
         Err(error) => Err(EdgeError::Unexpected(error_text(&error))),
@@ -351,7 +399,7 @@ enum EdgeOutcome {
 }
 
 async fn add_edge_with_retry(
-    client: &Client,
+    writer: &WriterClient,
     organization_id: Uuid,
     project_id: Uuid,
     scope_id: &str,
@@ -364,7 +412,7 @@ async fn add_edge_with_retry(
     let mut retries = 0_u32;
     let mut attempt_latencies_ms = Vec::new();
     loop {
-        let (version, edges) = match read_dag_snapshot(client, scope_id, project_id).await {
+        let (version, edges) = match read_dag_snapshot(writer, scope_id, project_id).await {
             Ok(snapshot) => snapshot,
             Err(error) => return EdgeOutcome::Unexpected(format!("snapshot read failed: {error}")),
         };
@@ -376,7 +424,7 @@ async fn add_edge_with_retry(
         }
         attempts += 1;
         let attempt_started = Instant::now();
-        match commit_edge_with_cas(client, organization_id, project_id, scope_id, edge, version)
+        match commit_edge_with_cas(writer, organization_id, project_id, scope_id, edge, version)
             .await
         {
             Ok(()) => {
@@ -409,6 +457,21 @@ async fn create_dag_tables(client: &Client) -> Result<(), TestError> {
     Ok(())
 }
 
+async fn seed_schema_types(client: &Client, organization_id: Uuid) -> Result<(), TestError> {
+    let project_id = Uuid::now_v7();
+    let scope_id = format!("project:{project_id}");
+    seed_dag_version(client, organization_id, &scope_id).await?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO task_dependencies RECORDS {{ _id: {}, organization_id: UUID '{organization_id}', project_id: UUID '{project_id}', task_id: UUID '{}', blocked_by_task_id: UUID '{}' }};",
+            sql_literal(&format!("schema:{}", Uuid::now_v7())),
+            Uuid::now_v7(),
+            Uuid::now_v7(),
+        ))
+        .await?;
+    Ok(())
+}
+
 async fn seed_dag_version(
     client: &Client,
     organization_id: Uuid,
@@ -424,13 +487,13 @@ async fn seed_dag_version(
 }
 
 async fn warm_up_dag(
-    clients: &[Arc<Client>],
+    clients: &[WriterClient],
     organization_id: Uuid,
 ) -> Result<Duration, TestError> {
     const WARMUP_EDGES_PER_WRITER: usize = 5;
     let project_id = Uuid::now_v7();
     let scope_id = format!("project:{project_id}");
-    seed_dag_version(&clients[0], organization_id, &scope_id).await?;
+    seed_dag_version(&clients[0].client, organization_id, &scope_id).await?;
     let barrier = Arc::new(Barrier::new(clients.len()));
     let started = Instant::now();
     let mut handles = Vec::with_capacity(clients.len());
@@ -478,21 +541,42 @@ async fn warm_up_dag(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_dag_versions_cas_meets_throughput_and_acyclicity() -> TestResult {
-    let stack = STACK.get_or_try_init(XtdbKafkaS3Stack::start).await?;
-    let local_node = stack
-        .start_xtdb_with(bounded_extra_node_options(&stack, XtdbMode::Local))
-        .await?;
+    let local_node = STACK.get_or_try_init(start_local_xtdb).await?;
     let endpoint = local_node.config().pgwire_endpoint;
     let admin = connect(endpoint, "xtdb").await?;
     let (organization_id, database_name, _seed_client) =
         attach_local_organization_database(&admin, endpoint).await?;
 
-    let mut clients = Vec::with_capacity(DAG_WRITERS);
+    let mut raw_clients = Vec::with_capacity(DAG_WRITERS);
     for _ in 0..DAG_WRITERS {
-        clients.push(Arc::new(connect(endpoint, &database_name).await?));
+        raw_clients.push(Arc::new(connect(endpoint, &database_name).await?));
     }
 
-    create_dag_tables(&clients[0]).await?;
+    create_dag_tables(&raw_clients[0]).await?;
+    seed_schema_types(&raw_clients[0], organization_id).await?;
+    let mut clients = Vec::with_capacity(DAG_WRITERS);
+    for client in raw_clients {
+        let snapshot_statement = client
+            .prepare_typed(DAG_SNAPSHOT_SQL, &[Type::TEXT, Type::TEXT])
+            .await?;
+        let assert_statement = client
+            .prepare_typed(DAG_ASSERT_SQL, &[Type::TEXT, Type::TEXT])
+            .await?;
+        let insert_statement = client
+            .prepare_typed(
+                DAG_INSERT_SQL,
+                &[Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+            )
+            .await?;
+        let update_statement = client.prepare_typed(DAG_UPDATE_SQL, &[Type::TEXT]).await?;
+        clients.push(WriterClient {
+            client,
+            snapshot_statement,
+            assert_statement,
+            insert_statement,
+            update_statement,
+        });
+    }
 
     // Warm up XTDB's JVM and the client connections with the same contended
     // CAS path on a throwaway scope before timing the measured phase.
@@ -503,7 +587,7 @@ async fn concurrent_dag_versions_cas_meets_throughput_and_acyclicity() -> TestRe
     // dag_versions scope -> contention is exclusively on the CAS version.
     let project_id = Uuid::now_v7();
     let scope_id = format!("project:{project_id}");
-    seed_dag_version(&clients[0], organization_id, &scope_id).await?;
+    seed_dag_version(&clients[0].client, organization_id, &scope_id).await?;
 
     let mut writer_plans: Vec<Vec<Edge>> = Vec::new();
     let mut planned_edges: Vec<Edge> = Vec::new();
@@ -656,7 +740,7 @@ async fn concurrent_dag_versions_cas_meets_throughput_and_acyclicity() -> TestRe
     // writers must observe the reverse path and reject the cycle.
     let race_project_id = Uuid::now_v7();
     let race_scope_id = format!("project:{race_project_id}");
-    seed_dag_version(&clients[0], organization_id, &race_scope_id).await?;
+    seed_dag_version(&clients[0].client, organization_id, &race_scope_id).await?;
     let pair_count = DAG_WRITERS / 2;
     let mut pair_writers: Vec<(Edge, u64)> = Vec::new();
     for pair in 0..pair_count {

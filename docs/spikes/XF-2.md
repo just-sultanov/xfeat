@@ -29,7 +29,7 @@
 The original ephemeral XTDB spike containers used the same pinned XTDB image and these historical fixture configs (equivalent embedded payloads now live in `crates/xfeat-test-support/tests/fixtures/`):
 
 - `crates/xfeat-xtdb/tests/fixtures/xtdb-kafka.yaml` — in-memory primary, Kafka/S3 `remotes`, `indexer.rowsPerBlock: 2`, `flushDuration: PT1S`, node-level `diskCache`;
-- `crates/xfeat-xtdb/tests/fixtures/xtdb-local.yaml` — `log: !Local` and `storage: !Local` (single-node profile shape);
+- `crates/xfeat-test-support/tests/fixtures/xtdb-local.yaml` — `log: !Local` and `storage: !Local` (single-node profile shape);
 - `crates/xfeat-xtdb/tests/fixtures/xtdb-authz.yaml` — `authn: !UserList` with `xtdb` superuser and non-superuser `alice` (throwaway test passwords only).
 
 ## Reproduction
