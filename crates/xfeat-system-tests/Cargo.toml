@@ -10,6 +10,16 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-postgres.workspace = true
+uuid.workspace = true
+xfeat-runtime.workspace = true
 xfeat-sandbox.workspace = true
 xfeat-secrets.workspace = true
+xfeat-store.workspace = true
 xfeat-test-support.workspace = true
+xfeat-worker.workspace = true
+xfeat-xtdb.workspace = true

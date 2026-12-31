@@ -20,7 +20,7 @@
 - Base commit: `6a65cc2` (`main` at task start; spike changes are in the same change as this record).
 - Host: Ubuntu 22.04.5 LTS, Linux `6.8.0-163-generic` x86_64, non-root user with user namespaces; Docker `29.9.3`.
 - Toolchain from `rust-toolchain.toml` / `mise.toml`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`, `zig 0.17.1`, `mise 2026.12.19`, `fnox 1.55.0`.
-- Pinned artifacts/images verified by `mise run runtime:spike`:
+- Pinned artifacts/images verified by the historical XF-8 spike harness (now `mise run test:system:pause-resume`):
   - gVisor `release-20261228.0` (`gvisor-x86_64.tar.zstd`) — SHA-256 `aa9c5deff6f0c112ebccf9342ecf595a875e4a94fc576ae723cdec42a627834d`; `runsc version release-20261228.0`, spec `1.2.1`;
   - Alpine minirootfs `3.24.4` x86_64 — SHA-256 `cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012`, used as read-only rootfs with the static musl guest helper `crates/xfeat-worker/guest/xf8_session.c`;
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c`;
@@ -29,37 +29,42 @@
 - New workspace crates and pinned dependencies from `Cargo.lock` (no new external versions):
   - `crates/xfeat-runtime` — `sha2 0.11.3`, `tar 0.4.46`, dev `tempfile 3.27.0`;
   - `crates/xfeat-worker` — `serde_json 1.0.157`, `sha2 0.11.3`, `tokio 1.55.1`, `tokio-postgres 0.7.19`, `uuid 1.30.0`, dev `tempfile 3.27.0`, plus the local `xfeat-runtime`, `xfeat-store` and `xfeat-xtdb` prototypes.
-- Reference schema/YAML validation: the test inserts reference-shaped `runs`, `run_transitions`, `context_manifests`, `context_manifest_events`, `approvals`, `domain_events`, `audit_events`, `tasks` records and PG `run_queue`, `run_leases`, `s3_blob_references`, `subject_s3_keys` rows on the pinned images; no reference DDL change was required. The ephemeral XTDB fixture is `crates/xfeat-worker/tests/fixtures/xtdb-xf8.yaml` (`!Local` log/storage) with per-organization secondary databases attached via `ATTACH DATABASE ... !Local` paths.
+- Reference schema/YAML validation: the test inserts reference-shaped `runs`, `run_transitions`, `context_manifests`, `context_manifest_events`, `approvals`, `domain_events`, `audit_events`, `tasks` records and PG `run_queue`, `run_leases`, `s3_blob_references`, `subject_s3_keys` rows on the pinned images; no reference DDL change was required. The ephemeral XTDB fixture is `crates/xfeat-system-tests/tests/fixtures/xtdb-local-fast-indexer.yaml` (`!Local` log/storage) with per-organization secondary databases attached via `ATTACH DATABASE ... !Local` paths.
 - Test/sandbox boundaries:
   - Node A and node B are two real rootless gVisor sandboxes (`runsc --ignore-cgroups --network=none --host-uds=open`, read-only Alpine rootfs, tmpfs `/workspace`, per-sandbox host Unix socket). The guest session helper models `/workspace/rw` files plus `session/transcript.jsonl` and `session/acp_state.json`; it is not a real external CLI agent.
   - The control-plane transitions are executable Block-0 prototypes in `xfeat-worker::control_plane`; the production gRPC server implementation belongs to `xfeat-server` (`XF-18`/`XF-23`).
   - The PostgreSQL connection uses the local superuser `xfeat`; subject DEK wrapping uses a deterministic test KEK `[0x5a; 32]`, never a real secret.
-- Host workaround (same as `XF-7`): `mise` reports `cargo:sqlx-cli@0.9.1 (missing)` and its auto-install fails on this host without `pkg-config`/OpenSSL headers. The spike and check were run with `mise run --skip-tools runtime:spike` and `MISE_TASK_RUN_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false mise run --skip-tools check`; the canonical commands remain valid after `mise run setup`.
+- Host workaround (same as `XF-7`): `mise` reports `cargo:sqlx-cli@0.9.1 (missing)` and its auto-install fails on this host without `pkg-config`/OpenSSL headers. The spike and check were run on that host with `--skip-tools` on the historical XF-8 spike task (now `mise run test:system:pause-resume`) and `MISE_TASK_RUN_AUTO_INSTALL=false MISE_NOT_FOUND_AUTO_INSTALL=false mise run --skip-tools check`; the canonical commands remain valid after `mise run setup`.
 
 ## Reproduction
 
 From the repository root on Linux x86_64 with Docker, `zig`, `zstd`, `curl` and rootless user namespaces (starts dedicated ephemeral PostgreSQL, SeaweedFS and XTDB containers with no persistent volumes, runs all tests, then removes them):
 
 ```bash
-mise run runtime:spike   # local workaround used on this host: mise run --skip-tools runtime:spike
+mise run test:system:pause-resume
 mise run check
 ```
 
-`mise run runtime:spike` downloads/verifies the pinned gVisor and Alpine artifacts into `target/xf8-spike/cache/`, extracts `runsc`, builds the static guest binary `xf8-session`, starts the ephemeral stack, and executes:
+`mise run test:system:pause-resume` downloads/verifies the pinned gVisor and Alpine artifacts into `target/system-tests/pause-resume-<token>/cache/`, extracts `runsc`, builds the static guest binary `xf8-session`, starts the ephemeral stack with unique resource names and dynamic loopback ports, runs the library checks, builds the `pause_resume` test binary, and executes all six tests in default parallel mode:
 
 ```bash
-cargo test -p xfeat-runtime --lib
-cargo test -p xfeat-worker --lib
-cargo test -p xfeat-worker --test pause_resume_spike -- --ignored --test-threads=1 --nocapture
+mise exec -- cargo test --locked -p xfeat-runtime --lib
+mise exec -- cargo test --locked -p xfeat-worker --lib
+mise run test:system:pause-resume
 ```
+
+> Historical note: the Evidence excerpts below were recorded by the original XF-8 spike harness (`mise-tasks/spike/xf8/test`, task `spike:xf8:test` with alias `runtime:spike`, work directory `target/xf8-spike`, test target `crates/xfeat-worker/tests/pause_resume_spike.rs` guarded by `#[ignore]` and run with `--ignored --test-threads=1`). XF-159 migrated the driver to `crates/xfeat-system-tests/tests/pause_resume.rs` and the task to `mise run test:system:pause-resume`; the recorded evidence, hashes and output excerpts are preserved verbatim.
+>
+> [REQUIRES VERIFICATION]: the migrated `mise run test:system:pause-resume` suite has not been executed on a Linux x86_64 host after the XF-159 migration. It requires Linux x86_64, a Docker daemon, rootless user namespaces and `docker`, `curl`, `zig`, `zstd`, `python3`, `cargo`, `sha256sum`, `tar`, `install`, `file`, `awk`, `id`, `git` and `mise`. macOS only verifies the unsupported-platform failure; it does not prove the Linux gVisor execution.
 
 The implementation lives in:
 
 - [`crates/xfeat-runtime`](../../crates/xfeat-runtime): `snapshot.rs` — deterministic tar packing/unpacking of `/workspace/rw` + session files with `disk_mb`/`max_snapshot_mb` limits, path validation and SHA-256;
-- [`crates/xfeat-worker`](../../crates/xfeat-worker): `src/pause.rs` (worker ordering, per-subject encryption/decryption, compensation, observer seam), `src/control_plane.rs` (XTDB/PG prototypes for `PauseRunForHuman`, approval resume, `ClaimRun`, `PrepareRunContext`, Projector fallback, active lease verification), `src/gvisor.rs` (real gVisor sandbox driver over the per-sandbox host Unix socket), `guest/xf8_session.c` (guest session helper), `tests/pause_resume_spike.rs`, `tests/fixtures/xtdb-xf8.yaml`;
-- [`mise-tasks/spike/xf8/test`](../../mise-tasks/spike/xf8/test) — pinned stack and reproduction task.
+- [`crates/xfeat-worker`](../../crates/xfeat-worker): `src/pause.rs` (worker ordering, per-subject encryption/decryption, compensation, observer seam), `src/control_plane.rs` (XTDB/PG prototypes for `PauseRunForHuman`, approval resume, `ClaimRun`, `PrepareRunContext`, Projector fallback, active lease verification), `src/gvisor.rs` (real gVisor sandbox driver over the per-sandbox host Unix socket), `guest/xf8_session.c` (guest session helper);
+- [`crates/xfeat-system-tests`](../../crates/xfeat-system-tests): `tests/pause_resume.rs` (migrated pause/resume system driver), `tests/fixtures/xtdb-local-fast-indexer.yaml` (ephemeral XTDB fixture);
+- [`mise-tasks/test/system/pause-resume`](../../mise-tasks/test/system/pause-resume) — pinned stack and reproduction task.
 
-The key output excerpts are below; the run is reproducible with `mise run runtime:spike`.
+The key output excerpts are below; the run is reproducible with `mise run test:system:pause-resume`.
 
 ## Evidence
 
