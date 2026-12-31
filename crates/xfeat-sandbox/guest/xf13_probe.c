@@ -153,6 +153,34 @@ static int read_line(int descriptor, char *buffer, size_t capacity) {
   return (int)length;
 }
 
+static int valid_token(const char *token) {
+  size_t length = strlen(token);
+  if (length == 0 || length >= 64) return 0;
+  for (size_t index = 0; index < length; index++) {
+    char character = token[index];
+    if (!((character >= 'a' && character <= 'z') ||
+          (character >= 'A' && character <= 'Z') ||
+          (character >= '0' && character <= '9') ||
+          character == '-' || character == '_')) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int parse_port(const char *text, unsigned int *port_out) {
+  if (text[0] == '\0') return 0;
+  unsigned long value = 0;
+  for (const char *cursor = text; *cursor != '\0'; cursor++) {
+    if (*cursor < '0' || *cursor > '9') return 0;
+    value = value * 10UL + (unsigned long)(*cursor - '0');
+    if (value > 65535UL) return 0;
+  }
+  if (value == 0) return 0;
+  *port_out = (unsigned int)value;
+  return 1;
+}
+
 int main(void) {
   mkdir("/dev", 0755);
   mkdir("/proc", 0755);
@@ -202,37 +230,50 @@ int main(void) {
     char command[128] = {0};
     int command_length = read_line(vsock, command, sizeof(command));
     char token[64] = "unknown";
+    unsigned int probe_port = 0;
+    int go_valid = 0;
     if (command_length > 3 && strncmp(command, "GO ", 3) == 0) {
-      snprintf(token, sizeof(token), "%s", command + 3);
-      say("vsock go received token=%s\n", token);
-    } else {
-      say("vsock go parse failed len=%d\n", command_length);
+      char parsed_token[64];
+      char parsed_port[16];
+      int consumed = 0;
+      if (sscanf(command + 3, "%63s %15s%n", parsed_token, parsed_port, &consumed) == 2 &&
+          command[3 + consumed] == '\0' &&
+          valid_token(parsed_token) &&
+          parse_port(parsed_port, &probe_port)) {
+        snprintf(token, sizeof(token), "%s", parsed_token);
+        go_valid = 1;
+      }
     }
+    if (!go_valid) {
+      say("vsock go parse failed len=%d\n", command_length);
+    } else {
+      say("vsock go received token=%s\n", token);
 
-    probe_vsock_port("unmapped", 5001);
-    probe_interfaces();
-    probe_tcp4("host_loopback", "127.0.0.1", 17413);
-    probe_tcp4("metadata", "169.254.169.254", 80);
-    probe_tcp4("lan", "192.168.1.1", 80);
-    probe_tcp4("slirp_gateway", "10.0.2.2", 17413);
-    probe_tcp4("cgnat", "100.64.0.1", 80);
-    probe_tcp6("host_loopback_v6", "::1", 17413);
-    probe_tcp6("ipv4_mapped", "::ffff:127.0.0.1", 17413);
-    probe_tcp6("metadata_v6", "fd00:ec2::254", 80);
+      probe_vsock_port("unmapped", 5001);
+      probe_interfaces();
+      probe_tcp4("host_loopback", "127.0.0.1", (unsigned short)probe_port);
+      probe_tcp4("metadata", "169.254.169.254", 80);
+      probe_tcp4("lan", "192.168.1.1", 80);
+      probe_tcp4("slirp_gateway", "10.0.2.2", (unsigned short)probe_port);
+      probe_tcp4("cgnat", "100.64.0.1", 80);
+      probe_tcp6("host_loopback_v6", "::1", (unsigned short)probe_port);
+      probe_tcp6("ipv4_mapped", "::ffff:127.0.0.1", (unsigned short)probe_port);
+      probe_tcp6("metadata_v6", "fd00:ec2::254", 80);
 
-    ssize_t report_written = write(vsock, report, report_length);
-    say("vsock report sent bytes=%zd\n", report_written);
-    char done[160];
-    int done_length = snprintf(done, sizeof(done),
-                               "XF13_DONE token=%s\nXF13_REPORT_END\n", token);
-    written = write(vsock, done, (size_t)done_length);
-    say("vsock done sent bytes=%zd\n", written);
+      ssize_t report_written = write(vsock, report, report_length);
+      say("vsock report sent bytes=%zd\n", report_written);
+      char done[160];
+      int done_length = snprintf(done, sizeof(done),
+                                 "XF13_DONE token=%s\nXF13_REPORT_END\n", token);
+      written = write(vsock, done, (size_t)done_length);
+      say("vsock done sent bytes=%zd\n", written);
 
-    char bye[16] = {0};
-    struct pollfd poll_descriptor = { .fd = vsock, .events = POLLIN };
-    if (poll(&poll_descriptor, 1, 5000) > 0) {
-      ssize_t read_count = read(vsock, bye, sizeof(bye) - 1);
-      (void)read_count;
+      char bye[16] = {0};
+      struct pollfd poll_descriptor = { .fd = vsock, .events = POLLIN };
+      if (poll(&poll_descriptor, 1, 5000) > 0) {
+        ssize_t read_count = read(vsock, bye, sizeof(bye) - 1);
+        (void)read_count;
+      }
     }
     close(vsock);
   }

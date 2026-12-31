@@ -7,7 +7,7 @@ description: Use when working on, editing, reviewing, or starting any task in th
 
 ## Orient before changing anything
 
-1. Check the current repository state (`git status`, root listing). The repository is at **Ready for Implementation (Core v0.1)** after the Block 0 core launch gate (`XF-14`), and Block 1 starts with `XF-15`. Block 0 prototypes remain under `crates/xfeat-*` while production crates are added by tasks. Use `mise run setup`, `mise run check`, `mise run rust:check`, `mise run typos:lint`, `mise run test:integration -- -p xfeat-xtdb`, `mise run test:system:backup-restore`, `mise run spike:xf13:test` and `mise run dev:up`; do not run or invent commands that do not exist.
+1. Check the current repository state (`git status`, root listing). The repository is at **Ready for Implementation (Core v0.1)** after the Block 0 core launch gate (`XF-14`), and Block 1 starts with `XF-15`. Block 0 prototypes remain under `crates/xfeat-*` while production crates are added by tasks. Use `mise run setup`, `mise run check`, `mise run rust:check`, `mise run typos:lint`, `mise run test:integration -- -p xfeat-xtdb`, `mise run test:system:backup-restore`, `mise run test:system:macos-microvm` and `mise run dev:up`; do not run or invent commands that do not exist.
 2. Read the relevant sources instead of guessing:
    - `AGENTS.md` — compact repository guidance.
    - `docs/README.md` and `docs/architecture/overview.md` — entry points.

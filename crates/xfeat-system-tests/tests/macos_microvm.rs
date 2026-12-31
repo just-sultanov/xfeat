@@ -1,49 +1,141 @@
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use xfeat_sandbox::{COLD_START_BUDGET_MS, MacosKrunkitDriver, SandboxDriver, SandboxStartSpec};
 
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-const HOST_TCP_PROBE_PORT: u16 = 17_413;
+const CONFIG_FILE_NAME: &str = "config.json";
+const MAX_CONFIG_TOKEN_BYTES: usize = 32;
+const MAX_GUEST_TOKEN_BYTES: usize = 63;
+// macOS sockaddr_un.sun_path is 104 bytes including the terminating NUL.
+const UNIX_SOCKET_PATH_MAX_BYTES: usize = 103;
+const CONFIG_FILE_MODE: u32 = 0o600;
+
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
 }
 
-fn env_required(name: &str) -> Result<String, TestError> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MacosMicrovmConfig {
+    token: String,
+    disk_image: PathBuf,
 }
 
-fn disk_image() -> Result<PathBuf, TestError> {
-    let path = PathBuf::from(env_required("XFEAT_SANDBOX_SPIKE_DISK_IMAGE")?);
-    if !path.is_file() {
+struct ResolvedConfig {
+    token: String,
+    disk_image: PathBuf,
+    root: PathBuf,
+}
+
+fn validate_token(token: &str) -> TestResult {
+    if token.is_empty() {
+        return Err(test_error("configuration token must not be empty"));
+    }
+    if token.len() > MAX_CONFIG_TOKEN_BYTES {
         return Err(test_error(format!(
-            "guest disk image does not exist: {}",
-            path.display()
+            "configuration token is too long: {} bytes (max {MAX_CONFIG_TOKEN_BYTES})",
+            token.len()
         )));
     }
-    Ok(path)
+    if !token
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(test_error(
+            "configuration token must contain only lowercase hexadecimal characters",
+        ));
+    }
+    Ok(())
 }
 
-fn work_root() -> Result<PathBuf, TestError> {
-    let root = std::env::var("XFEAT_SANDBOX_SPIKE_WORK_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("target/xf13-spike"));
-    fs::create_dir_all(&root)?;
-    if root.is_relative() {
-        Ok(std::env::current_dir()?.join(&root))
-    } else {
-        Ok(root)
+fn derived_token(base: &str, suffix: &str) -> Result<String, TestError> {
+    let token = format!("{base}-{suffix}");
+    if token.is_empty() || token.len() > MAX_GUEST_TOKEN_BYTES {
+        return Err(test_error(format!(
+            "guest token is too long: {} bytes (max {MAX_GUEST_TOKEN_BYTES})",
+            token.len()
+        )));
     }
+    if !token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    {
+        return Err(test_error(format!(
+            "guest token contains unsupported characters: {token}"
+        )));
+    }
+    Ok(token)
+}
+
+fn load_config() -> Result<ResolvedConfig, TestError> {
+    let root = std::env::current_dir()?;
+    let config_path = root.join(CONFIG_FILE_NAME);
+    let metadata = fs::metadata(&config_path).map_err(|err| {
+        test_error(format!(
+            "failed to read configuration metadata {}: {err}",
+            config_path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(test_error(format!(
+            "configuration path is not a file: {}",
+            config_path.display()
+        )));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != CONFIG_FILE_MODE {
+        return Err(test_error(format!(
+            "configuration file {} must have mode 0600, found {mode:04o}",
+            config_path.display()
+        )));
+    }
+    let contents = fs::read_to_string(&config_path).map_err(|err| {
+        test_error(format!(
+            "failed to read configuration {}: {err}",
+            config_path.display()
+        ))
+    })?;
+    let config: MacosMicrovmConfig = serde_json::from_str(&contents).map_err(|err| {
+        test_error(format!(
+            "failed to parse configuration {}: {err}",
+            config_path.display()
+        ))
+    })?;
+    validate_token(&config.token)?;
+    let disk_image = if config.disk_image.is_absolute() {
+        config.disk_image
+    } else {
+        root.join(config.disk_image)
+    };
+    if !disk_image.is_file() {
+        return Err(test_error(format!(
+            "guest disk image does not exist or is not a file: {}",
+            disk_image.display()
+        )));
+    }
+    Ok(ResolvedConfig {
+        token: config.token,
+        disk_image,
+        root,
+    })
 }
 
 fn current_uid() -> Result<String, TestError> {
@@ -57,6 +149,44 @@ fn current_uid() -> Result<String, TestError> {
 struct VmRun {
     ready_elapsed: Duration,
     report: String,
+}
+
+struct RunDirectory {
+    path: PathBuf,
+}
+
+impl RunDirectory {
+    fn create(root: &Path, id: u64) -> Result<Self, TestError> {
+        let path = root.join(format!("r{id}"));
+        fs::create_dir(&path).map_err(|err| {
+            test_error(format!(
+                "failed to create run directory {}: {err}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RunDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn ensure_unix_socket_path_fits(path: &Path) -> TestResult {
+    let length = path.as_os_str().as_bytes().len();
+    if length > UNIX_SOCKET_PATH_MAX_BYTES {
+        return Err(test_error(format!(
+            "Unix socket path exceeds macOS sun_path limit ({length} > {UNIX_SOCKET_PATH_MAX_BYTES} bytes): {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn read_until(stream: &mut UnixStream, needle: &[u8], limit: usize) -> Result<Vec<u8>, TestError> {
@@ -155,21 +285,22 @@ fn accept_with_timeout(
     }
 }
 
-fn run_vm(token: &str, disk: &Path, root: &Path, bind_tcp_probe: bool) -> Result<VmRun, TestError> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let run_dir = root.join(format!("run-{token}-{nonce}"));
-    fs::create_dir_all(&run_dir)?;
-    let socket_path = run_dir.join("vsock.sock");
-    let serial_log = run_dir.join("serial.log");
+fn run_vm(token: &str, disk: &Path, root: &Path) -> Result<VmRun, TestError> {
+    let run_id = NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed);
+    let run_directory = RunDirectory::create(root, run_id)?;
+    let socket_path = run_directory.path().join("s");
+    let serial_log = run_directory.path().join("l");
 
-    let tcp_listener = if bind_tcp_probe {
-        let listener = TcpListener::bind(("127.0.0.1", HOST_TCP_PROBE_PORT))?;
-        listener.set_nonblocking(true)?;
-        Some(listener)
-    } else {
-        None
-    };
+    let tcp_listener = TcpListener::bind(("127.0.0.1", 0))?;
+    tcp_listener.set_nonblocking(true)?;
+    let probe_port = tcp_listener.local_addr()?.port();
+    if probe_port == 0 {
+        return Err(test_error(
+            "failed to allocate a non-zero host TCP probe port",
+        ));
+    }
 
+    ensure_unix_socket_path_fits(&socket_path)?;
     let listener = UnixListener::bind(&socket_path)?;
     listener.set_nonblocking(true)?;
 
@@ -190,39 +321,36 @@ fn run_vm(token: &str, disk: &Path, root: &Path, bind_tcp_probe: bool) -> Result
 
     let _ = read_until(&mut stream, b"XF13_READY\n", 4096)?;
     let ready_elapsed = spawn_time.elapsed();
-    stream.write_all(format!("GO {token}\n").as_bytes())?;
+    stream.write_all(format!("GO {token} {probe_port}\n").as_bytes())?;
     let report_bytes = read_until(&mut stream, b"XF13_REPORT_END\n", 65_536)?;
     stream.write_all(b"BYE\n")?;
     drop(stream);
     drop(listener);
 
     let report = String::from_utf8_lossy(&report_bytes).into_owned();
-    let validation = validate_report(token, &report);
+    let validation = validate_report(token, probe_port, &report);
     let exit_validation = child.wait_success(Duration::from_secs(5));
 
-    if let Some(listener) = tcp_listener {
-        match listener.accept() {
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-            Ok(_) => {
-                return Err(test_error(
-                    "guest connected to the host 127.0.0.1 listener despite no network device",
-                ));
-            }
-            Err(err) => return Err(Box::new(err)),
+    match tcp_listener.accept() {
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => {
+            return Err(test_error(
+                "guest connected to the host 127.0.0.1 listener despite no network device",
+            ));
         }
+        Err(err) => return Err(Box::new(err)),
     }
 
     validation?;
     exit_validation?;
 
-    let _ = fs::remove_dir_all(&run_dir);
     Ok(VmRun {
         ready_elapsed,
         report,
     })
 }
 
-fn validate_report(token: &str, report: &str) -> TestResult {
+fn validate_report(token: &str, probe_port: u16, report: &str) -> TestResult {
     if report.contains("-> CONNECTED") {
         return Err(test_error(format!(
             "guest reached a blocked target:\n{report}"
@@ -233,13 +361,13 @@ fn validate_report(token: &str, report: &str) -> TestResult {
         "vsock local_cid=".to_string(),
         format!("vsock go received token={token}"),
         "vsock unmapped port=5001 -> blocked".to_string(),
-        "tcp4 host_loopback 127.0.0.1:17413 -> blocked".to_string(),
+        format!("tcp4 host_loopback 127.0.0.1:{probe_port} -> blocked"),
         "tcp4 metadata 169.254.169.254:80 -> blocked".to_string(),
         "tcp4 lan 192.168.1.1:80 -> blocked".to_string(),
-        "tcp4 slirp_gateway 10.0.2.2:17413 -> blocked".to_string(),
+        format!("tcp4 slirp_gateway 10.0.2.2:{probe_port} -> blocked"),
         "tcp4 cgnat 100.64.0.1:80 -> blocked".to_string(),
-        "tcp6 host_loopback_v6 ::1:17413 -> blocked".to_string(),
-        "tcp6 ipv4_mapped ::ffff:127.0.0.1:17413 -> blocked".to_string(),
+        format!("tcp6 host_loopback_v6 ::1:{probe_port} -> blocked"),
+        format!("tcp6 ipv4_mapped ::ffff:127.0.0.1:{probe_port} -> blocked"),
         "tcp6 metadata_v6 fd00:ec2::254:80 -> blocked".to_string(),
         format!("XF13_DONE token={token}"),
     ];
@@ -259,18 +387,19 @@ fn validate_report(token: &str, report: &str) -> TestResult {
 }
 
 #[test]
-#[ignore = "requires krunkit and the XF-13 guest disk image built by mise run spike:xf13:test"]
 fn krunkit_microvm_blocks_non_global_ips_and_cold_starts_within_budget() -> TestResult {
-    let disk = disk_image()?;
-    let root = work_root()?;
+    let config = load_config()?;
     let uid = current_uid()?;
-    assert_ne!(uid, "0", "spike must run without administrator rights");
+    assert_ne!(
+        uid, "0",
+        "macOS microVM system test must run without administrator rights"
+    );
     println!("xf13: non_root_uid={uid}");
 
     let mut samples_ms = Vec::new();
     for index in 0..5 {
-        let token = format!("cold-{index}");
-        let run = run_vm(&token, &disk, &root, true)?;
+        let token = derived_token(&config.token, &format!("cold-{index}"))?;
+        let run = run_vm(&token, &config.disk_image, &config.root)?;
         let ready_ms = run.ready_elapsed.as_millis() as u64;
         println!(
             "xf13: run={index} token={token} ready_ms={ready_ms} report_bytes={}",
@@ -288,24 +417,26 @@ fn krunkit_microvm_blocks_non_global_ips_and_cold_starts_within_budget() -> Test
         );
         samples_ms.push(ready_ms);
     }
-    let max_ms = samples_ms.iter().max().copied().unwrap_or(0);
-    let min_ms = samples_ms.iter().min().copied().unwrap_or(0);
+    let max_ms = samples_ms.iter().copied().fold(0, u64::max);
+    let min_ms = samples_ms.iter().copied().fold(u64::MAX, u64::min);
     println!("xf13: cold_start_ms samples={samples_ms:?} min={min_ms} max={max_ms}");
     Ok(())
 }
 
 #[test]
-#[ignore = "requires krunkit and the XF-13 guest disk image built by mise run spike:xf13:test"]
 fn two_microvms_have_isolated_vsock_channels() -> TestResult {
-    let disk = disk_image()?;
-    let root = work_root()?;
+    let config = load_config()?;
+    let token_a = derived_token(&config.token, "vm-a")?;
+    let token_b = derived_token(&config.token, "vm-b")?;
 
-    let disk_a = disk.clone();
-    let root_a = root.clone();
-    let first = thread::spawn(move || run_vm("vm-a", &disk_a, &root_a, false));
-    let disk_b = disk;
-    let root_b = root;
-    let second = thread::spawn(move || run_vm("vm-b", &disk_b, &root_b, false));
+    let disk_a = config.disk_image.clone();
+    let root_a = config.root.clone();
+    let run_token_a = token_a.clone();
+    let first = thread::spawn(move || run_vm(&run_token_a, &disk_a, &root_a));
+    let disk_b = config.disk_image;
+    let root_b = config.root;
+    let run_token_b = token_b.clone();
+    let second = thread::spawn(move || run_vm(&run_token_b, &disk_b, &root_b));
 
     let first = first
         .join()
@@ -314,13 +445,15 @@ fn two_microvms_have_isolated_vsock_channels() -> TestResult {
         .join()
         .map_err(|_| test_error("vm-b thread panicked"))??;
 
-    if first.report.contains("token=vm-b") || second.report.contains("token=vm-a") {
+    if first.report.contains(&format!("token={token_b}"))
+        || second.report.contains(&format!("token={token_a}"))
+    {
         return Err(test_error(
             "a microVM observed the other microVM's vsock token",
         ));
     }
     println!(
-        "xf13: two_vm ready_ms=({}, {}) tokens=(vm-a, vm-b)",
+        "xf13: two_vm ready_ms=({}, {}) tokens=({token_a}, {token_b})",
         first.ready_elapsed.as_millis(),
         second.ready_elapsed.as_millis()
     );
