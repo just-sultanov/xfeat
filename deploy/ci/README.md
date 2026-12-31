@@ -27,8 +27,7 @@ Each matrix entry gets its own ephemeral `ubuntu-latest` runner, so PostgreSQL/X
 
 These harnesses are not in the hosted integration matrix yet:
 
-- `spike:xf5:test`, `spike:xf7:test`, `spike:xf8:test`, `spike:xf9:test`, `spike:xf10:test` and `spike:xf13:test` need KVM/gVisor, a macOS microVM (`libkrun`/`krunkit`) or heavy resources, or have not been verified on hosted runners;
-- `spike:xf18:test` has not been verified on a hosted runner yet.
+- `spike:xf5:test`, `spike:xf7:test`, `spike:xf8:test`, `spike:xf9:test`, `spike:xf10:test` and `spike:xf13:test` need KVM/gVisor, a macOS microVM (`libkrun`/`krunkit`) or heavy resources, or have not been verified on hosted runners.
 
 ## Hosted runner capabilities and limits
 

@@ -2,8 +2,10 @@
 //! Reconciler replay/window/daily checks, stale-read gate and SIGKILL leader
 //! failover with measured latency and projection/export recovery.
 //!
-//! Run with `mise run spike:xf18:test` against the pinned PostgreSQL 19,
-//! XTDB 2.2.1, Kafka 4.4.0 and SeaweedFS 4.59 images.
+//! Run with `mise run test:integration -- -p xfeat-server` against the pinned
+//! PostgreSQL 19, XTDB 2.2.1, Kafka 4.4.0 and SeaweedFS 4.59 images.
+
+mod common;
 
 use std::error::Error;
 use std::process::{Child, Command, Stdio};
@@ -12,8 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use common::postgres::{connect_owner_from_config, connect_pools_from_config};
 use ed25519_dalek::SigningKey;
-use sqlx::postgres::PgPoolOptions;
+use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -27,6 +30,8 @@ use xfeat_server::{
     WatermarkGate, WormAuditExporter, verify_exported_chain, verify_leader_epoch,
 };
 use xfeat_store::{S3Client, S3Config};
+use xfeat_test_support::seaweedfs::{AUDIT_WORM_BUCKET, SeaweedFsRole};
+use xfeat_test_support::stacks::{PostgresXtdbKafkaS3Stack, SharedStack};
 use xfeat_xtdb::{
     KafkaClusterSettings, XtdbClient, XtdbClusterConfig, XtdbClusterConnection, XtdbTenantRouter,
     organization_database_initialization_sql, organization_database_name,
@@ -35,33 +40,14 @@ use xfeat_xtdb::{
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
 
+static STACK: SharedStack<PostgresXtdbKafkaS3Stack> = SharedStack::new();
+
 const KEY_ID: &str = "xf18-k1";
 const KEY: [u8; 32] = [0x77; 32];
+const REPLICA_CHILD_CONFIG_ENV: &str = "XFEAT_TEST_INTERNAL_REPLICA_CHILD_CONFIG";
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
-}
-
-fn required_env(name: &str) -> TestResult<String> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
-}
-
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_string())
-}
-
-fn env_u16(name: &str, default: u16) -> u16 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(default)
-}
-
-fn env_u64(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(default)
 }
 
 fn sql_literal(value: &str) -> String {
@@ -80,49 +66,96 @@ fn parse_user(uuid: Uuid) -> TestResult<UserId> {
     UserId::from_uuid(uuid).map_err(|error| test_error(error.to_string()))
 }
 
-fn router_config(kafka_port: u16) -> TestResult<XtdbTenantRouter> {
+#[derive(Clone, Serialize, Deserialize)]
+struct RouterSettings {
+    xtdb_host: String,
+    xtdb_port: u16,
+    bucket: String,
+    s3_endpoint: String,
+    region: String,
+    preflight_s3_endpoint: String,
+    preflight_kafka_bootstrap_servers: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct WormSettings {
+    endpoint: String,
+    region: String,
+    access_key_id: String,
+    secret_access_key: String,
+    bucket: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct ReplicaChildConfig {
+    application_url: String,
+    projector_url: String,
+    administrator_url: String,
+    router: RouterSettings,
+    worm: WormSettings,
+    holder_id: String,
+    http_port: u16,
+    projector_poll_ms: u64,
+    reconciler_interval_ms: u64,
+    worm_interval_ms: u64,
+}
+
+fn router_settings_from_stack(stack: &PostgresXtdbKafkaS3Stack) -> RouterSettings {
+    let xtdb_endpoint = stack.xtdb().config().pgwire_endpoint;
+    let kafka_s3 = stack.kafka_s3();
+    let data_perimeter = stack.seaweedfs().perimeter(SeaweedFsRole::Data);
+    RouterSettings {
+        xtdb_host: xtdb_endpoint.ip().to_string(),
+        xtdb_port: xtdb_endpoint.port(),
+        bucket: kafka_s3.bucket.clone(),
+        s3_endpoint: kafka_s3.s3_endpoint.clone(),
+        region: kafka_s3.region.clone(),
+        preflight_s3_endpoint: data_perimeter.s3_endpoint.clone(),
+        preflight_kafka_bootstrap_servers: stack.kafka().host_bootstrap_servers().to_owned(),
+    }
+}
+
+fn worm_settings_from_stack(stack: &PostgresXtdbKafkaS3Stack) -> WormSettings {
+    let perimeter = stack.seaweedfs().perimeter(SeaweedFsRole::Worm);
+    WormSettings {
+        endpoint: perimeter.s3_endpoint.clone(),
+        region: perimeter.region.clone(),
+        access_key_id: perimeter.credentials.access_key_id.clone(),
+        secret_access_key: perimeter.credentials.secret_access_key.clone(),
+        bucket: AUDIT_WORM_BUCKET.to_owned(),
+    }
+}
+
+fn router_config(settings: &RouterSettings) -> TestResult<XtdbTenantRouter> {
     let config = XtdbClusterConfig::shared_kafka(
         "xf18-shared",
-        XtdbClusterConnection::new("127.0.0.1", kafka_port, "xtdb"),
+        XtdbClusterConnection::new(settings.xtdb_host.clone(), settings.xtdb_port, "xtdb"),
         KafkaClusterSettings {
             cluster_alias: "kafkaCluster".to_string(),
             remote_alias: "s3Remote".to_string(),
-            bucket: "xfeat-xtdb".to_string(),
-            endpoint: "http://seaweedfs:8333".to_string(),
-            region: "us-east-1".to_string(),
+            bucket: settings.bucket.clone(),
+            endpoint: settings.s3_endpoint.clone(),
+            region: settings.region.clone(),
             path_style_access_enabled: true,
             auto_create_topic: true,
-            preflight_s3_endpoint: Some(env_or("XFEAT_XF18_S3_DATA_URL", "http://127.0.0.1:38433")),
-            preflight_kafka_bootstrap_servers: Some(env_or(
-                "XFEAT_XF18_KAFKA_BOOTSTRAP_SERVERS",
-                "127.0.0.1:39492",
-            )),
+            preflight_s3_endpoint: Some(settings.preflight_s3_endpoint.clone()),
+            preflight_kafka_bootstrap_servers: Some(
+                settings.preflight_kafka_bootstrap_servers.clone(),
+            ),
         },
         100,
     );
     XtdbTenantRouter::new(vec![config]).map_err(|error| test_error(error.to_string()))
 }
 
-async fn connect_owner() -> TestResult<PgPool> {
-    let owner = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&required_env("XFEAT_XF18_OWNER_URL")?)
-        .await?;
-    xfeat_pg::MIGRATOR.run(&owner).await?;
-    Ok(owner)
-}
-
-async fn connect_pools() -> TestResult<PgPools> {
-    PgPools::connect(
-        &PgPoolsConfig::new(
-            required_env("XFEAT_XF18_APP_URL")?,
-            required_env("XFEAT_XF18_PROJECTOR_URL")?,
-            required_env("XFEAT_XF18_ADMIN_URL")?,
-        )
-        .with_max_connections(4),
-    )
-    .await
-    .map_err(|error| test_error(error.to_string()))
+fn worm_s3_client(settings: &WormSettings) -> TestResult<S3Client> {
+    Ok(S3Client::new(S3Config {
+        endpoint: settings.endpoint.clone(),
+        region: settings.region.clone(),
+        access_key_id: settings.access_key_id.clone(),
+        secret_access_key: settings.secret_access_key.clone(),
+        bucket: settings.bucket.clone(),
+    })?)
 }
 
 async fn seed_keyring(owner: &PgPool) -> TestResult {
@@ -456,16 +489,19 @@ async fn with_projector_config(
     )
 }
 
-#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-18 stack; run mise run spike:xf18:test"]
 #[tokio::test]
 async fn projector_reconciler_and_stale_read_governance() -> TestResult {
-    let owner = connect_owner().await?;
+    let stack = STACK
+        .get_or_try_init(PostgresXtdbKafkaS3Stack::start)
+        .await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
+    let owner = connect_owner_from_config(configuration, 2).await?;
     seed_keyring(&owner).await?;
     seed_cluster(&owner).await?;
-    let pools = connect_pools().await?;
+    let pools = connect_pools_from_config(configuration, 4).await?;
     let signing = signer();
-    let kafka_port = env_u16("XFEAT_XF18_XTDB_KAFKA_PORT", 36436);
-    let router = Arc::new(router_config(kafka_port)?);
+    let router = Arc::new(router_config(&router_settings_from_stack(&stack))?);
     let metrics = Arc::new(Metrics::new());
     let poison_enabled = Arc::new(AtomicBool::new(false));
     let registry = Arc::new(HandlerRegistry::block1_default().register(Arc::new(
@@ -1204,51 +1240,6 @@ async fn projector_reconciler_and_stale_read_governance() -> TestResult {
 
 // --- Leader failover test with real child processes and SIGKILL ------------
 
-fn child_env_common(command: &mut Command, holder_id: &str, http_port: u16) -> TestResult {
-    command
-        .env("XFEAT_XF18_CHILD", "1")
-        .env("XFEAT_XF18_HOLDER_ID", holder_id)
-        .env("XFEAT_XF18_HTTP_PORT", http_port.to_string())
-        .env(
-            "XFEAT_XF18_OWNER_URL",
-            required_env("XFEAT_XF18_OWNER_URL")?,
-        )
-        .env("XFEAT_XF18_APP_URL", required_env("XFEAT_XF18_APP_URL")?)
-        .env(
-            "XFEAT_XF18_PROJECTOR_URL",
-            required_env("XFEAT_XF18_PROJECTOR_URL")?,
-        )
-        .env(
-            "XFEAT_XF18_ADMIN_URL",
-            required_env("XFEAT_XF18_ADMIN_URL")?,
-        )
-        .env(
-            "XFEAT_XF18_XTDB_KAFKA_PORT",
-            env_u16("XFEAT_XF18_XTDB_KAFKA_PORT", 36436).to_string(),
-        )
-        .env(
-            "XFEAT_XF18_S3_DATA_URL",
-            env_or("XFEAT_XF18_S3_DATA_URL", "http://127.0.0.1:38433"),
-        )
-        .env(
-            "XFEAT_XF18_KAFKA_BOOTSTRAP_SERVERS",
-            env_or("XFEAT_XF18_KAFKA_BOOTSTRAP_SERVERS", "127.0.0.1:39492"),
-        )
-        .env(
-            "XFEAT_XF18_S3_WORM_URL",
-            env_or("XFEAT_XF18_S3_WORM_URL", "http://127.0.0.1:38434"),
-        )
-        .env(
-            "XFEAT_XF18_S3_ACCESS_KEY",
-            env_or("XFEAT_XF18_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
-        )
-        .env(
-            "XFEAT_XF18_S3_SECRET_KEY",
-            env_or("XFEAT_XF18_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
-        );
-    Ok(())
-}
-
 fn free_port() -> TestResult<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -1260,15 +1251,31 @@ struct ReplicaChild {
 }
 
 impl ReplicaChild {
-    fn spawn(holder_id: &str, http_port: u16) -> TestResult<Self> {
+    fn spawn(
+        configuration: &ReplicaChildConfig,
+        holder_id: &str,
+        http_port: u16,
+    ) -> TestResult<Self> {
+        let configuration = ReplicaChildConfig {
+            holder_id: holder_id.to_owned(),
+            http_port,
+            ..configuration.clone()
+        };
+        let encoded = serde_json::to_string(&configuration).map_err(|error| {
+            test_error(format!(
+                "failed to encode replica child configuration at line {} column {}",
+                error.line(),
+                error.column()
+            ))
+        })?;
         let exe = std::env::current_exe()?;
         let mut command = Command::new(exe);
         command
-            .args(["--exact", "xf18_replica_child", "--ignored", "--nocapture"])
+            .args(["--exact", "xf18_replica_child", "--nocapture"])
+            .env(REPLICA_CHILD_CONFIG_ENV, encoded)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        child_env_common(&mut command, holder_id, http_port)?;
         let child = command.spawn()?;
         Ok(Self { child })
     }
@@ -1365,29 +1372,51 @@ async fn count_project_slug(
 }
 
 #[test]
-#[ignore = "internal child process fixture for xf18 failover test"]
 fn xf18_replica_child() -> TestResult {
-    if std::env::var("XFEAT_XF18_CHILD").as_deref() != Ok("1") {
+    let Some(encoded) = std::env::var_os(REPLICA_CHILD_CONFIG_ENV) else {
         return Ok(());
-    }
+    };
+    let encoded = encoded
+        .into_string()
+        .map_err(|_| test_error("invalid replica child configuration encoding"))?;
+    let configuration: ReplicaChildConfig = serde_json::from_str(&encoded).map_err(|error| {
+        test_error(format!(
+            "invalid replica child configuration at line {} column {}",
+            error.line(),
+            error.column()
+        ))
+    })?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let pools = connect_pools().await?;
+        let ReplicaChildConfig {
+            application_url,
+            projector_url,
+            administrator_url,
+            router: router_settings,
+            worm: worm_settings,
+            holder_id,
+            http_port,
+            projector_poll_ms,
+            reconciler_interval_ms,
+            worm_interval_ms,
+        } = configuration;
+        let pools = PgPools::connect(
+            &PgPoolsConfig::new(application_url, projector_url, administrator_url)
+                .with_max_connections(4),
+        )
+        .await
+        .map_err(|error| test_error(error.to_string()))?;
         let signing = signer();
-        let kafka_port = env_u16("XFEAT_XF18_XTDB_KAFKA_PORT", 36436);
-        let router = Arc::new(router_config(kafka_port)?);
+        let router = Arc::new(router_config(&router_settings)?);
         let metrics = Arc::new(Metrics::new());
-        let holder_id = required_env("XFEAT_XF18_HOLDER_ID")?;
-        let http_port = env_u16("XFEAT_XF18_HTTP_PORT", 0);
         let leader = Arc::new(LeaderLeaseController::new(
             pools.projector().clone(),
             holder_id,
             Arc::clone(&metrics),
         ));
         let registry = Arc::new(HandlerRegistry::block1_default());
-        let poll_ms = env_u64("XFEAT_XF18_PROJECTOR_POLL_MS", 100);
         let projector = Arc::new(
             Projector::new(
                 Arc::clone(&router),
@@ -1397,11 +1426,10 @@ fn xf18_replica_child() -> TestResult {
                 Arc::clone(&metrics),
             )
             .with_config(ProjectorConfig {
-                poll_interval: Duration::from_millis(poll_ms),
+                poll_interval: Duration::from_millis(projector_poll_ms),
                 ..ProjectorConfig::default()
             }),
         );
-        let reconciler_interval_ms = env_u64("XFEAT_XF18_RECONCILER_INTERVAL_MS", 1_000);
         let reconciler = Arc::new(
             Reconciler::new(
                 Arc::clone(&router),
@@ -1415,21 +1443,12 @@ fn xf18_replica_child() -> TestResult {
                 ..ReconcilerConfig::default()
             }),
         );
-        let worm = S3Client::new(S3Config {
-            endpoint: env_or("XFEAT_XF18_S3_WORM_URL", "http://127.0.0.1:38434"),
-            region: "us-east-1".to_string(),
-            access_key_id: env_or("XFEAT_XF18_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
-            secret_access_key: env_or("XFEAT_XF18_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
-            bucket: "xfeat-audit-worm".to_string(),
-        })?;
+        let worm = worm_s3_client(&worm_settings)?;
         let signing_key = SigningKey::from_bytes(&[0x33_u8; 32]);
         let ring = AuditKeyRing::new("xf18-worm-k1", signing_key);
         let exporter =
             WormAuditExporter::new(worm, Arc::clone(&router), pools.projector().clone(), ring)
-                .with_export_interval(Duration::from_millis(env_u64(
-                    "XFEAT_XF18_WORM_INTERVAL_MS",
-                    200,
-                )));
+                .with_export_interval(Duration::from_millis(worm_interval_ms));
         let runtime = BackgroundRuntime {
             leader,
             projector,
@@ -1447,16 +1466,33 @@ fn xf18_replica_child() -> TestResult {
     })
 }
 
-#[ignore = "requires XTDB/PostgreSQL/SeaweedFS XF-18 stack; run mise run spike:xf18:test"]
 #[tokio::test]
 async fn leader_failover_sigkill_measures_latency_and_recovers_projection() -> TestResult {
-    let owner = connect_owner().await?;
+    let stack = STACK
+        .get_or_try_init(PostgresXtdbKafkaS3Stack::start)
+        .await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
+    let owner = connect_owner_from_config(configuration, 2).await?;
     seed_keyring(&owner).await?;
     seed_cluster(&owner).await?;
-    let pools = connect_pools().await?;
+    let pools = connect_pools_from_config(configuration, 4).await?;
     let signing = signer();
-    let kafka_port = env_u16("XFEAT_XF18_XTDB_KAFKA_PORT", 36436);
-    let router = Arc::new(router_config(kafka_port)?);
+    let router_settings = router_settings_from_stack(&stack);
+    let router = Arc::new(router_config(&router_settings)?);
+    let worm_settings = worm_settings_from_stack(&stack);
+    let child_configuration = ReplicaChildConfig {
+        application_url: configuration.application_url.clone(),
+        projector_url: configuration.projector_url.clone(),
+        administrator_url: configuration.administrator_url.clone(),
+        router: router_settings,
+        worm: worm_settings.clone(),
+        holder_id: String::new(),
+        http_port: 0,
+        projector_poll_ms: 100,
+        reconciler_interval_ms: 1_000,
+        worm_interval_ms: 200,
+    };
 
     let organization_id = Uuid::now_v7();
     sqlx::query("UPDATE organizations SET provisioning_status = 'provisioning' WHERE id <> $1")
@@ -1477,8 +1513,8 @@ async fn leader_failover_sigkill_measures_latency_and_recovers_projection() -> T
     let port_b = free_port()?;
     let holder_a = "xf18-replica-a".to_string();
     let holder_b = "xf18-replica-b".to_string();
-    let mut replica_a = ReplicaChild::spawn(&holder_a, port_a)?;
-    let mut replica_b = ReplicaChild::spawn(&holder_b, port_b)?;
+    let mut replica_a = ReplicaChild::spawn(&child_configuration, &holder_a, port_a)?;
+    let mut replica_b = ReplicaChild::spawn(&child_configuration, &holder_b, port_b)?;
 
     // Wait until exactly one replica owns the lease and serves /readyz=200.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1661,13 +1697,7 @@ async fn leader_failover_sigkill_measures_latency_and_recovers_projection() -> T
     assert_eq!(status, 200);
     assert!(standby_metrics.contains("xfeat_leader_is_leader 1"));
     assert!(standby_metrics.contains("xfeat_projector_erased_skip_total"));
-    let worm_s3 = S3Client::new(S3Config {
-        endpoint: env_or("XFEAT_XF18_S3_WORM_URL", "http://127.0.0.1:38434"),
-        region: "us-east-1".to_string(),
-        access_key_id: env_or("XFEAT_XF18_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
-        secret_access_key: env_or("XFEAT_XF18_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
-        bucket: "xfeat-audit-worm".to_string(),
-    })?;
+    let worm_s3 = worm_s3_client(&worm_settings)?;
     let prefix = format!("organizations/{organization_id}/audit/segments/");
     let worm_ring = AuditKeyRing::new("xf18-worm-k1", SigningKey::from_bytes(&[0x33_u8; 32]));
     let worm_deadline = Instant::now() + Duration::from_secs(15);
