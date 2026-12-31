@@ -18,10 +18,9 @@ All build, test and verification commands go through `mise run ...`; workflows o
 The `integration` matrix contains:
 
 - `spike:xf6:test`
-- `spike:xf16:test`
+- `test:integration -- -p xfeat-pg`
 - `spike:xf17:test`
-- `spike:xf19:test`
-- `spike:xf20:test`
+- `test:integration -- -p xfeat-server`
 - `spike:xf21:test`
 - `spike:xf22:test`
 - `spike:xf23:test`

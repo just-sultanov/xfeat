@@ -8738,6 +8738,7 @@ dependencies = [
  "tokio",
  "uuid",
  "xfeat-core",
+ "xfeat-test-support",
 ]
 
 [[package]]
@@ -8822,6 +8823,7 @@ dependencies = [
  "xfeat-pg",
  "xfeat-proto",
  "xfeat-store",
+ "xfeat-test-support",
  "xfeat-xtdb",
  "zstd",
 ]

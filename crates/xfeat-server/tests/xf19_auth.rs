@@ -3,7 +3,8 @@
 //! brute-force/enumeration protection, JWKS rotation, JIT refusal, single-use
 //! WS tickets and Run-Scoped JWT keys.
 //!
-//! Run with `mise run spike:xf19:test` against the pinned PostgreSQL 19 image.
+//! Run with `mise run test:integration -- -p xfeat-server` against the pinned
+//! PostgreSQL 19 image.
 
 mod common;
 
@@ -23,8 +24,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use common::auth::session_config;
 use common::http::{Reply, auth_headers, cookie_header, http_client, send_get, send_post_json};
-use common::postgres::{connect_owner, connect_pools, connect_superuser, reset_database, signer};
-use common::{PUBLIC_ORIGIN, SESSION_COOKIE, TestResult, required_env, test_error};
+use common::postgres::{
+    connect_owner_from_config, connect_pools_from_config, connect_superuser_from_config,
+    reset_database, signer,
+};
+use common::{PUBLIC_ORIGIN, SESSION_COOKIE, TestResult, test_error};
 use ed25519_dalek::{Signer, SigningKey};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -40,9 +44,12 @@ use xfeat_server::{
     AuthMode, AuthService, AuthServiceConfig, OidcConfig, RateLimitPolicy, RunJwtError,
     RunScopedJwtClaims, RunScopedJwtKeyRing, spawn_auth_server,
 };
+use xfeat_test_support::stacks::{PostgresStack, SharedStack};
 
 const KEY_ID: &str = "xf19-k1";
 const KEY: [u8; 32] = [0x5A; 32];
+
+static STACK: SharedStack<PostgresStack> = SharedStack::new();
 
 fn parse_uuid(value: &str) -> TestResult<Uuid> {
     Uuid::parse_str(value).map_err(|error| test_error(error.to_string()))
@@ -133,19 +140,15 @@ fn session_from_reply(reply: &Reply) -> TestResult<Session> {
     })
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run spike:xf19:test"]
 #[tokio::test]
 async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
-    let owner = connect_owner("XFEAT_XF19_OWNER_URL", 2).await?;
-    let superuser = connect_superuser("XFEAT_XF19_SUPERUSER_URL", 2).await?;
+    let stack = STACK.get_or_try_init(PostgresStack::start).await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
+    let owner = connect_owner_from_config(configuration, 2).await?;
+    let superuser = connect_superuser_from_config(configuration, 2).await?;
     reset_database(&owner, KEY_ID, KEY).await?;
-    let pools = connect_pools(
-        "XFEAT_XF19_APP_URL",
-        "XFEAT_XF19_PROJECTOR_URL",
-        "XFEAT_XF19_ADMIN_URL",
-        8,
-    )
-    .await?;
+    let pools = connect_pools_from_config(configuration, 8).await?;
     let signing = signer(KEY_ID, KEY);
     let service = AuthService::new(local_config(), Arc::clone(&pools), Arc::clone(&signing))
         .map_err(|error| test_error(error.to_string()))?;
@@ -155,7 +158,7 @@ async fn local_auth_bff_csrf_device_tokens_and_ws_tickets() -> TestResult {
         .map_err(|error| test_error(error.to_string()))?;
     let base = format!("http://{}", server.address());
     let client = http_client()?;
-    let app_url = required_env("XFEAT_XF19_APP_URL")?;
+    let app_url = configuration.application_url.clone();
 
     // 1. CLI init-owner writes only a hash and prints the one-time token.
     let cli_output = Command::new(env!("CARGO_BIN_EXE_xfeat-server"))
@@ -1361,18 +1364,14 @@ async fn token_handler(
     }
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run spike:xf19:test"]
 #[tokio::test]
 async fn oidc_bff_jwks_rotation_jit_and_run_scoped_jwt() -> TestResult {
-    let owner = connect_owner("XFEAT_XF19_OWNER_URL", 2).await?;
+    let stack = STACK.get_or_try_init(PostgresStack::start).await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
+    let owner = connect_owner_from_config(configuration, 2).await?;
     reset_database(&owner, KEY_ID, KEY).await?;
-    let pools = connect_pools(
-        "XFEAT_XF19_APP_URL",
-        "XFEAT_XF19_PROJECTOR_URL",
-        "XFEAT_XF19_ADMIN_URL",
-        8,
-    )
-    .await?;
+    let pools = connect_pools_from_config(configuration, 8).await?;
     let signing = signer(KEY_ID, KEY);
 
     let key1 = MockKey {
