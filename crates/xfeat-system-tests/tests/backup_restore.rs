@@ -1,10 +1,16 @@
-use std::error::Error;
-use std::process::Command;
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use std::error::Error;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration as StdDuration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use ed25519_dalek::SigningKey;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -28,49 +34,284 @@ fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
 }
 
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_string())
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BackupRestoreConfig {
+    token: String,
+    network: String,
+    fixture_path: String,
+    s3_region: String,
+    pg_port: u16,
+    pg_password: String,
+    xtdb_port: u16,
+    xtdb_health_port: u16,
+    xtdb_health_url: String,
+    kafka_port: u16,
+    s3_data_url: String,
+    s3_data_s3_port: u16,
+    s3_data_filer_port: u16,
+    s3_data_master_port: u16,
+    s3_data_access_key: String,
+    s3_data_secret_key: String,
+    s3_worm_url: String,
+    s3_worm_s3_port: u16,
+    s3_worm_filer_port: u16,
+    s3_worm_master_port: u16,
+    s3_worm_access_key: String,
+    s3_worm_secret_key: String,
+    s3_data_container: String,
+    s3_worm_container: String,
+    kafka_container: String,
+    pg_container: String,
+    xtdb_container: String,
+    s3_data_volume: String,
+    s3_worm_volume: String,
+    kafka_volume: String,
+    pg_volume: String,
+    pg_restore_volume: String,
+    pg_archive_volume: String,
+    backup_volume: String,
+    postgres_image: String,
+    xtdb_image: String,
+    seaweedfs_image: String,
+    kafka_image: String,
 }
 
-fn env_u16(name: &str, default: u16) -> u16 {
-    env_or(name, &default.to_string())
-        .parse()
-        .unwrap_or(default)
+fn work_root() -> Result<PathBuf, TestError> {
+    std::env::current_dir().map_err(|error| {
+        test_error(format!(
+            "failed to resolve the backup-restore system test work directory: {error}"
+        ))
+    })
+}
+
+fn validate_config(backup_config: &BackupRestoreConfig) -> Result<(), TestError> {
+    let string_fields = [
+        ("token", &backup_config.token),
+        ("network", &backup_config.network),
+        ("fixture_path", &backup_config.fixture_path),
+        ("s3_region", &backup_config.s3_region),
+        ("pg_password", &backup_config.pg_password),
+        ("xtdb_health_url", &backup_config.xtdb_health_url),
+        ("s3_data_url", &backup_config.s3_data_url),
+        ("s3_data_access_key", &backup_config.s3_data_access_key),
+        ("s3_data_secret_key", &backup_config.s3_data_secret_key),
+        ("s3_worm_url", &backup_config.s3_worm_url),
+        ("s3_worm_access_key", &backup_config.s3_worm_access_key),
+        ("s3_worm_secret_key", &backup_config.s3_worm_secret_key),
+        ("s3_data_container", &backup_config.s3_data_container),
+        ("s3_worm_container", &backup_config.s3_worm_container),
+        ("kafka_container", &backup_config.kafka_container),
+        ("pg_container", &backup_config.pg_container),
+        ("xtdb_container", &backup_config.xtdb_container),
+        ("s3_data_volume", &backup_config.s3_data_volume),
+        ("s3_worm_volume", &backup_config.s3_worm_volume),
+        ("kafka_volume", &backup_config.kafka_volume),
+        ("pg_volume", &backup_config.pg_volume),
+        ("pg_restore_volume", &backup_config.pg_restore_volume),
+        ("pg_archive_volume", &backup_config.pg_archive_volume),
+        ("backup_volume", &backup_config.backup_volume),
+        ("postgres_image", &backup_config.postgres_image),
+        ("xtdb_image", &backup_config.xtdb_image),
+        ("seaweedfs_image", &backup_config.seaweedfs_image),
+        ("kafka_image", &backup_config.kafka_image),
+    ];
+    for (name, value) in string_fields {
+        if value.trim().is_empty() {
+            return Err(test_error(format!(
+                "backup-restore config field {name} must not be empty"
+            )));
+        }
+    }
+    let port_fields = [
+        ("pg_port", backup_config.pg_port),
+        ("xtdb_port", backup_config.xtdb_port),
+        ("xtdb_health_port", backup_config.xtdb_health_port),
+        ("kafka_port", backup_config.kafka_port),
+        ("s3_data_s3_port", backup_config.s3_data_s3_port),
+        ("s3_data_filer_port", backup_config.s3_data_filer_port),
+        ("s3_data_master_port", backup_config.s3_data_master_port),
+        ("s3_worm_s3_port", backup_config.s3_worm_s3_port),
+        ("s3_worm_filer_port", backup_config.s3_worm_filer_port),
+        ("s3_worm_master_port", backup_config.s3_worm_master_port),
+    ];
+    for (name, port) in port_fields {
+        if port == 0 {
+            return Err(test_error(format!(
+                "backup-restore config field {name} must be non-zero"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn load_config() -> Result<BackupRestoreConfig, TestError> {
+    let config_path = work_root()?.join("config.json");
+    let contents = fs::read_to_string(&config_path).map_err(|error| {
+        test_error(format!(
+            "failed to read {}: {error}; run mise run test:system:backup-restore",
+            config_path.display()
+        ))
+    })?;
+    let backup_config: BackupRestoreConfig = serde_json::from_str(&contents).map_err(|error| {
+        test_error(format!(
+            "invalid {}: {error}; run mise run test:system:backup-restore",
+            config_path.display()
+        ))
+    })?;
+    validate_config(&backup_config)?;
+    Ok(backup_config)
+}
+
+fn write_secret_file(path: &Path, contents: &str) -> Result<(), TestError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|error| test_error(format!("failed to open {}: {error}", path.display())))?;
+    file.write_all(contents.as_bytes())
+        .map_err(|error| test_error(format!("failed to write {}: {error}", path.display())))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
+        test_error(format!(
+            "failed to set permissions on {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn update_config(update: impl FnOnce(&mut BackupRestoreConfig)) -> Result<(), TestError> {
+    let mut backup_config = load_config()?;
+    update(&mut backup_config);
+    let contents = serde_json::to_string_pretty(&backup_config).map_err(|error| {
+        test_error(format!(
+            "failed to serialize backup-restore config: {error}"
+        ))
+    })?;
+    let config_path = work_root()?.join("config.json");
+    write_secret_file(&config_path, &format!("{contents}\n"))
+}
+
+fn write_env_file(name: &str, entries: &[(&str, &str)]) -> Result<PathBuf, TestError> {
+    let path = work_root()?.join(name);
+    let mut contents = String::new();
+    for (key, value) in entries {
+        contents.push_str(key);
+        contents.push('=');
+        contents.push_str(value);
+        contents.push('\n');
+    }
+    write_secret_file(&path, &contents)?;
+    Ok(path)
+}
+
+fn resolve_host_port(container: &str, container_port: u16) -> Result<u16, TestError> {
+    let port_spec = format!("{container_port}/tcp");
+    let output = Command::new("docker")
+        .args(["port", container, &port_spec])
+        .output()?;
+    if !output.status.success() {
+        return Err(test_error(format!(
+            "docker port {container} {port_spec} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mapping = stdout.lines().next().map(str::trim).unwrap_or_default();
+    let Some((_, port_text)) = mapping.rsplit_once(':') else {
+        return Err(test_error(format!(
+            "failed to resolve host port for {container}:{container_port} from '{mapping}'"
+        )));
+    };
+    if port_text.is_empty()
+        || !port_text
+            .chars()
+            .all(|character| character.is_ascii_digit())
+    {
+        return Err(test_error(format!(
+            "failed to resolve host port for {container}:{container_port} from '{mapping}'"
+        )));
+    }
+    let port = port_text.parse::<u16>().map_err(|error| {
+        test_error(format!(
+            "invalid host port for {container}:{container_port} from '{mapping}': {error}"
+        ))
+    })?;
+    if port == 0 {
+        return Err(test_error(format!(
+            "invalid host port for {container}:{container_port} from '{mapping}'"
+        )));
+    }
+    Ok(port)
+}
+
+fn refresh_xtdb_endpoints(container: &str) -> Result<(), TestError> {
+    let xtdb_port = resolve_host_port(container, 5432)?;
+    let xtdb_health_port = resolve_host_port(container, 8080)?;
+    update_config(|backup_config| {
+        backup_config.xtdb_port = xtdb_port;
+        backup_config.xtdb_health_port = xtdb_health_port;
+        backup_config.xtdb_health_url = format!("http://127.0.0.1:{xtdb_health_port}");
+    })
+}
+
+fn refresh_pg_port(container: &str) -> Result<(), TestError> {
+    let pg_port = resolve_host_port(container, 5432)?;
+    update_config(|backup_config| backup_config.pg_port = pg_port)
 }
 
 fn s3_client(
-    endpoint_env: &str,
-    default_endpoint: &str,
+    endpoint: &str,
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
     bucket: &str,
 ) -> Result<S3Client, TestError> {
     let config = S3Config {
-        endpoint: env_or(endpoint_env, default_endpoint),
-        region: "us-east-1".to_string(),
-        access_key_id: env_or("XFEAT_STORE_SPIKE_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
-        secret_access_key: env_or("XFEAT_STORE_SPIKE_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
+        endpoint: endpoint.to_string(),
+        region: region.to_string(),
+        access_key_id: access_key_id.to_string(),
+        secret_access_key: secret_access_key.to_string(),
         bucket: bucket.to_string(),
     };
     Ok(S3Client::new(config)?)
 }
 
 fn worm_s3() -> Result<S3Client, TestError> {
+    let backup_config = load_config()?;
     s3_client(
-        "XFEAT_STORE_SPIKE_S3_WORM_URL",
-        "http://127.0.0.1:28333",
+        &backup_config.s3_worm_url,
+        &backup_config.s3_region,
+        &backup_config.s3_worm_access_key,
+        &backup_config.s3_worm_secret_key,
         WORM_BUCKET,
     )
 }
 
 fn data_s3(bucket: &str) -> Result<S3Client, TestError> {
+    let backup_config = load_config()?;
     s3_client(
-        "XFEAT_STORE_SPIKE_S3_DATA_URL",
-        "http://127.0.0.1:18333",
+        &backup_config.s3_data_url,
+        &backup_config.s3_region,
+        &backup_config.s3_data_access_key,
+        &backup_config.s3_data_secret_key,
         bucket,
     )
 }
 
 fn docker(args: &[&str]) -> Result<String, TestError> {
-    let output = Command::new("docker").args(args).output()?;
+    docker_with_env(args, &[])
+}
+
+fn docker_with_env(args: &[&str], environment: &[(&str, &str)]) -> Result<String, TestError> {
+    let mut command = Command::new("docker");
+    command.args(args);
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    let output = command.output()?;
     if !output.status.success() {
         return Err(test_error(format!(
             "docker {} failed: {}\n{}",
@@ -86,33 +327,16 @@ fn sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
-fn pg_port() -> u16 {
-    env_u16("XFEAT_STORE_SPIKE_PG_PORT", 15432)
-}
-
-fn xtdb_port() -> u16 {
-    env_u16("XFEAT_STORE_SPIKE_XTDB_PORT", 15436)
-}
-
-fn xtdb_health_url() -> String {
-    env_or(
-        "XFEAT_STORE_SPIKE_XTDB_HEALTH_URL",
-        "http://127.0.0.1:18081",
-    )
-}
-
 async fn pg_connect() -> Result<Client, TestError> {
+    let backup_config = load_config()?;
     let mut config = tokio_postgres::Config::new();
     config
         .host("127.0.0.1")
-        .port(pg_port())
+        .port(backup_config.pg_port)
         .user("xfeat")
-        .password(env_or(
-            "XFEAT_STORE_SPIKE_PG_PASSWORD",
-            "xfeat-dev-local-postgres",
-        ))
+        .password(backup_config.pg_password)
         .dbname("xfeat")
-        .application_name("xfeat-store-xf9-spike");
+        .application_name("xfeat-system-backup-restore");
     let (client, connection) = config.connect(NoTls).await?;
     tokio::spawn(async move {
         let _ = connection.await;
@@ -121,13 +345,14 @@ async fn pg_connect() -> Result<Client, TestError> {
 }
 
 async fn xtdb_connect(database: &str) -> Result<Client, TestError> {
+    let backup_config = load_config()?;
     let mut config = tokio_postgres::Config::new();
     config
         .host("127.0.0.1")
-        .port(xtdb_port())
+        .port(backup_config.xtdb_port)
         .user("xtdb")
         .dbname(database)
-        .application_name("xfeat-store-xf9-spike");
+        .application_name("xfeat-system-backup-restore");
     let (client, connection) = config.connect(NoTls).await?;
     tokio::spawn(async move {
         let _ = connection.await;
@@ -161,7 +386,8 @@ async fn http_get_path(base_url: &str, path: &str) -> Result<(u16, String), Test
 }
 
 async fn fetch_xtdb_metrics() -> Result<String, TestError> {
-    let (status, body) = http_get_path(&xtdb_health_url(), "/metrics").await?;
+    let backup_config = load_config()?;
+    let (status, body) = http_get_path(&backup_config.xtdb_health_url, "/metrics").await?;
     if status != 200 {
         return Err(test_error(format!("XTDB metrics returned HTTP {status}")));
     }
@@ -414,95 +640,54 @@ async fn delete_s3_prefix(s3: &S3Client, prefix: &str) -> Result<usize, TestErro
     Ok(deleted)
 }
 
-fn utility_image() -> String {
-    env_or(
-        "XFEAT_STORE_SPIKE_PG_IMAGE",
-        "pgvector/pgvector:1.0.0-pg19@sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837",
-    )
+fn utility_image() -> Result<String, TestError> {
+    Ok(load_config()?.postgres_image)
 }
 
-fn repository_root() -> String {
-    env_or(
-        "XFEAT_STORE_SPIKE_REPOSITORY_ROOT",
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../.."),
-    )
+fn backup_volume() -> Result<String, TestError> {
+    Ok(load_config()?.backup_volume)
 }
 
-fn backup_volume() -> String {
-    env_or("XFEAT_STORE_SPIKE_BACKUP_VOLUME", "xfeat-xf9-backup")
+fn s3_data_container_name() -> Result<String, TestError> {
+    Ok(load_config()?.s3_data_container)
 }
 
-fn network_name() -> String {
-    env_or("XFEAT_STORE_SPIKE_NETWORK", "xfeat-xf9-net")
+fn s3_data_volume_name() -> Result<String, TestError> {
+    Ok(load_config()?.s3_data_volume)
 }
 
-fn s3_data_container_name() -> String {
-    env_or("XFEAT_STORE_SPIKE_S3_DATA_CONTAINER", "xfeat-xf9-s3-data")
+fn kafka_container_name() -> Result<String, TestError> {
+    Ok(load_config()?.kafka_container)
 }
 
-fn s3_data_volume_name() -> String {
-    env_or("XFEAT_STORE_SPIKE_S3_DATA_VOLUME", "xfeat-xf9-s3-data")
+fn kafka_volume_name() -> Result<String, TestError> {
+    Ok(load_config()?.kafka_volume)
 }
 
-fn kafka_container_name() -> String {
-    env_or("XFEAT_STORE_SPIKE_KAFKA_CONTAINER", "xfeat-xf9-kafka")
+fn pg_container_name() -> Result<String, TestError> {
+    Ok(load_config()?.pg_container)
 }
 
-fn kafka_volume_name() -> String {
-    env_or("XFEAT_STORE_SPIKE_KAFKA_VOLUME", "xfeat-xf9-kafka-data")
-}
-
-fn pg_container_name() -> String {
-    env_or("XFEAT_STORE_SPIKE_PG_CONTAINER", "xfeat-xf9-pg")
-}
-
-fn pg_restore_volume_name() -> String {
-    env_or(
-        "XFEAT_STORE_SPIKE_PG_RESTORE_VOLUME",
-        "xfeat-xf9-pg-restore-data",
-    )
-}
-
-fn xtdb_container_name() -> String {
-    env_or("XFEAT_STORE_SPIKE_XTDB_CONTAINER", "xfeat-xf9-xtdb")
-}
-
-fn xtdb_image() -> String {
-    env_or(
-        "XFEAT_STORE_SPIKE_XTDB_IMAGE",
-        "ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c",
-    )
-}
-
-fn seaweed_image() -> String {
-    env_or(
-        "XFEAT_STORE_SPIKE_SEAWEED_IMAGE",
-        "chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef",
-    )
-}
-
-fn kafka_image() -> String {
-    env_or(
-        "XFEAT_STORE_SPIKE_KAFKA_IMAGE",
-        "apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f",
-    )
-}
-
-fn pg_image() -> String {
-    utility_image()
+fn xtdb_container_name() -> Result<String, TestError> {
+    Ok(load_config()?.xtdb_container)
 }
 
 fn snapshot_volume(volume: &str, archive_name: &str) -> Result<(), TestError> {
-    let backup = backup_volume();
-    let image = utility_image();
+    let backup_config = load_config()?;
+    let backup = backup_volume()?;
+    let image = utility_image()?;
     docker(&[
         "run",
         "--rm",
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", backup_config.token),
         "-v",
         &format!("{volume}:/from:ro"),
         "-v",
         &format!("{backup}:/to"),
-        &image,
+        image.as_str(),
         "bash",
         "-c",
         &format!("tar -C /from -cpzf /to/{archive_name} ."),
@@ -511,18 +696,31 @@ fn snapshot_volume(volume: &str, archive_name: &str) -> Result<(), TestError> {
 }
 
 fn restore_volume(volume: &str, archive_name: &str) -> Result<(), TestError> {
+    let backup_config = load_config()?;
     let _ = docker(&["volume", "rm", "-f", volume]);
-    docker(&["volume", "create", volume])?;
-    let backup = backup_volume();
-    let image = utility_image();
+    docker(&[
+        "volume",
+        "create",
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", backup_config.token),
+        volume,
+    ])?;
+    let backup = backup_volume()?;
+    let image = utility_image()?;
     docker(&[
         "run",
         "--rm",
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", backup_config.token),
         "-v",
         &format!("{volume}:/to"),
         "-v",
         &format!("{backup}:/from:ro"),
-        &image,
+        image.as_str(),
         "bash",
         "-c",
         &format!("tar -C /to -xpzf /from/{archive_name} ."),
@@ -564,22 +762,20 @@ fn wait_http_status(
     }
 }
 
-fn xtdb_container_logs() -> String {
-    Command::new("docker")
-        .args(["logs", &xtdb_container_name()])
-        .output()
-        .map(|output| {
-            format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            )
-        })
-        .unwrap_or_default()
+fn xtdb_container_logs() -> Result<String, TestError> {
+    let backup_config = load_config()?;
+    let output = Command::new("docker")
+        .args(["logs", &backup_config.xtdb_container])
+        .output()?;
+    Ok(format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ))
 }
 
-fn xtdb_node_started_count() -> usize {
-    xtdb_container_logs().matches("Node started").count()
+fn xtdb_node_started_count() -> Result<usize, TestError> {
+    Ok(xtdb_container_logs()?.matches("Node started").count())
 }
 
 async fn xtdb_pgwire_probe() -> bool {
@@ -605,11 +801,11 @@ async fn wait_xtdb_health(
 ) -> Result<(), TestError> {
     let deadline = Instant::now() + StdDuration::from_secs(timeout_secs);
     loop {
-        if xtdb_node_started_count() > prior_node_started && xtdb_pgwire_probe().await {
+        if xtdb_node_started_count()? > prior_node_started && xtdb_pgwire_probe().await {
             return Ok(());
         }
         if Instant::now() > deadline {
-            let logs = xtdb_container_logs();
+            let logs = xtdb_container_logs()?;
             return Err(test_error(format!(
                 "XTDB {phase} within {timeout_secs}s (waiting for a new 'Node started' log line and a pgwire SELECT 1 probe):\n{logs}"
             )));
@@ -619,13 +815,14 @@ async fn wait_xtdb_health(
 }
 
 fn wait_kafka_ready() -> Result<(), TestError> {
-    let container = kafka_container_name();
+    let backup_config = load_config()?;
+    let container = backup_config.kafka_container.as_str();
     let deadline = Instant::now() + StdDuration::from_secs(90);
     loop {
         if let Ok(output) = Command::new("docker")
             .args([
                 "exec",
-                &container,
+                container,
                 "/opt/kafka/bin/kafka-broker-api-versions.sh",
                 "--bootstrap-server",
                 "127.0.0.1:9092",
@@ -656,8 +853,9 @@ async fn wait_pg_promoted() -> Result<(), TestError> {
             }
         }
         if Instant::now() > deadline {
+            let backup_config = load_config()?;
             let logs = Command::new("docker")
-                .args(["logs", "--tail", "120", &pg_container_name()])
+                .args(["logs", "--tail", "120", &backup_config.pg_container])
                 .output()
                 .map(|output| {
                     format!(
@@ -676,35 +874,41 @@ async fn wait_pg_promoted() -> Result<(), TestError> {
 }
 
 fn start_s3_data_container() -> Result<(), TestError> {
-    let container = s3_data_container_name();
-    let volume = s3_data_volume_name();
-    let network = network_name();
-    let access_key = env_or("XFEAT_STORE_SPIKE_S3_ACCESS_KEY", "xfeat-dev-s3-access-key");
-    let secret_key = env_or("XFEAT_STORE_SPIKE_S3_SECRET_KEY", "xfeat-dev-s3-secret-key");
-    docker(&[
+    let backup_config = load_config()?;
+    let container = backup_config.s3_data_container.as_str();
+    let env_file = write_env_file(
+        "s3-data-recreate.env",
+        &[
+            ("AWS_ACCESS_KEY_ID", &backup_config.s3_data_access_key),
+            ("AWS_SECRET_ACCESS_KEY", &backup_config.s3_data_secret_key),
+            ("S3_REGION", &backup_config.s3_region),
+        ],
+    )?;
+    let env_file_path = env_file.to_string_lossy().into_owned();
+    let run_result = docker(&[
         "run",
         "-d",
         "--name",
-        &container,
+        container,
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", backup_config.token),
         "--network",
-        &network,
+        backup_config.network.as_str(),
         "--network-alias",
         "seaweedfs",
         "-p",
-        "127.0.0.1:18333:8333",
+        "127.0.0.1::8333",
         "-p",
-        "127.0.0.1:18888:8888",
+        "127.0.0.1::8888",
         "-p",
-        "127.0.0.1:19333:9333",
+        "127.0.0.1::9333",
         "-v",
-        &format!("{volume}:/data"),
-        "-e",
-        &format!("AWS_ACCESS_KEY_ID={access_key}"),
-        "-e",
-        &format!("AWS_SECRET_ACCESS_KEY={secret_key}"),
-        "-e",
-        "S3_REGION=us-east-1",
-        &seaweed_image(),
+        &format!("{}:/data", backup_config.s3_data_volume),
+        "--env-file",
+        env_file_path.as_str(),
+        backup_config.seaweedfs_image.as_str(),
         "server",
         "-ip=seaweedfs",
         "-ip.bind=0.0.0.0",
@@ -716,29 +920,48 @@ fn start_s3_data_container() -> Result<(), TestError> {
         "-s3",
         "-s3.port=8333",
         "-s3.ip.bind=0.0.0.0",
-    ])?;
-    wait_http_status("http://127.0.0.1:18888", "/", 200, 90)?;
-    wait_http_status("http://127.0.0.1:18333", "/", 403, 90)?;
+    ]);
+    let _ = fs::remove_file(&env_file);
+    run_result?;
+    let s3_data_master_port = resolve_host_port(container, 9333)?;
+    let s3_data_filer_port = resolve_host_port(container, 8888)?;
+    let s3_data_s3_port = resolve_host_port(container, 8333)?;
+    update_config(|stored| {
+        stored.s3_data_master_port = s3_data_master_port;
+        stored.s3_data_filer_port = s3_data_filer_port;
+        stored.s3_data_s3_port = s3_data_s3_port;
+        stored.s3_data_url = format!("http://127.0.0.1:{s3_data_s3_port}");
+    })?;
+    wait_http_status(
+        &format!("http://127.0.0.1:{s3_data_filer_port}"),
+        "/",
+        200,
+        90,
+    )?;
+    wait_http_status(&format!("http://127.0.0.1:{s3_data_s3_port}"), "/", 403, 90)?;
     Ok(())
 }
 
 fn start_kafka_container() -> Result<(), TestError> {
-    let container = kafka_container_name();
-    let volume = kafka_volume_name();
-    let network = network_name();
+    let backup_config = load_config()?;
+    let container = backup_config.kafka_container.as_str();
     docker(&[
         "run",
         "-d",
         "--name",
-        &container,
+        container,
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", backup_config.token),
         "--network",
-        &network,
+        backup_config.network.as_str(),
         "--network-alias",
         "kafka",
         "-p",
-        "127.0.0.1:19092:9092",
+        "127.0.0.1::9092",
         "-v",
-        &format!("{volume}:/var/lib/kafka/data"),
+        &format!("{}:/var/lib/kafka/data", backup_config.kafka_volume),
         "-e",
         "KAFKA_NODE_ID=1",
         "-e",
@@ -765,36 +988,47 @@ fn start_kafka_container() -> Result<(), TestError> {
         "KAFKA_NUM_PARTITIONS=1",
         "-e",
         "KAFKA_LOG_DIRS=/var/lib/kafka/data",
-        &kafka_image(),
+        backup_config.kafka_image.as_str(),
     ])?;
+    let kafka_port = resolve_host_port(container, 9092)?;
+    update_config(|stored| stored.kafka_port = kafka_port)?;
     wait_kafka_ready()?;
     Ok(())
 }
 
 fn start_xtdb_container() -> Result<(), TestError> {
-    let container = xtdb_container_name();
-    let network = network_name();
-    let fixture = format!(
-        "{}/crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml",
-        repository_root()
-    );
-    let access_key = env_or("XFEAT_STORE_SPIKE_S3_ACCESS_KEY", "xfeat-dev-s3-access-key");
-    let secret_key = env_or("XFEAT_STORE_SPIKE_S3_SECRET_KEY", "xfeat-dev-s3-secret-key");
-    docker(&[
+    let backup_config = load_config()?;
+    let container = backup_config.xtdb_container.as_str();
+    let fixture_mount = format!("{}:/config/config.yaml:ro", backup_config.fixture_path);
+    let env_file = write_env_file(
+        "xtdb-recreate.env",
+        &[
+            ("AWS_ACCESS_KEY_ID", &backup_config.s3_data_access_key),
+            ("AWS_SECRET_ACCESS_KEY", &backup_config.s3_data_secret_key),
+        ],
+    )?;
+    let env_file_path = env_file.to_string_lossy().into_owned();
+    let run_result = docker(&[
         "run",
         "-d",
         "--name",
-        &container,
+        container,
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", backup_config.token),
         "--network",
-        &network,
+        backup_config.network.as_str(),
         "--network-alias",
         "xtdb",
         "-p",
-        "127.0.0.1:15436:5432",
+        "127.0.0.1::5432",
         "-p",
-        "127.0.0.1:18081:8080",
+        "127.0.0.1::8080",
         "-v",
-        &format!("{fixture}:/config/config.yaml:ro"),
+        fixture_mount.as_str(),
+        "--env-file",
+        env_file_path.as_str(),
         "-e",
         "KAFKA_BOOTSTRAP_SERVERS=kafka:9092",
         "-e",
@@ -807,14 +1041,13 @@ fn start_xtdb_container() -> Result<(), TestError> {
         "XTDB_S3_ENDPOINT=http://seaweedfs:8333",
         "-e",
         "AWS_REGION=us-east-1",
-        "-e",
-        &format!("AWS_ACCESS_KEY_ID={access_key}"),
-        "-e",
-        &format!("AWS_SECRET_ACCESS_KEY={secret_key}"),
-        &xtdb_image(),
+        backup_config.xtdb_image.as_str(),
         "-f",
         "/config/config.yaml",
-    ])?;
+    ]);
+    let _ = fs::remove_file(&env_file);
+    run_result?;
+    refresh_xtdb_endpoints(container)?;
     Ok(())
 }
 
@@ -849,7 +1082,6 @@ async fn wait_compaction_confirmation(
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn worm_object_lock_and_signed_segments() -> TestResult {
     let s3 = worm_s3()?;
     let lock = s3.get_bucket_object_lock(WORM_BUCKET).await?;
@@ -1088,7 +1320,6 @@ async fn worm_object_lock_and_signed_segments() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn organization_purge_and_async_detach() -> TestResult {
     let mut pg = pg_connect().await?;
     seed_tenant_keyring(&pg).await?;
@@ -1498,7 +1729,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
             "organization B XTDB object-store prefix is unexpectedly empty",
         ));
     }
-    let kafka_container = env_or("XFEAT_STORE_SPIKE_KAFKA_CONTAINER", "xfeat-xf9-kafka");
+    let kafka_container = load_config()?.kafka_container;
     for suffix in ["", "-replica"] {
         let topic = format!("xtdb-organization-{organization_a}{suffix}");
         docker(&[
@@ -1537,10 +1768,11 @@ async fn organization_purge_and_async_detach() -> TestResult {
             "organization B Kafka log topic was affected by purge",
         ));
     }
-    let xtdb_container = xtdb_container_name();
+    let backup_config = load_config()?;
+    let xtdb_container = backup_config.xtdb_container.as_str();
     let cache_before = docker(&[
         "exec",
-        &xtdb_container,
+        xtdb_container,
         "sh",
         "-c",
         &format!(
@@ -1555,8 +1787,8 @@ async fn organization_purge_and_async_detach() -> TestResult {
     // node, wipe the shared cache through the node's /var/lib/xtdb volume,
     // then start the node again; the neighboring tenant then rehydrates from
     // its own Kafka/S3 state.
-    docker(&["stop", &xtdb_container])?;
-    let running = docker(&["inspect", "--format", "{{.State.Running}}", &xtdb_container])?;
+    docker(&["stop", xtdb_container])?;
+    let running = docker(&["inspect", "--format", "{{.State.Running}}", xtdb_container])?;
     if running.trim() != "false" {
         return Err(test_error(
             "XTDB node is still running; refusing to wipe the shared disk cache",
@@ -1565,16 +1797,21 @@ async fn organization_purge_and_async_detach() -> TestResult {
     docker(&[
         "run",
         "--rm",
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", backup_config.token),
         "--volumes-from",
-        &xtdb_container,
+        xtdb_container,
         "--entrypoint",
         "sh",
-        &xtdb_image(),
+        backup_config.xtdb_image.as_str(),
         "-c",
         "rm -rf /var/lib/xtdb/buffers/* 2>/dev/null || true",
     ])?;
-    let node_started_baseline = xtdb_node_started_count();
-    docker(&["start", &xtdb_container])?;
+    let node_started_baseline = xtdb_node_started_count()?;
+    docker(&["start", xtdb_container])?;
+    refresh_xtdb_endpoints(xtdb_container)?;
     wait_xtdb_health(
         "did not become ready after cache-purge restart",
         node_started_baseline,
@@ -1583,7 +1820,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     .await?;
     let cache_after = docker(&[
         "exec",
-        &xtdb_container,
+        xtdb_container,
         "sh",
         "-c",
         &format!(
@@ -1622,7 +1859,7 @@ async fn organization_purge_and_async_detach() -> TestResult {
     }
     let cache_after_rehydrate = docker(&[
         "exec",
-        &xtdb_container,
+        xtdb_container,
         "sh",
         "-c",
         &format!(
@@ -1770,7 +2007,6 @@ async fn organization_purge_and_async_detach() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-9 spike stack started by mise run spike:xf9:test"]
 async fn backup_restore_erasure_ledger_replay() -> TestResult {
     let mut pg = pg_connect().await?;
     seed_tenant_keyring(&pg).await?;
@@ -1909,27 +2145,31 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     }
     // Coordinated backup at T_restore: PG base backup + archived WAL, and cold
     // snapshots of the Kafka log volume and data SeaweedFS volume.
-    let pg_container = pg_container_name();
-    let pg_password = env_or("XFEAT_STORE_SPIKE_PG_PASSWORD", "xfeat-dev-local-postgres");
+    let backup_config = load_config()?;
+    let pg_container = backup_config.pg_container.clone();
+    let pg_password = backup_config.pg_password.clone();
     docker(&["exec", &pg_container, "rm", "-rf", "/backup/pg-base"])?;
-    docker(&[
-        "exec",
-        "-e",
-        &format!("PGPASSWORD={pg_password}"),
-        &pg_container,
-        "pg_basebackup",
-        "-h",
-        "127.0.0.1",
-        "-U",
-        "xfeat",
-        "-D",
-        "/backup/pg-base",
-        "-X",
-        "stream",
-        "-c",
-        "fast",
-        "-Fp",
-    ])?;
+    docker_with_env(
+        &[
+            "exec",
+            "-e",
+            "PGPASSWORD",
+            &pg_container,
+            "pg_basebackup",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "xfeat",
+            "-D",
+            "/backup/pg-base",
+            "-X",
+            "stream",
+            "-c",
+            "fast",
+            "-Fp",
+        ],
+        &[("PGPASSWORD", &pg_password)],
+    )?;
     pg.batch_execute(
         "CREATE TABLE restore_probe (id INT PRIMARY KEY, note TEXT); \
          INSERT INTO restore_probe VALUES (1, 'backup-point');",
@@ -1975,16 +2215,26 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         "rm -rf /backup/pg-archive && cp -a /archive /backup/pg-archive",
     ])?;
 
-    let xtdb_container = xtdb_container_name();
-    let kafka_container = kafka_container_name();
-    let s3_container = s3_data_container_name();
+    let xtdb_container = xtdb_container_name()?;
+    let kafka_container = kafka_container_name()?;
+    let s3_container = s3_data_container_name()?;
+    let kafka_volume = kafka_volume_name()?;
+    let s3_data_volume = s3_data_volume_name()?;
     drop(xtdb_organization);
     drop(admin);
     docker(&["stop", &xtdb_container, &kafka_container, &s3_container])?;
-    snapshot_volume(&kafka_volume_name(), "kafka-data.tar.gz")?;
-    snapshot_volume(&s3_data_volume_name(), "s3-data.tar.gz")?;
-    docker(&["rm", "-f", &xtdb_container, &kafka_container, &s3_container])?;
+    snapshot_volume(&kafka_volume, "kafka-data.tar.gz")?;
+    snapshot_volume(&s3_data_volume, "s3-data.tar.gz")?;
+    docker(&[
+        "rm",
+        "-f",
+        "-v",
+        &xtdb_container,
+        &kafka_container,
+        &s3_container,
+    ])?;
     start_s3_data_container()?;
+    let blobs = data_s3("xfeat-blobs")?;
     start_kafka_container()?;
     start_xtdb_container()?;
     wait_xtdb_health("did not become ready after backup restore restart", 0, 90).await?;
@@ -2252,20 +2502,31 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     drop(xtdb_organization);
     drop(admin);
     drop(pg);
-    let pg_container = pg_container_name();
+    let pg_container = pg_container_name()?;
     docker(&[
         "rm",
         "-f",
+        "-v",
         &xtdb_container,
         &kafka_container,
         &s3_container,
         &pg_container,
     ])?;
-    restore_volume(&kafka_volume_name(), "kafka-data.tar.gz")?;
-    restore_volume(&s3_data_volume_name(), "s3-data.tar.gz")?;
-    let restore_volume_name = pg_restore_volume_name();
-    let _ = docker(&["volume", "rm", "-f", &restore_volume_name]);
-    docker(&["volume", "create", &restore_volume_name])?;
+    restore_volume(&kafka_volume_name()?, "kafka-data.tar.gz")?;
+    restore_volume(&s3_data_volume_name()?, "s3-data.tar.gz")?;
+    let restore_config = load_config()?;
+    let postgres_image = utility_image()?;
+    let restore_volume_name = restore_config.pg_restore_volume.as_str();
+    let _ = docker(&["volume", "rm", "-f", restore_volume_name]);
+    docker(&[
+        "volume",
+        "create",
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", restore_config.token),
+        restore_volume_name,
+    ])?;
     let target_time = restore_target
         .format("%Y-%m-%d %H:%M:%S%.6f+00")
         .to_string();
@@ -2280,39 +2541,52 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
     docker(&[
         "run",
         "--rm",
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", restore_config.token),
         "-e",
         &format!("RESTORE_TARGET_TIME={target_time}"),
         "-v",
         &format!("{restore_volume_name}:/target"),
         "-v",
-        &format!("{}:/backup:ro", backup_volume()),
-        &utility_image(),
+        &format!("{}:/backup:ro", restore_config.backup_volume),
+        postgres_image.as_str(),
         "bash",
         "-c",
         restore_script,
     ])?;
-    docker(&[
+    let pg_env_file = write_env_file(
+        "pg-restore.env",
+        &[("POSTGRES_PASSWORD", restore_config.pg_password.as_str())],
+    )?;
+    let pg_env_path = pg_env_file.to_string_lossy().into_owned();
+    let pg_run_result = docker(&[
         "run",
         "-d",
         "--name",
         &pg_container,
+        "--label",
+        "xfeat.system.suite=backup-restore",
+        "--label",
+        &format!("xfeat.system.token={}", restore_config.token),
         "--network",
-        &network_name(),
+        restore_config.network.as_str(),
         "--network-alias",
         "postgres",
         "-p",
-        "127.0.0.1:15432:5432",
+        "127.0.0.1::5432",
         "-v",
         &format!("{restore_volume_name}:/var/lib/postgresql"),
         "-v",
-        &format!("{}:/backup:ro", backup_volume()),
+        &format!("{}:/backup:ro", restore_config.backup_volume),
+        "--env-file",
+        pg_env_path.as_str(),
         "-e",
         "POSTGRES_USER=xfeat",
         "-e",
-        &format!("POSTGRES_PASSWORD={pg_password}"),
-        "-e",
         "POSTGRES_DB=xfeat",
-        &pg_image(),
+        postgres_image.as_str(),
         "postgres",
         "-c",
         "wal_level=replica",
@@ -2320,7 +2594,10 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
         "archive_mode=off",
         "-c",
         "listen_addresses=*",
-    ])?;
+    ]);
+    let _ = fs::remove_file(&pg_env_file);
+    pg_run_result?;
+    refresh_pg_port(&pg_container)?;
     start_s3_data_container()?;
     start_kafka_container()?;
     start_xtdb_container()?;
@@ -2329,6 +2606,7 @@ async fn backup_restore_erasure_ledger_replay() -> TestResult {
 
     let mut pg = pg_connect().await?;
     let xtdb_organization = xtdb_connect(&database_name).await?;
+    let blobs = data_s3("xfeat-blobs")?;
 
     // Baseline check: without ledger replay the restored backup resurrects the
     // erased data (PG profile, key, XTDB row, S3 blob and projection row).

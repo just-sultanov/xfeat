@@ -1,0 +1,551 @@
+#!/usr/bin/env bash
+#MISE description="Run Linux x86_64 Docker WORM, organization purge and backup/restore system tests"
+#MISE tags=["test"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
+. mise-tasks/test/system/_lib.sh
+
+redact="$repository_root/mise-tasks/evidence/redact"
+
+locate_test_binary() {
+  python3 -c '
+import json, sys
+name = sys.argv[1]
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    if (
+        message.get("reason") == "compiler-artifact"
+        and message.get("profile", {}).get("test")
+        and message.get("target", {}).get("name") == name
+        and message.get("executable")
+    ):
+        print(message["executable"])
+        break
+' "$1"
+}
+
+resolve_host_port() {
+  local container="$1"
+  local container_port="$2"
+  local mapping
+  local port
+  mapping="$(docker port "$container" "${container_port}/tcp" 2>/dev/null | awk 'NR == 1 { print }' || true)"
+  case "$mapping" in
+    *:*)
+      port="${mapping##*:}"
+      case "$port" in
+        '' | *[!0-9]*)
+          xfeat_system_error "failed to resolve host port for $container:$container_port from '$mapping'"
+          return 1
+          ;;
+      esac
+      if [ "$port" -eq 0 ]; then
+        xfeat_system_error "failed to resolve host port for $container:$container_port from '$mapping'"
+        return 1
+      fi
+      printf '%s\n' "$port"
+      ;;
+    *)
+      xfeat_system_error "failed to resolve host port for $container:$container_port from '$mapping'"
+      return 1
+      ;;
+  esac
+}
+
+require_disk_free() {
+  local target_path="$1"
+  local available_kib
+  available_kib="$(df -Pk "$target_path" | awk 'NR == 2 { print $4 }')"
+  case "$available_kib" in
+    '' | *[!0-9]*)
+      xfeat_system_error "failed to determine free disk space for $target_path"
+      return 1
+      ;;
+  esac
+  local required_kib=$((5 * 1024 * 1024))
+  if [ "$available_kib" -lt "$required_kib" ]; then
+    xfeat_system_error "insufficient free disk space at $target_path: require at least 5 GiB ($required_kib KiB), available $available_kib KiB"
+    return 1
+  fi
+}
+
+wait_ready() {
+  local name="$1"
+  local url="$2"
+  local attempt=0
+  while [ "$attempt" -lt 90 ]; do
+    attempt=$((attempt + 1))
+    if curl -sf --max-time 3 "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  xfeat_system_error "SeaweedFS $name did not become ready at $url"
+  docker logs "$name" >&2 || true
+  return 1
+}
+
+wait_s3() {
+  local name="$1"
+  local port="$2"
+  local attempt=0
+  local code
+  while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/" || true)"
+    if [ "$code" = '403' ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  xfeat_system_error "SeaweedFS $name S3 gateway is not ready on port $port"
+  docker logs "$name" >&2 || true
+  return 1
+}
+
+wait_kafka() {
+  local container="$1"
+  local attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    if docker exec "$container" /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server 127.0.0.1:9092 >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  xfeat_system_error "Kafka did not become ready"
+  docker logs "$container" >&2 || true
+  return 1
+}
+
+wait_pg() {
+  local container="$1"
+  local attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    # The image entrypoint's temporary server listens on the Unix socket only,
+    # so `pg_isready -h 127.0.0.1` (TCP) ensures the later query runs against
+    # the final server.
+    if docker exec "$container" pg_isready -h 127.0.0.1 -U xfeat -d xfeat >/dev/null 2>&1 \
+      && docker exec "$container" psql -U xfeat -d xfeat -tAc 'SELECT 1' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  xfeat_system_error "PostgreSQL did not accept SELECT 1 on database 'xfeat' within 60s"
+  docker logs "$container" >&2 || true
+  return 1
+}
+
+# D7: `/healthz/ready` alone is not a startup gate for the Kafka/S3 primary
+# (it did not respond on an empty primary Kafka database while pgwire and the
+# node were healthy). Wait for the node startup log and the pgwire port.
+wait_xtdb_node() {
+  local container="$1"
+  local port="$2"
+  local attempt=0
+  local logs
+  while [ "$attempt" -lt 90 ]; do
+    attempt=$((attempt + 1))
+    logs="$(docker logs "$container" 2>&1 || true)"
+    case "$logs" in
+      *'Node started'*)
+        if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+          return 0
+        fi
+        ;;
+    esac
+    sleep 1
+  done
+  xfeat_system_error "XTDB did not start its node and open pgwire port $port within 90s"
+  docker logs "$container" >&2 || true
+  return 1
+}
+
+json_string() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '"%s"' "$value"
+}
+
+run_test() {
+  local test_name="$1"
+  local log_file="$work_directory/test-${test_name}.log"
+  if ! (
+    cd "$work_directory"
+    "$work_directory/bin/backup-restore-test" "$test_name" --exact --nocapture
+  ) 2>&1 | tee "$log_file"; then
+    xfeat_system_error "backup_restore test $test_name failed"
+    return 1
+  fi
+  if ! awk '
+    /^test result:/ { results += 1 }
+    /^test result: ok\. 1 passed; 0 failed; 0 ignored/ { passed = 1 }
+    END { exit (passed == 1 && results == 1) ? 0 : 1 }
+  ' "$log_file"; then
+    xfeat_system_error "backup_restore test $test_name did not report exactly one passing test with 1 passed, 0 failed and 0 ignored"
+    return 1
+  fi
+}
+
+main() {
+  token=""
+  work_directory=""
+  network=""
+  s3_data_container=""
+  s3_worm_container=""
+  kafka_container=""
+  pg_container=""
+  xtdb_container=""
+  s3_data_volume=""
+  s3_worm_volume=""
+  kafka_volume=""
+  pg_volume=""
+  pg_restore_volume=""
+  pg_archive_volume=""
+  backup_volume=""
+
+  xfeat_system_require_os Linux x86_64 || exit 1
+
+  local tool
+  for tool in docker curl awk python3 cargo rustc git mise tee df od tr install rm mkdir chmod sleep; do
+    xfeat_system_require_command "$tool" || exit 1
+  done
+
+  xfeat_system_require_docker || exit 1
+
+  require_disk_free "$repository_root" || exit 1
+  local docker_root
+  docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+  if [ -n "$docker_root" ] && [ -d "$docker_root" ]; then
+    require_disk_free "$docker_root" || exit 1
+  fi
+
+  local fixture_path="$repository_root/crates/xfeat-test-support/tests/fixtures/xtdb-xf9.yaml"
+  local schema_path="$repository_root/docs/reference/database/postgres-schema.sql"
+  local required_file
+  for required_file in "$fixture_path" "$schema_path"; do
+    if [ ! -f "$required_file" ]; then
+      xfeat_system_error "missing required repository file: $required_file"
+      exit 1
+    fi
+  done
+
+  token="$(xfeat_system_token)"
+  work_directory="$repository_root/target/system-tests/backup-restore-$token"
+  network="xfeat-system-backup-restore-$token-net"
+  s3_data_container="xfeat-system-backup-restore-$token-s3-data"
+  s3_worm_container="xfeat-system-backup-restore-$token-s3-worm"
+  kafka_container="xfeat-system-backup-restore-$token-kafka"
+  pg_container="xfeat-system-backup-restore-$token-pg"
+  xtdb_container="xfeat-system-backup-restore-$token-xtdb"
+  s3_data_volume="xfeat-system-backup-restore-$token-s3-data"
+  s3_worm_volume="xfeat-system-backup-restore-$token-s3-worm"
+  kafka_volume="xfeat-system-backup-restore-$token-kafka-data"
+  pg_volume="xfeat-system-backup-restore-$token-pg-data"
+  pg_restore_volume="xfeat-system-backup-restore-$token-pg-restore-data"
+  pg_archive_volume="xfeat-system-backup-restore-$token-pg-archive"
+  backup_volume="xfeat-system-backup-restore-$token-backup"
+
+  # shellcheck disable=SC2329 # invoked by the EXIT and signal traps inside main
+  cleanup() {
+    local status="${1:-$?}"
+    trap - EXIT INT TERM HUP
+    local container
+    for container in "$xtdb_container" "$pg_container" "$kafka_container" "$s3_worm_container" "$s3_data_container"; do
+      case "$container" in
+        xfeat-system-backup-restore-*-xtdb | xfeat-system-backup-restore-*-pg | xfeat-system-backup-restore-*-kafka | xfeat-system-backup-restore-*-s3-worm | xfeat-system-backup-restore-*-s3-data)
+          docker rm -f -v "$container" >/dev/null 2>&1 || true
+          ;;
+      esac
+    done
+    local volume
+    for volume in "$s3_data_volume" "$s3_worm_volume" "$kafka_volume" "$pg_volume" "$pg_restore_volume" "$pg_archive_volume" "$backup_volume"; do
+      case "$volume" in
+        xfeat-system-backup-restore-*-s3-data | xfeat-system-backup-restore-*-s3-worm | xfeat-system-backup-restore-*-kafka-data | xfeat-system-backup-restore-*-pg-data | xfeat-system-backup-restore-*-pg-restore-data | xfeat-system-backup-restore-*-pg-archive | xfeat-system-backup-restore-*-backup)
+          docker volume rm -f "$volume" >/dev/null 2>&1 || true
+          ;;
+      esac
+    done
+    case "$network" in
+      xfeat-system-backup-restore-*-net)
+        docker network rm "$network" >/dev/null 2>&1 || true
+        ;;
+    esac
+    case "$work_directory" in
+      "$repository_root"/target/system-tests/backup-restore-*)
+        if [ -d "$work_directory" ]; then
+          rm -rf -- "$work_directory" || true
+        fi
+        ;;
+    esac
+    exit "$status"
+  }
+  trap cleanup EXIT
+  trap 'cleanup 130' INT
+  trap 'cleanup 143' TERM
+  trap 'cleanup 129' HUP
+
+  umask 077
+  mkdir -p "$work_directory/bin"
+
+  local pg_password
+  local s3_data_access_key
+  local s3_data_secret_key
+  local s3_worm_access_key
+  local s3_worm_secret_key
+  pg_password="$(xfeat_system_secret)"
+  s3_data_access_key="$(xfeat_system_secret)"
+  s3_data_secret_key="$(xfeat_system_secret)"
+  s3_worm_access_key="$(xfeat_system_secret)"
+  s3_worm_secret_key="$(xfeat_system_secret)"
+  if [ -z "$pg_password" ] || [ -z "$s3_data_access_key" ] || [ -z "$s3_data_secret_key" ] \
+    || [ -z "$s3_worm_access_key" ] || [ -z "$s3_worm_secret_key" ]; then
+    xfeat_system_error "failed to generate ephemeral credentials"
+    exit 1
+  fi
+
+  local pg_env_file="$work_directory/postgres.env"
+  local s3_data_env_file="$work_directory/s3-data.env"
+  local s3_worm_env_file="$work_directory/s3-worm.env"
+  local xtdb_env_file="$work_directory/xtdb.env"
+  printf 'POSTGRES_PASSWORD=%s\n' "$pg_password" >"$pg_env_file"
+  chmod 0600 "$pg_env_file"
+  printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\nS3_REGION=us-east-1\n' \
+    "$s3_data_access_key" "$s3_data_secret_key" >"$s3_data_env_file"
+  chmod 0600 "$s3_data_env_file"
+  printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\nS3_REGION=us-east-1\n' \
+    "$s3_worm_access_key" "$s3_worm_secret_key" >"$s3_worm_env_file"
+  chmod 0600 "$s3_worm_env_file"
+  printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\n' \
+    "$s3_data_access_key" "$s3_data_secret_key" >"$xtdb_env_file"
+  chmod 0600 "$xtdb_env_file"
+
+  local postgres_image
+  local xtdb_image
+  local seaweedfs_image
+  local kafka_image
+  postgres_image="$(xfeat_system_image postgres)"
+  xtdb_image="$(xfeat_system_image xtdb)"
+  seaweedfs_image="$(xfeat_system_image seaweedfs)"
+  kafka_image="$(xfeat_system_image kafka)"
+
+  local suite_label='xfeat.system.suite=backup-restore'
+  local token_label="xfeat.system.token=$token"
+  docker network create --label "$suite_label" --label "$token_label" "$network" >/dev/null
+  local volume_name
+  for volume_name in "$s3_data_volume" "$s3_worm_volume" "$kafka_volume" "$pg_volume" "$pg_restore_volume" "$pg_archive_volume" "$backup_volume"; do
+    docker volume create --label "$suite_label" --label "$token_label" "$volume_name" >/dev/null
+  done
+
+  # Data perimeter SeaweedFS: xfeat-blobs and xfeat-xtdb.
+  docker run -d --name "$s3_data_container" \
+    --label "$suite_label" --label "$token_label" \
+    --network "$network" --network-alias seaweedfs \
+    -p 127.0.0.1::8333 -p 127.0.0.1::8888 -p 127.0.0.1::9333 \
+    -v "$s3_data_volume:/data" \
+    --env-file "$s3_data_env_file" \
+    "$seaweedfs_image" server -ip=seaweedfs -ip.bind=0.0.0.0 -master.port=9333 -master.telemetry=false \
+    -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
+  local s3_data_master_port
+  local s3_data_filer_port
+  local s3_data_s3_port
+  s3_data_master_port="$(resolve_host_port "$s3_data_container" 9333)"
+  s3_data_filer_port="$(resolve_host_port "$s3_data_container" 8888)"
+  s3_data_s3_port="$(resolve_host_port "$s3_data_container" 8333)"
+  wait_ready "$s3_data_container" "http://127.0.0.1:${s3_data_filer_port}/"
+  wait_s3 "$s3_data_container" "$s3_data_s3_port"
+  local bucket
+  for bucket in xfeat-blobs xfeat-xtdb; do
+    docker exec -i "$s3_data_container" /usr/bin/weed shell -master=127.0.0.1:9333 <<EOF >/dev/null
+s3.bucket.create -name ${bucket}
+EOF
+  done
+
+  # Independent WORM perimeter: xfeat-audit-worm with Object Lock enabled at creation.
+  docker run -d --name "$s3_worm_container" \
+    --label "$suite_label" --label "$token_label" \
+    --network "$network" --network-alias s3worm \
+    -p 127.0.0.1::8333 -p 127.0.0.1::8888 -p 127.0.0.1::9333 \
+    -v "$s3_worm_volume:/data" \
+    --env-file "$s3_worm_env_file" \
+    "$seaweedfs_image" server -ip=s3worm -ip.bind=0.0.0.0 -master.port=9333 -master.telemetry=false \
+    -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
+  local s3_worm_master_port
+  local s3_worm_filer_port
+  local s3_worm_s3_port
+  s3_worm_master_port="$(resolve_host_port "$s3_worm_container" 9333)"
+  s3_worm_filer_port="$(resolve_host_port "$s3_worm_container" 8888)"
+  s3_worm_s3_port="$(resolve_host_port "$s3_worm_container" 8333)"
+  wait_ready "$s3_worm_container" "http://127.0.0.1:${s3_worm_filer_port}/"
+  wait_s3 "$s3_worm_container" "$s3_worm_s3_port"
+  docker exec -i "$s3_worm_container" /usr/bin/weed shell -master=127.0.0.1:9333 <<'EOF' >/dev/null
+s3.bucket.create -name xfeat-audit-worm -withLock
+EOF
+
+  docker run -d --name "$kafka_container" \
+    --label "$suite_label" --label "$token_label" \
+    --network "$network" --network-alias kafka \
+    -p 127.0.0.1::9092 \
+    -v "$kafka_volume:/var/lib/kafka/data" \
+    -e KAFKA_NODE_ID=1 \
+    -e KAFKA_PROCESS_ROLES=broker,controller \
+    -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+    -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092 \
+    -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+    -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@kafka:9093 \
+    -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+    -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+    -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+    -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+    -e KAFKA_NUM_PARTITIONS=1 \
+    -e KAFKA_LOG_DIRS=/var/lib/kafka/data \
+    "$kafka_image" >/dev/null
+  local kafka_port
+  kafka_port="$(resolve_host_port "$kafka_container" 9092)"
+  wait_kafka "$kafka_container"
+
+  docker run --rm \
+    --label "$suite_label" --label "$token_label" \
+    -v "$pg_archive_volume:/archive" -v "$backup_volume:/backup" \
+    "$postgres_image" bash -c 'chown -R postgres:postgres /archive /backup' >/dev/null
+
+  docker run -d --name "$pg_container" \
+    --label "$suite_label" --label "$token_label" \
+    --network "$network" --network-alias postgres \
+    -p 127.0.0.1::5432 \
+    -v "$pg_volume:/var/lib/postgresql" \
+    -v "$pg_archive_volume:/archive" \
+    -v "$backup_volume:/backup" \
+    --env-file "$pg_env_file" \
+    -e POSTGRES_USER=xfeat \
+    -e POSTGRES_DB=xfeat \
+    "$postgres_image" postgres \
+    -c wal_level=replica \
+    -c archive_mode=on \
+    -c 'archive_command=cp %p /archive/%f' \
+    -c max_wal_senders=10 \
+    -c listen_addresses='*' >/dev/null
+  local pg_port
+  pg_port="$(resolve_host_port "$pg_container" 5432)"
+  wait_pg "$pg_container"
+
+  local bootstrap_sql="$work_directory/bootstrap.sql"
+  local migration_sql="$work_directory/migration.sql"
+  : >"$bootstrap_sql"
+  : >"$migration_sql"
+  awk -v bootstrap_sql="$bootstrap_sql" -v migration_sql="$migration_sql" '
+    /^-- migration.sql/ { in_migration = 1; print "SET ROLE xfeat_owner;" > migration_sql; next }
+    { if (in_migration) print > migration_sql; else print > bootstrap_sql }
+  ' "$schema_path"
+  docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$bootstrap_sql" >/dev/null
+  docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$migration_sql" >/dev/null
+
+  docker run -d --name "$xtdb_container" \
+    --label "$suite_label" --label "$token_label" \
+    --network "$network" --network-alias xtdb \
+    -p 127.0.0.1::5432 -p 127.0.0.1::8080 \
+    -v "$fixture_path:/config/config.yaml:ro" \
+    --env-file "$xtdb_env_file" \
+    -e KAFKA_BOOTSTRAP_SERVERS=kafka:9092 \
+    -e XTDB_LOG_TOPIC=xtdb-log \
+    -e XTDB_REPLICA_LOG_TOPIC=xtdb-log-replica \
+    -e XTDB_S3_BUCKET=xfeat-xtdb \
+    -e XTDB_S3_ENDPOINT=http://seaweedfs:8333 \
+    -e AWS_REGION=us-east-1 \
+    "$xtdb_image" -f /config/config.yaml >/dev/null
+  local xtdb_port
+  local xtdb_health_port
+  local xtdb_health_url
+  xtdb_port="$(resolve_host_port "$xtdb_container" 5432)"
+  xtdb_health_port="$(resolve_host_port "$xtdb_container" 8080)"
+  xtdb_health_url="http://127.0.0.1:${xtdb_health_port}"
+  wait_xtdb_node "$xtdb_container" "$xtdb_port"
+
+  local s3_region='us-east-1'
+  local s3_data_url="http://127.0.0.1:${s3_data_s3_port}"
+  local s3_worm_url="http://127.0.0.1:${s3_worm_s3_port}"
+  local config_file="$work_directory/config.json"
+  {
+    printf '{\n'
+    printf '  "token": %s,\n' "$(json_string "$token")"
+    printf '  "network": %s,\n' "$(json_string "$network")"
+    printf '  "fixture_path": %s,\n' "$(json_string "$fixture_path")"
+    printf '  "s3_region": %s,\n' "$(json_string "$s3_region")"
+    printf '  "pg_port": %s,\n' "$pg_port"
+    printf '  "pg_password": %s,\n' "$(json_string "$pg_password")"
+    printf '  "xtdb_port": %s,\n' "$xtdb_port"
+    printf '  "xtdb_health_port": %s,\n' "$xtdb_health_port"
+    printf '  "xtdb_health_url": %s,\n' "$(json_string "$xtdb_health_url")"
+    printf '  "kafka_port": %s,\n' "$kafka_port"
+    printf '  "s3_data_url": %s,\n' "$(json_string "$s3_data_url")"
+    printf '  "s3_data_s3_port": %s,\n' "$s3_data_s3_port"
+    printf '  "s3_data_filer_port": %s,\n' "$s3_data_filer_port"
+    printf '  "s3_data_master_port": %s,\n' "$s3_data_master_port"
+    printf '  "s3_data_access_key": %s,\n' "$(json_string "$s3_data_access_key")"
+    printf '  "s3_data_secret_key": %s,\n' "$(json_string "$s3_data_secret_key")"
+    printf '  "s3_worm_url": %s,\n' "$(json_string "$s3_worm_url")"
+    printf '  "s3_worm_s3_port": %s,\n' "$s3_worm_s3_port"
+    printf '  "s3_worm_filer_port": %s,\n' "$s3_worm_filer_port"
+    printf '  "s3_worm_master_port": %s,\n' "$s3_worm_master_port"
+    printf '  "s3_worm_access_key": %s,\n' "$(json_string "$s3_worm_access_key")"
+    printf '  "s3_worm_secret_key": %s,\n' "$(json_string "$s3_worm_secret_key")"
+    printf '  "s3_data_container": %s,\n' "$(json_string "$s3_data_container")"
+    printf '  "s3_worm_container": %s,\n' "$(json_string "$s3_worm_container")"
+    printf '  "kafka_container": %s,\n' "$(json_string "$kafka_container")"
+    printf '  "pg_container": %s,\n' "$(json_string "$pg_container")"
+    printf '  "xtdb_container": %s,\n' "$(json_string "$xtdb_container")"
+    printf '  "s3_data_volume": %s,\n' "$(json_string "$s3_data_volume")"
+    printf '  "s3_worm_volume": %s,\n' "$(json_string "$s3_worm_volume")"
+    printf '  "kafka_volume": %s,\n' "$(json_string "$kafka_volume")"
+    printf '  "pg_volume": %s,\n' "$(json_string "$pg_volume")"
+    printf '  "pg_restore_volume": %s,\n' "$(json_string "$pg_restore_volume")"
+    printf '  "pg_archive_volume": %s,\n' "$(json_string "$pg_archive_volume")"
+    printf '  "backup_volume": %s,\n' "$(json_string "$backup_volume")"
+    printf '  "postgres_image": %s,\n' "$(json_string "$postgres_image")"
+    printf '  "xtdb_image": %s,\n' "$(json_string "$xtdb_image")"
+    printf '  "seaweedfs_image": %s,\n' "$(json_string "$seaweedfs_image")"
+    printf '  "kafka_image": %s\n' "$(json_string "$kafka_image")"
+    printf '}\n'
+  } >"$config_file"
+  chmod 0600 "$config_file"
+
+  mise exec -- rustc --version
+  mise exec -- cargo --version
+  mise exec -- cargo test --locked -p xfeat-store --lib
+
+  local test_binary
+  test_binary="$(
+    mise exec -- cargo test --locked -p xfeat-system-tests --test backup_restore --no-run --message-format=json \
+      | locate_test_binary backup_restore
+  )"
+  if [ -z "$test_binary" ] || [ ! -x "$test_binary" ]; then
+    xfeat_system_error "could not locate the backup_restore test binary"
+    exit 1
+  fi
+  install -m 0755 "$test_binary" "$work_directory/bin/backup-restore-test"
+
+  local passed=0
+  run_test worm_object_lock_and_signed_segments || exit 1
+  passed=$((passed + 1))
+  run_test organization_purge_and_async_detach || exit 1
+  passed=$((passed + 1))
+  run_test backup_restore_erasure_ledger_replay || exit 1
+  passed=$((passed + 1))
+  if [ "$passed" -ne 3 ]; then
+    xfeat_system_error "expected 3 passing backup_restore tests, got $passed"
+    exit 1
+  fi
+
+  printf 'test:system:backup-restore: all 3 sequential tests passed\n'
+  exit 0
+}
+
+main "$@" 2>&1 | "$redact"

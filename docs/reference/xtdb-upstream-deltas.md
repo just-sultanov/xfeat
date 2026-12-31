@@ -72,7 +72,7 @@ On every XTDB image bump (any change to tag or digest):
 ### D6 — Configuration snippets are inconsistent and must be validated on 2.2.1
 
 - **Upstream:** [`about/dbs-in-xtdb.md`](https://github.com/xtdb/xtdb/blob/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs/about/dbs-in-xtdb.md) shows an `ATTACH DATABASE ... storage: !S3` snippet, while [`ops/config/storage.md`](https://github.com/xtdb/xtdb/blob/115c2c2d76b6bda3200ae979e1be377e5be6c432/docs/src/content/docs/ops/config/storage.md) shows `storage: !Remote` with nested `objectStore: !S3` and a top-level `diskCache` key.
-- **XFeat evidence:** [config.yaml](../../deploy/xtdb/config.yaml) and the verified fixtures use `storage: !Remote` with `objectStore: !S3` and top-level `diskCache`; see also [xtdb-xf9.yaml](../../crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml), the `ATTACH` YAML serializer in [attach.rs](../../crates/xfeat-xtdb/src/attach.rs), and [XF-2](../spikes/XF-2.md)/[XF-3](../spikes/XF-3.md)/[XF-9](../spikes/XF-9.md)/[XF-17](../spikes/XF-17.md).
+- **XFeat evidence:** [config.yaml](../../deploy/xtdb/config.yaml) and the verified fixtures use `storage: !Remote` with `objectStore: !S3` and top-level `diskCache`; see also [xtdb-xf9.yaml](../../crates/xfeat-test-support/tests/fixtures/xtdb-xf9.yaml), the `ATTACH` YAML serializer in [attach.rs](../../crates/xfeat-xtdb/src/attach.rs), and [XF-2](../spikes/XF-2.md)/[XF-3](../spikes/XF-3.md)/[XF-9](../spikes/XF-9.md)/[XF-17](../spikes/XF-17.md).
 - **Impact / action:** do not copy `ATTACH` or storage snippets from upstream without validating them on the pinned 2.2.1 image; keep the verified shape (`storage: !Remote` + `objectStore` + top-level `diskCache`, allowed `ATTACH` keys `critical`, `externalSource`, `log`, `mode`, `partitions`, `storage`) and reference the deployment config.
 - **Owning tasks:** `XF-17` (`ATTACH` serializer and router), `XF-9` (fixtures and compose configuration), `XF-60` (production deployment manifests).
 
@@ -115,7 +115,7 @@ On every XTDB image bump (any change to tag or digest):
 
 - Architecture and contracts: [review-r7.md](review-r7.md), [review-controls.md](review-controls.md), [sources.md](sources.md), [data-and-storage.md](../architecture/data-and-storage.md), [security.md](../architecture/security.md), [privacy-and-erasure.md](../architecture/privacy-and-erasure.md), [overview.md](../architecture/overview.md), [ADR-0001](../adr/0001-xtdb-postgres-ssot.md), [ADR-0002](../adr/0002-xtdb-isolation-modes-and-worm-audit.md), [dr-runbook.md](../process/dr-runbook.md), [roadmap.md](../planning/roadmap.md).
 - Spikes: [XF-2](../spikes/XF-2.md), [XF-3](../spikes/XF-3.md), [XF-4](../spikes/XF-4.md), [XF-9](../spikes/XF-9.md), [XF-14](../spikes/XF-14.md), [XF-17](../spikes/XF-17.md), [XF-18](../spikes/XF-18.md).
-- Code and configuration: [client.rs](../../crates/xfeat-xtdb/src/client.rs), [attach.rs](../../crates/xfeat-xtdb/src/attach.rs), [config.yaml](../../deploy/xtdb/config.yaml), [docker-compose.dev.yml](../../deploy/docker-compose.dev.yml), [xtdb-xf9.yaml](../../crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml).
+- Code and configuration: [client.rs](../../crates/xfeat-xtdb/src/client.rs), [attach.rs](../../crates/xfeat-xtdb/src/attach.rs), [config.yaml](../../deploy/xtdb/config.yaml), [docker-compose.dev.yml](../../deploy/docker-compose.dev.yml), [xtdb-xf9.yaml](../../crates/xfeat-test-support/tests/fixtures/xtdb-xf9.yaml).
 - Pinned skill: `ai/xfeat-skills/skills/xtdb/` (generated deployments under `.agents/skills/xtdb/`).
 
 ---
