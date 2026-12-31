@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+#MISE description="Run hosted-verifiable system test suites"
+#MISE tags=["test"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
+
+# Hosted-verifiable suites run by `mise run test:system`. Add a suite here only
+# after it has been verified on a hosted runner; other suites stay reachable
+# through their explicit `mise run test:system:<suite>` task.
+hosted_suites=(smoke)
+
+is_hosted_suite() {
+  local candidate="$1"
+  local hosted
+  if [ "${#hosted_suites[@]}" -eq 0 ]; then
+    return 1
+  fi
+  for hosted in "${hosted_suites[@]}"; do
+    if [ "$hosted" = "$candidate" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+task_names="$(mise tasks --no-global --name-only)"
+all_system_tasks="$(printf '%s\n' "$task_names" | grep '^test:system:' || true)"
+explicit_only=()
+
+if [ -n "$all_system_tasks" ]; then
+  while IFS= read -r task_name; do
+    if [ -z "$task_name" ]; then
+      continue
+    fi
+    suite="${task_name#test:system:}"
+    if ! is_hosted_suite "$suite"; then
+      explicit_only+=("$suite")
+    fi
+  done <<< "$all_system_tasks"
+fi
+
+if [ "${#explicit_only[@]}" -gt 0 ]; then
+  printf '%s\n' 'test:system: explicit-only suites are not run by the aggregate task; invoke them with mise run test:system:<suite>:'
+  for suite in "${explicit_only[@]}"; do
+    printf '  mise run test:system:%s\n' "$suite"
+  done
+fi
+
+if [ "${#hosted_suites[@]}" -eq 0 ]; then
+  printf '%s\n' 'test:system: no hosted-verifiable system suites are registered; nothing to run'
+  exit 0
+fi
+
+for suite in "${hosted_suites[@]}"; do
+  printf 'test:system: running hosted-verifiable suite: %s\n' "$suite"
+  mise run "test:system:${suite}"
+done

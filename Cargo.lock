@@ -8853,6 +8853,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xfeat-system-tests"
+version = "0.1.0"
+dependencies = [
+ "xfeat-test-support",
+]
+
+[[package]]
 name = "xfeat-test-support"
 version = "0.1.0"
 dependencies = [

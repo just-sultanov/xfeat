@@ -11,6 +11,7 @@ members = [
     "crates/xfeat-secrets",
     "crates/xfeat-server",
     "crates/xfeat-store",
+    "crates/xfeat-system-tests",
     "crates/xfeat-test-support",
     "crates/xfeat-ui",
     "crates/xfeat-web",
