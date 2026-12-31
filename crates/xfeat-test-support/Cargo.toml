@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 getrandom.workspace = true
 testcontainers.workspace = true
-tokio = { workspace = true, features = ["time", "net"] }
+tokio = { workspace = true, features = ["time", "net", "sync"] }
 
 [dev-dependencies]
 chrono.workspace = true

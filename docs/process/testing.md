@@ -23,9 +23,9 @@ The command surface described here (`test:unit`, `test:integration`, `test`, `te
 ### Integration layer
 
 - **Purpose:** tests against real PostgreSQL 19, XTDB 2.2.1, SeaweedFS 4.59, Kafka 4.4.0 and in-process server and worker boundaries: schema, roles, `FORCE RLS`, signed tenant context, migrations, repositories, BlobStore, WORM audit export, REST and gRPC handlers, projector and reconciler.
-- **Location:** normal, non-`#[ignore]` test targets at `crates/<crate>/tests/<feature>.rs`; shared fixtures live in the planned workspace crate `crates/xfeat-test-support/` (`publish = false`).
+- **Location:** normal, non-`#[ignore]` test targets at `crates/<crate>/tests/<feature>.rs`; shared fixtures and stack composition helpers live in `crates/xfeat-test-support/` (`publish = false`).
 - **Naming:** use descriptive feature names such as `repository.rs`, `blob_store.rs`, `worm_audit.rs` or `projector.rs`. Do not use `spike.rs`, `spike_concurrency.rs` or task-numbered filenames.
-- **Tooling:** `testcontainers-rs` is pinned in `[workspace.dependencies]` with an exact version after MSRV, license and advisory verification during migration. Fixtures use `GenericImage` with images pinned by exact tag plus `sha256` digest in one module of `xfeat-test-support`, container wait strategies instead of shell loops, and container `exec` for `psql` and `weed`.
+- **Tooling:** `testcontainers-rs` is pinned in `[workspace.dependencies]` with an exact version; in this workspace `testcontainers` has the `watchdog` feature enabled. Fixtures use `GenericImage` with images pinned by exact tag plus `sha256` digest in one module of `xfeat-test-support`, container wait strategies instead of shell loops, and container `exec` for `psql` and `weed`.
 - **Command:** `mise run test:integration`, or `mise run test:integration -- -p <crate>` for one crate.
 
 ### System layer
@@ -69,12 +69,24 @@ The command surface is added by the `#141` migration; use `mise tasks --no-globa
 
 ### Add an integration test
 
-1. Choose the services the behavior needs and use the fixture modules from the planned `crates/xfeat-test-support/` crate (`images`, `postgres`, `seaweedfs`, `kafka`, `xtdb` and stack composition helpers). Do not copy container setup or readiness loops into the test.
+1. Choose the services the behavior needs and use the fixture modules and stack composition helpers from `crates/xfeat-test-support/` (`images`, `postgres`, `seaweedfs`, `kafka`, `xtdb` and `stacks`). Do not copy container setup or readiness loops into the test.
 2. Add `crates/<crate>/tests/<feature>.rs` with a descriptive feature name. Do not mark tests `#[ignore]`.
-3. Build one stack per test binary with `OnceLock` or `tokio::sync::OnceCell`; create a fresh database or schema per test and unique UUIDv7 tenant or organization identifiers.
-4. Read connection details from the typed fixture value returned by the support crate. Do not consume shell-exported URLs or private `XFEAT_XFNN_*` variables.
-5. Keep image tags and digests sourced from the support crate `images` module; do not add inline image pins.
-6. Run `mise run test:integration -- -p <crate>` once the command surface is present. CI matrix entries are crate names, not spike task names.
+3. Hold one stack per test binary with `SharedStack<T>` and take an `Arc` lease in each test:
+
+   ```rust
+   static STACK: SharedStack<PostgresXtdbLocalStack> = SharedStack::new();
+
+   let stack = STACK
+       .get_or_try_init(PostgresXtdbLocalStack::start)
+       .await?;
+   ```
+
+   `get_or_try_init` is single-flight: concurrent tests share one factory call and receive leases to the same stack. The holder stores only a `Weak` reference, so dropping the last lease drops the stack and runs fixture cleanup; a factory error leaves the slot empty for retry. Never store the `Arc` itself in a `static`; that would leak containers and volumes until process exit. This is the concrete refinement of the `OnceLock` or `tokio::sync::OnceCell` wording in [ADR-0022](../adr/0022-three-layer-test-architecture.md) and does not edit the ADR.
+
+4. Create a fresh database (`create_isolated_database()`) or schema per test and use unique UUIDv7 tenant or organization identifiers.
+5. Read connection details from the typed fixture value returned by the support crate. Do not consume shell-exported URLs or private `XFEAT_XFNN_*` variables.
+6. Keep image tags and digests sourced from the support crate `images` module; do not add inline image pins.
+7. Run `mise run test:integration -- -p <crate>`. CI matrix entries are crate names, not spike task names.
 
 ### Add a system test
 
@@ -86,17 +98,50 @@ The command surface is added by the `#141` migration; use `mise tasks --no-globa
 
 ## Container isolation
 
-- **One stack per test binary:** initialize the container stack once per test binary with `OnceLock` or `tokio::sync::OnceCell`; tests within the binary run in parallel.
-- **Per-test isolation:** create a fresh database or schema per test and use unique UUIDv7 tenant and organization identifiers so tests never share mutable state.
+- **One stack per test binary:** declare `static STACK: SharedStack<...> = SharedStack::new();` and obtain an `Arc` lease with `get_or_try_init` in each test; tests within the binary run in parallel and share one started stack. Drop the lease when the test finishes. The holder keeps a `Weak` reference, so the last lease drop runs fixture cleanup instead of leaking a static `Arc` until process exit; concurrent callers wait on one factory call and a failed factory leaves an empty slot for retry. This refines the `OnceLock` or `tokio::sync::OnceCell` wording in [ADR-0022](../adr/0022-three-layer-test-architecture.md) in this guide without editing the ADR.
+- **Stack composition helpers:** `xfeat_test_support::stacks` composes the common topologies with unique networks `xfeat-stack-net-<32 lowercase hex>` and generated ephemeral credentials:
+  - `PostgresStack`: PostgreSQL only, with `postgres()`, `config()` and `create_isolated_database()`.
+  - `PostgresXtdbLocalStack`: PostgreSQL plus XTDB `Local` on the stack network, with `postgres()`, `xtdb()`, `network_name()`, `xtdb_config()`, `create_isolated_database()` and `start_xtdb_node(options)` for additional nodes on the same network.
+  - `XtdbKafkaS3Stack`: XTDB `KafkaS3` primary, Kafka and both SeaweedFS perimeters on one network. Startup orders SeaweedFS (buckets plus `seaweedfs` and `s3worm` aliases), Kafka (`kafka` alias) and XTDB (`XtdbKafkaS3::from_fixtures`). Accessors are `xtdb()`, `kafka()`, `seaweedfs()`, `network_name()`, `kafka_s3()`, `xtdb_launch_options(mode)`, `start_xtdb(mode)` and `start_xtdb_with(options)`.
+  - `PostgresXtdbKafkaS3Stack`: PostgreSQL plus the full `XtdbKafkaS3Stack`, forwarding the service accessors, node helpers and `create_isolated_database()`.
+- **PostgreSQL and extra nodes:** PostgreSQL stays on Docker's default bridge in every stack helper and is reached through its dynamic loopback host port; no `postgres` alias is created. XTDB, Kafka and SeaweedFS attach to the stack network. Extra nodes started through `start_xtdb*` or `start_xtdb_node` always have their network replaced by the stack network; remote modes without caller settings receive the stack's `kafka_s3` settings, and caller volume, `skip_databases` and extra environment entries are preserved. Do not start a second `KafkaS3` primary on the same stack because it shares the Kafka log topics and S3 prefix; use replica or recovery modes for additional nodes. Caller-supplied `XtdbVolume` handles stay with the caller and are removed when the last handle drops.
+- **Per-test isolation:** create a fresh database (prefer `create_isolated_database()`) or schema per test and use unique UUIDv7 tenant and organization identifiers so tests never share mutable state.
 - **Dynamic endpoints:** let Docker assign host ports and use unique container names and labels. Never use fixed host ports or fixed container names; concurrent local suites must not collide.
-- **Cleanup:** rely on Drop cleanup and, where available, the testcontainers watchdog so containers, networks and volumes are removed on success, panic and timeout. System scripts additionally trap `EXIT` and run `docker compose down -v`.
 - **No serialization:** tests must not require `--test-threads=1`; fix isolation rather than serializing the binary.
 - **Readiness:** use container wait strategies (`WaitFor::Healthcheck`, `StdOutMessage`, `Http` or an explicit readiness probe). Never write `wait_*` shell loops in test code.
 - **Container commands:** run `psql` and `weed` through container `exec` instead of shelling out to host tools.
 
+## Cleanup and watchdog behavior
+
+The workspace pins `testcontainers` with the `watchdog` feature enabled. Integration tests rely on fixture `Drop` cleanup and the testcontainers watchdog; no out-of-process reaper is added. `mise run check` stays Docker-free.
+
+| Termination path                                                | Containers       | Anonymous volumes | testcontainers networks                                   | Named `XtdbVolume`                 |
+| --------------------------------------------------------------- | ---------------- | ----------------- | --------------------------------------------------------- | ---------------------------------- |
+| Normal completion or panic unwind (`Drop`)                      | Removed          | Removed           | Fixture-owned and stack networks removed after containers | Removed when the last handle drops |
+| Unix first SIGINT, SIGTERM or SIGQUIT (testcontainers watchdog) | Removed (forced) | Removed           | Not removed; residual                                     | Not removed; residual              |
+| Unix SIGKILL or crash without unwinding                         | Not removed      | Not removed       | Not removed                                               | Not removed; residual              |
+
+- **Drop cleanup:** fixtures remove containers and their anonymous volumes; stack helpers order fields so XTDB, Kafka and SeaweedFS containers drop before the shared network owner, and the network is removed after the last container using it drops. A caller-owned named `XtdbVolume` is removed when its last handle drops, after the container mounting it has been removed. Panic unwinding runs `Drop`, so a panicking test still removes containers, anonymous volumes and the stack network; the `stacks` contract test verifies this with a child process.
+- **Watchdog decision:** the `watchdog` feature is already enabled in `[workspace.dependencies]` for `testcontainers` and remains enabled. On the first Unix SIGINT, SIGTERM or SIGQUIT the watchdog stops and force-removes registered containers with their anonymous volumes, re-raises the signal and exits. It removes neither testcontainers networks nor named `XtdbVolume` handles because those are released by Rust `Drop`, which does not run on a signal. The `stacks` contract test verifies the SIGTERM behavior, asserts the residual network and named volume, removes them and confirms a clean state.
+- **SIGKILL limitation:** SIGKILL cannot be intercepted in-process and leaves containers, anonymous volumes, networks and named volumes behind; scripted evidence for this limitation is recorded in the closing pull request rather than asserted as an automated test. On hosted CI each integration matrix job runs on an ephemeral runner whose Docker state is discarded after the job; see [CI matrix and hosted limits](#ci-matrix-and-hosted-limits). Hosted verification of the new integration targets and full-stack resource fit is tracked by `#163` and is not yet claimed here.
+- **Residual cleanup:** resources use these names and labels:
+  - containers: `xfeat-pg-<token>`, `xfeat-seaweedfs-data-<token>`, `xfeat-seaweedfs-worm-<token>`, `xfeat-kafka-<token>` and `xfeat-xtdb-<token>`, labelled `xfeat.test.service` and `xfeat.test.instance=<token>`;
+  - networks: stack networks `xfeat-stack-net-<token>` and fixture-owned `xfeat-seaweedfs-net-<token>`, `xfeat-kafka-net-<token>` and `xfeat-xtdb-net-<token>`;
+  - named volumes: `xfeat-xtdb-data-<token>` created by `XtdbVolume`.
+
+  After a killed local run, inspect and remove leftovers explicitly:
+
+  ```bash
+  docker ps -a --filter 'label=xfeat.test.service'
+  docker network ls --format '{{.Name}}' | grep -E '^xfeat-(stack|seaweedfs|kafka|xtdb)-net-'
+  docker volume ls --filter 'name=xfeat-xtdb-data-'
+  ```
+
+  Remove matched containers with `docker rm -f`, then remove the remaining fixture networks matching `^xfeat-(stack|seaweedfs|kafka|xtdb)-net-` with `docker network rm` and `xfeat-xtdb-data-*` volumes with `docker volume rm` once their containers are gone. Confirm no `xfeat.test.instance` containers, fixture networks matching `^xfeat-(stack|seaweedfs|kafka|xtdb)-net-` or `xfeat-xtdb-data-*` volumes remain. This fixture-only network set excludes non-fixture networks such as the dev Compose network `xfeat-dev_default`.
+
 ## Image pinning
 
-Every service image reference carries an exact tag plus a `sha256` digest; floating `latest` tags are forbidden. The single source of truth is the `images` module of the planned `crates/xfeat-test-support/` crate:
+Every service image reference carries an exact tag plus a `sha256` digest; floating `latest` tags are forbidden. The single source of truth is the `images` module of the `crates/xfeat-test-support/` crate:
 
 - `pgvector/pgvector:1.0.0-pg19@sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837`
 - `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c`
