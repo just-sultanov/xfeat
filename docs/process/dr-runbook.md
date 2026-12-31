@@ -1,6 +1,6 @@
 # Disaster Recovery Runbook
 
-Operational procedure for coordinated backup and restore of the XFeat stores, the external Erasure Ledger replay, organization purge teardown, and the WORM audit perimeter. Validated on the pinned stack by the reproducible `mise run spike:xf9:test` drill.
+Operational procedure for coordinated backup and restore of the XFeat stores, the external Erasure Ledger replay, organization purge teardown, and the WORM audit perimeter. Validated on the pinned stack by the reproducible `mise run test:system:backup-restore` drill.
 
 ## Backup and restore perimeter
 
@@ -87,4 +87,4 @@ Limits:
 
 ## Validation
 
-The reproducible drill is `mise run spike:xf9:test`. It validates Object Lock behavior and signed segment verification, organization purge with async `DETACH` teardown and neighbor isolation, and a full `ERASE` → old backup restore → external ledger replay with PITR, crypto-shredding and no resurrection. Upstream XTDB 2.2.1 differences affecting these procedures are recorded in the [upstream-delta register](../reference/xtdb-upstream-deltas.md) (rows D5, D7, D8, D9). Run `mise run fmt` and `mise run check` after editing this runbook.
+The reproducible drill is `mise run test:system:backup-restore`. It validates Object Lock behavior and signed segment verification, organization purge with async `DETACH` teardown and neighbor isolation, and a full `ERASE` → old backup restore → external ledger replay with PITR, crypto-shredding and no resurrection. Upstream XTDB 2.2.1 differences affecting these procedures are recorded in the [upstream-delta register](../reference/xtdb-upstream-deltas.md) (rows D5, D7, D8, D9). Run `mise run fmt` and `mise run check` after editing this runbook.

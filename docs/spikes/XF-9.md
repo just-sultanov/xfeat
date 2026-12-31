@@ -22,7 +22,7 @@
 - Check date: 2026-12-28.
 - Base commit: `8d92183` (`main` at task start; spike changes are in the same change as this record).
 - Local environment: macOS 27.3.1 arm64, Docker `29.10.2`, Docker Compose `v5.8.1`, `mise` `2026.12.19 macos-arm64`, `fnox` `1.55.0`.
-- Toolchains verified by `mise run spike:xf9:test`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
+- Toolchains recorded by the XF-9 spike harness and required by `mise run test:system:backup-restore`: `rustc 1.100.1 (20ddd0171 2026-11-25)`, `cargo 1.100.1 (3acc79c0c 2026-11-05)`.
 - Rust dependencies pinned by `Cargo.lock` for `crates/xfeat-store`: `base64 0.23.1`, `chacha20poly1305 0.10.1`, `chrono 0.4.46`, `ed25519-dalek 2.2.0`, `getrandom 0.4.4`, `hmac 0.13.0`, `serde 1.0.230`, `serde_json 1.0.157`, `sha2 0.11.3`, `tokio 1.55.1`, `tokio-postgres 0.7.19`, `uuid 1.30.0`.
 - Pinned images from `deploy/docker-compose.dev.yml` and the ephemeral XF-9 stack:
   - XTDB `ghcr.io/xtdb/xtdb-aws:2.2.1@sha256:2d0dd1d7cf24b98651c323e6cf3d1dfc173edd1bb921e7423cfbeb3ecc3e7d9c`;
@@ -30,7 +30,7 @@
   - Apache Kafka `4.4.0` (`sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f`);
   - PostgreSQL `19` + pgvector `1.0` (`pgvector/pgvector:1.0.0-pg19@sha256:982950097fbc56a7e66f3e2a064d767c7421bd58cf879d9ea1e4be403e2bb837`).
 - Fixture and reference validation:
-  - `crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml` mirrors `deploy/xtdb/config.yaml` (Kafka log + S3 storage + shared `diskCache`) with small `rowsPerBlock`/`flushDuration` values so block upload and compaction metrics advance within the test window;
+  - `crates/xfeat-test-support/tests/fixtures/xtdb-xf9.yaml` mirrors `deploy/xtdb/config.yaml` (Kafka log + S3 storage + shared `diskCache`) with small `rowsPerBlock`/`flushDuration` values so block upload and compaction metrics advance within the test window;
   - the full `docs/reference/database/postgres-schema.sql` (`bootstrap.sql` as superuser, then `migration.sql` as `xfeat_owner`) was loaded without errors on PostgreSQL 19 and its functions were exercised by the spike (`mark_organization_purging`, `create_erasure_request`, `advance_erasure_request`, `record_organization_xtdb_storage_kms_key_reference`, `purge_organization`);
   - `organization_controls` (the XTDB organization control document read before `ERASE`) was added to `docs/reference/database/xtdb-schema.sql` and `docs/domain-model.md` in the same change;
   - the XTDB reference schema's `organization_<uuid_with_underscores>` naming, `organizations/<organization_id>` S3 prefix and Kafka topic names from `attach` examples were used unchanged;
@@ -38,23 +38,25 @@
 
 ## Reproduction
 
-From the repository root (requires Docker; starts dedicated ephemeral XF-9 containers/volumes, runs the WORM, purge and restore tests sequentially, then removes all containers and volumes):
+> **Historical note (migrated by XF-160):** The evidence below was recorded from the original XF-9 spike harness, which used `mise run spike:xf9:test`, `crates/xfeat-store/tests/spike.rs`, `crates/xfeat-store/tests/fixtures/xtdb-xf9.yaml` and `#[ignore]`/`--ignored` test flags. The permanent suite is now `mise run test:system:backup-restore`, driven by `crates/xfeat-system-tests/tests/backup_restore.rs` with the shared fixture `crates/xfeat-test-support/tests/fixtures/xtdb-xf9.yaml`. The recorded excerpts and outcome below are preserved verbatim and are not proof that the migrated suite has been executed. `[REQUIRES VERIFICATION]` The migrated suite has not yet been executed on a Linux x86_64 Docker host.
+
+From the repository root (requires Linux x86_64 and Docker with at least 5 GiB free disk; starts dedicated ephemeral test containers/volumes, runs the WORM, purge and restore tests sequentially, then removes all containers and volumes):
 
 ```bash
-mise run spike:xf9:test
+mise run test:system:backup-restore
 mise run check
 ```
 
-`mise run spike:xf9:test` creates the data and WORM SeaweedFS instances, Kafka, PostgreSQL with WAL archiving, and XTDB, loads the full PostgreSQL reference schema, then executes:
+`mise run test:system:backup-restore` creates the data and WORM SeaweedFS instances, Kafka, PostgreSQL with WAL archiving, and XTDB, loads the full PostgreSQL reference schema, then builds and runs:
 
 ```bash
-cargo test -p xfeat-store --lib
-cargo test -p xfeat-store --test spike worm_object_lock_and_signed_segments -- --ignored --exact --nocapture
-cargo test -p xfeat-store --test spike organization_purge_and_async_detach -- --ignored --exact --nocapture
-cargo test -p xfeat-store --test spike backup_restore_erasure_ledger_replay -- --ignored --exact --nocapture
+mise exec -- cargo test --locked -p xfeat-store --lib
+mise exec -- cargo test --locked -p xfeat-system-tests --test backup_restore worm_object_lock_and_signed_segments -- --exact --nocapture
+mise exec -- cargo test --locked -p xfeat-system-tests --test backup_restore organization_purge_and_async_detach -- --exact --nocapture
+mise exec -- cargo test --locked -p xfeat-system-tests --test backup_restore backup_restore_erasure_ledger_replay -- --exact --nocapture
 ```
 
-The key output excerpts are below and the run is reproducible with `mise run spike:xf9:test`. The operational procedure is in the [Disaster Recovery Runbook](../process/dr-runbook.md).
+The permanent driver lives in `crates/xfeat-system-tests/tests/backup_restore.rs`; the task starts one shared stack in `target/system-tests/backup-restore-<token>` and runs each of the three tests in order with `--exact --nocapture` from that work directory. The key output excerpts from the recorded XF-9 run are below; the current suite is reproducible with `mise run test:system:backup-restore` on a supported Linux x86_64 Docker host. The operational procedure is in the [Disaster Recovery Runbook](../process/dr-runbook.md).
 
 ## Evidence
 
@@ -140,6 +142,7 @@ Remaining `[REQUIRES VERIFICATION]` / follow-ups:
 - **ERASE GC horizon (`XF-43`, `XF-9` follow-up):** for subject `ERASE`, superseded XTDB object-store files still containing erased bytes remain until XTDB GC (`blocksToKeep`/`garbageLifetime`); organization purge covers physical prefix deletion after `DETACH` teardown. The purge SLA implementation must choose and verify the GC horizon or prefix cleanup where physical destruction is claimed.
 - **Restore automation (`XF-43`, `XF-60`):** production restore must use the signed roles/functions and `finalize_erased_user_if_orphaned` as applicable, reconstruct erasure bookkeeping/tombstones from verified ledger events, and enforce `backup_retention_days <= 30`; the spike exercised direct SQL as superuser for the replay prototype. Measure actual profile RPO/RTO in the deploy drill.
 - **Kafka log persistence:** confirmed that the pinned `apache/kafka:4.4.0` image defaults to `/tmp/kafka-logs`; the dev compose configuration now sets `KAFKA_LOG_DIRS=/var/lib/kafka/data`. Verify production deployment manifests use the same persistent log directory before relying on Kafka volume backups.
+- **Migrated suite execution (`XF-160`):** `[REQUIRES VERIFICATION]` execute `mise run test:system:backup-restore` on a supported Linux x86_64 Docker host with at least 5 GiB free disk; the recorded evidence above came from the original XF-9 spike harness, not the migrated suite.
 
 ## Clearance records
 
