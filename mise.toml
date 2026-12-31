@@ -134,9 +134,19 @@ run = "cargo fmt --all -- --check"
 description = "Run Clippy on the workspace with warnings denied"
 run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 
-[tasks."rust:test"]
-description = "Run Rust library and binary unit tests"
+[tasks."test:unit"]
+description = "Run unit tests across the workspace (Docker-free)"
+tags = ["test"]
 run = "cargo test --locked --workspace --lib --bins"
+
+[tasks.test]
+description = "Run unit and integration test layers"
+tags = ["test"]
+run = ["mise run test:unit", "mise run test:integration"]
+
+[tasks."rust:test"]
+description = "Run Rust library and binary unit tests (delegates to test:unit)"
+run = "mise run test:unit"
 
 [tasks."rust:build"]
 description = "Build the Rust workspace"
@@ -144,7 +154,7 @@ run = "cargo build --locked --workspace"
 
 [tasks."rust:check"]
 description = "Run Rust formatting check, Clippy and library and binary unit tests"
-run = ["mise run rust:fmt:check", "mise run rust:clippy", "mise run rust:test"]
+run = ["mise run rust:fmt:check", "mise run rust:clippy", "mise run test:unit"]
 
 [tasks.fmt]
 description = "Format Markdown, JSON, SQL, Rust and mise configuration"

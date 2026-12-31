@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+#MISE description="Run integration test targets across the workspace (forwards cargo arguments)"
+#MISE tags=["test"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
+
+mise exec -- cargo test --locked --test '*' "$@"
