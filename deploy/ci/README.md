@@ -21,9 +21,6 @@ The `integration` matrix contains:
 - `test:integration -- -p xfeat-pg`
 - `spike:xf17:test`
 - `test:integration -- -p xfeat-server`
-- `spike:xf21:test`
-- `spike:xf22:test`
-- `spike:xf23:test`
 
 Each matrix entry gets its own ephemeral `ubuntu-latest` runner, so PostgreSQL/XTDB containers and host ports do not conflict across tasks, and one failing harness does not cancel the others.
 
