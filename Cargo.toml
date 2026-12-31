@@ -11,6 +11,7 @@ members = [
     "crates/xfeat-secrets",
     "crates/xfeat-server",
     "crates/xfeat-store",
+    "crates/xfeat-test-support",
     "crates/xfeat-ui",
     "crates/xfeat-web",
     "crates/xfeat-worker",
@@ -65,6 +66,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 ] }
 tar = "0.4.46"
 tempfile = "3.27.0"
+testcontainers = { version = "=0.29.2", default-features = false, features = ["ring", "watchdog", "http_wait_plain"] }
 time = "0.3.55"
 tokio = "1.55.1"
 tokio-postgres = { version = "0.7.19", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"] }
@@ -88,6 +90,7 @@ xfeat-proto = { path = "crates/xfeat-proto" }
 xfeat-runtime = { path = "crates/xfeat-runtime" }
 xfeat-secrets = { path = "crates/xfeat-secrets" }
 xfeat-store = { path = "crates/xfeat-store" }
+xfeat-test-support = { path = "crates/xfeat-test-support" }
 xfeat-ui = { path = "crates/xfeat-ui" }
 xfeat-xtdb = { path = "crates/xfeat-xtdb" }
 
