@@ -60,7 +60,8 @@ jobs:
 
   compose:
     name: Dev stack health (ubuntu-latest)
-    # Only when the stack definition changes; containerized integration coverage runs in the integration matrix.
+    # Only when the stack definition changes (dev-stack paths or this workflow change, or workflow_dispatch).
+    # Kept for dev-stack health (the six-service Compose stack), independent of the self-contained test fixtures.
     needs: changes
     if: needs.changes.outputs.dev_stack == 'true'
     runs-on: ubuntu-latest
@@ -112,17 +113,46 @@ jobs:
       fail-fast: false
       matrix:
         # Verified integration suites on hosted ubuntu-latest (Docker Engine + Compose preinstalled;
-        # xfeat-secrets and xfeat-git are Docker-free host suites).
-        # Excluded for now: test:system:sandbox-linux, test:system:git-sandbox, test:system:pause-resume, test:system:backup-restore,
-        # test:system:web and test:system:macos-microvm (KVM/gVisor/macOS microVM, heavy or unverified;
-        # see deploy/ci/README.md and ADR-0021).
+        # xfeat-test-support owns the shared fixture targets kafka, postgres, seaweedfs, stacks and xtdb;
+        # xfeat-secrets and xfeat-git are Docker-free host suites). One ephemeral job per crate.
+        # Excluded system suites stay manual: test:system:sandbox-linux and test:system:git-sandbox
+        # (KVM/gVisor, Kata devices), test:system:pause-resume (Linux x86_64 Docker, rootless user
+        # namespaces for gVisor runsc; unverified on hosted), test:system:backup-restore (direct
+        # Docker run, five containers, seven named volumes, WORM restore, 5 GiB free disk; unverified
+        # on hosted), test:system:web (macOS Darwin, Playwright/Caddy/brotli, nightly Rust/WASM
+        # tools, GUI/GPU; unverified on hosted macOS) and test:system:macos-microvm (macOS arm64
+        # krunkit, no nested virtualization). See deploy/ci/README.md and ADR-0021/ADR-0022.
         task:
+          - test:integration -- -p xfeat-test-support
           - test:integration -- -p xfeat-pg
           - test:integration -- -p xfeat-xtdb
           - test:integration -- -p xfeat-store
           - test:integration -- -p xfeat-secrets
           - test:integration -- -p xfeat-git
           - test:integration -- -p xfeat-server
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+        with:
+          version: "2026.12.19"
+          cache: true
+      - name: Run ${{ matrix.task }}
+        run: mise run ${{ matrix.task }}
+
+  system:
+    name: System (${{ matrix.task }})
+    # Hosted-verifiable system suites only: test:system:smoke, registered in
+    # mise-tasks/test/system/_default hosted_suites=(smoke). KVM/gVisor/macOS microVM suites
+    # stay manual and excluded (see deploy/ci/README.md and ADR-0021/ADR-0022).
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        task:
+          - test:system:smoke
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
