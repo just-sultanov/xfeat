@@ -28,7 +28,7 @@ Each matrix entry gets its own ephemeral `ubuntu-latest` runner, so PostgreSQL/X
 
 These suites are not in the hosted integration matrix yet:
 
-- `test:system:sandbox-linux`, `test:system:git-sandbox`, `test:system:pause-resume`, `test:system:backup-restore`, `test:system:web` and `spike:xf13:test` need KVM/gVisor, a macOS microVM (`libkrun`/`krunkit`) or heavy resources, or have not been verified on hosted runners.
+- `test:system:sandbox-linux`, `test:system:git-sandbox`, `test:system:pause-resume`, `test:system:backup-restore`, `test:system:web` and `test:system:macos-microvm` need KVM/gVisor, a macOS microVM (`libkrun`/`krunkit`) or heavy resources, or have not been verified on hosted runners.
 
 ## Hosted runner capabilities and limits
 

@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+#MISE description="Run macOS libkrun/krunkit microVM system tests"
+#MISE tags=["test"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
+. mise-tasks/test/system/_lib.sh
+
+redact="$repository_root/mise-tasks/evidence/redact"
+
+fetch_pinned() {
+  local url="$1"
+  local expected="$2"
+  local destination="$3"
+  if [ ! -f "$destination" ]; then
+    local partial="${destination}.part"
+    if ! curl -fsSL "$url" -o "$partial"; then
+      rm -f -- "$partial" || true
+      xfeat_system_error "failed to download $url"
+      exit 1
+    fi
+    local partial_actual
+    partial_actual="$(shasum -a 256 "$partial" | awk '{print $1}')"
+    if [ "$partial_actual" != "$expected" ]; then
+      rm -f -- "$partial" || true
+      xfeat_system_error "checksum mismatch for downloaded $destination: $partial_actual"
+      exit 1
+    fi
+    mv "$partial" "$destination"
+  fi
+  local actual
+  actual="$(shasum -a 256 "$destination" | awk '{print $1}')"
+  if [ "$actual" != "$expected" ]; then
+    xfeat_system_error "checksum mismatch for cached $destination: $actual"
+    exit 1
+  fi
+}
+
+locate_test_binary() {
+  python3 -c '
+import json, sys
+name = sys.argv[1]
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    if (
+        message.get("reason") == "compiler-artifact"
+        and message.get("profile", {}).get("test")
+        and message.get("target", {}).get("name") == name
+        and message.get("executable")
+    ):
+        print(message["executable"])
+        break
+' "$1"
+}
+
+run_krunkit_pids() {
+  local marker="$1"
+  ps -axo pid=,command= 2>/dev/null | awk -v marker="$marker" '
+    index($0, marker) > 0 && $0 ~ /(^|[[:space:]\/])krunkit([[:space:]]|$)/ { print $1 }
+  ' || true
+}
+
+main() {
+  token=""
+  work_directory=""
+  container_name=""
+
+  xfeat_system_require_command uname || exit 1
+  xfeat_system_require_os Darwin arm64 || exit 1
+
+  local tool
+  for tool in git mise curl shasum tar gzip file awk id python3 docker cargo rustc zig rm mkdir cp mv chmod tee ps grep sleep sw_vers install od tr basename cat; do
+    xfeat_system_require_command "$tool" || exit 1
+  done
+
+  xfeat_system_require_docker || exit 1
+
+  if ! command -v krunkit >/dev/null 2>&1; then
+    xfeat_system_error "missing required command: krunkit; install it with: brew install krunkit"
+    exit 1
+  fi
+  if ! krunkit --version >/dev/null 2>&1; then
+    xfeat_system_error "krunkit --version failed; reinstall with: brew install krunkit (verify codesign and clear the com.apple.quarantine attribute if macOS blocks it)"
+    exit 1
+  fi
+
+  local guest_probe="crates/xfeat-sandbox/guest/xf13_probe.c"
+  if [ ! -f "$guest_probe" ]; then
+    xfeat_system_error "guest probe source is missing: $guest_probe"
+    exit 1
+  fi
+
+  # shellcheck disable=SC2329 # invoked by the EXIT and signal traps inside main
+  cleanup() {
+    local status="${1:-$?}"
+    trap - EXIT INT TERM HUP
+
+    if [ -n "${work_directory:-}" ]; then
+      local krunkit_pids
+      krunkit_pids="$(run_krunkit_pids "$work_directory")"
+      if [ -n "$krunkit_pids" ]; then
+        local krunkit_pid
+        for krunkit_pid in $krunkit_pids; do
+          case "$krunkit_pid" in
+            '' | *[!0-9]*) continue ;;
+          esac
+          kill "$krunkit_pid" 2>/dev/null || true
+        done
+        local attempt=0
+        while [ "$attempt" -lt 20 ]; do
+          krunkit_pids="$(run_krunkit_pids "$work_directory")"
+          if [ -z "$krunkit_pids" ]; then
+            break
+          fi
+          sleep 0.05
+          attempt=$((attempt + 1))
+        done
+        for krunkit_pid in $krunkit_pids; do
+          case "$krunkit_pid" in
+            '' | *[!0-9]*) continue ;;
+          esac
+          kill -9 "$krunkit_pid" 2>/dev/null || true
+        done
+      fi
+    fi
+
+    case "${container_name:-}" in
+      xfeat-system-macos-microvm-*-build)
+        docker rm -f "$container_name" >/dev/null 2>&1 || true
+        ;;
+    esac
+    case "${work_directory:-}" in
+      "$repository_root"/target/system-tests/macos-microvm-*)
+        if [ -d "$work_directory" ]; then
+          if ! rm -rf -- "$work_directory"; then
+            xfeat_system_error "failed to remove work directory: $work_directory"
+          fi
+        fi
+        ;;
+    esac
+    exit "$status"
+  }
+  trap cleanup EXIT
+  trap 'cleanup 130' INT
+  trap 'cleanup 143' TERM
+  trap 'cleanup 129' HUP
+
+  umask 077
+
+  alpine_image='alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e'
+  linux_virt_url='https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/linux-virt-7.3.11-r0.apk'
+  linux_virt_sha256='4562d3208109d16b778cc01842be2c3372d4b7a9d57c34b410e130fd27ac74ee'
+  systemd_boot_url='https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64/systemd-boot-262.2-r0.apk'
+  systemd_boot_sha256='49e974bf273e1d9ff3c2670b93079e3771e1a230d367a5ca3d68cb06bbc199f7'
+
+  token="$(xfeat_system_token)" || exit 1
+  work_directory="$repository_root/target/system-tests/macos-microvm-$token"
+  container_name="xfeat-system-macos-microvm-$token-build"
+
+  mkdir -p "$work_directory/rootfs/lib/modules" \
+    "$work_directory/esp/EFI/BOOT" \
+    "$work_directory/esp/loader/entries" \
+    "$work_directory/bin"
+
+  fetch_pinned "$linux_virt_url" "$linux_virt_sha256" "$work_directory/linux-virt.apk"
+  fetch_pinned "$systemd_boot_url" "$systemd_boot_sha256" "$work_directory/systemd-boot.apk"
+
+  sw_vers
+  uname -m
+  id -u
+  krunkit --version
+  mise exec -- cargo --version
+  mise exec -- zig version
+
+  tar -xzf "$work_directory/systemd-boot.apk" -C "$work_directory" usr/lib/systemd/boot/efi/systemd-bootaa64.efi
+  cp "$work_directory/usr/lib/systemd/boot/efi/systemd-bootaa64.efi" "$work_directory/esp/EFI/BOOT/BOOTAA64.EFI"
+  tar -xzf "$work_directory/linux-virt.apk" -C "$work_directory" boot/vmlinuz-virt
+  cp "$work_directory/boot/vmlinuz-virt" "$work_directory/esp/vmlinuz-virt"
+  for module in \
+    kernel/drivers/virtio/virtio_mmio.ko.gz \
+    kernel/net/vmw_vsock/vsock.ko.gz \
+    kernel/net/vmw_vsock/vmw_vsock_virtio_transport_common.ko.gz \
+    kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz; do
+    name="$(basename "${module%.gz}")"
+    tar -xzf "$work_directory/linux-virt.apk" -O "lib/modules/7.3.11-0-virt/$module" | gzip -dc > "$work_directory/rootfs/lib/modules/$name"
+  done
+
+  mise exec -- zig cc -target aarch64-linux-musl -static -Os \
+    -o "$work_directory/rootfs/init" \
+    crates/xfeat-sandbox/guest/xf13_probe.c
+  file "$work_directory/rootfs/init"
+
+  (cd "$work_directory/rootfs" && tar --format newc -cf ../initrd.cpio \
+    init lib lib/modules \
+    lib/modules/virtio_mmio.ko \
+    lib/modules/vsock.ko \
+    lib/modules/vmw_vsock_virtio_transport_common.ko \
+    lib/modules/vmw_vsock_virtio_transport.ko)
+  gzip -9 -c "$work_directory/initrd.cpio" > "$work_directory/esp/initrd"
+
+  cat > "$work_directory/esp/loader/loader.conf" <<'EOF'
+default xfeat
+timeout 0
+EOF
+  cat > "$work_directory/esp/loader/entries/xfeat.conf" <<'EOF'
+title XFeat XF-13 probe
+linux /vmlinuz-virt
+initrd /initrd
+options console=hvc0 rdinit=/init panic=-1
+EOF
+
+  docker run --rm --name "$container_name" -v "$work_directory:/work" -w /work "$alpine_image" sh -c '
+  set -eu
+  apk add --no-cache -q mtools dosfstools sgdisk
+  mtools --version | head -1
+  mkfs.fat --version 2>&1 | head -1 || true
+  sgdisk --version
+  rm -f esp.img disk.img
+  truncate -s 80M esp.img
+  mkfs.vfat -F 32 esp.img >/dev/null
+  mcopy -s -i esp.img esp/EFI esp/vmlinuz-virt esp/initrd esp/loader ::/
+  truncate -s 96M disk.img
+  sgdisk -Z disk.img >/dev/null
+  sgdisk -n 1:2048:+80M -t 1:ef00 -c 1:XFEATESP disk.img >/dev/null
+  dd if=esp.img of=disk.img bs=512 seek=2048 conv=notrunc status=none
+'
+
+  local config_file="$work_directory/config.json"
+  printf '{\n  "token": "%s",\n  "disk_image": "disk.img"\n}\n' "$token" > "$config_file"
+  chmod 0600 "$config_file"
+
+  mise exec -- cargo test --locked -p xfeat-sandbox --lib
+
+  local test_binary
+  test_binary="$(
+    mise exec -- cargo test --locked -p xfeat-system-tests --test macos_microvm --no-run --message-format=json \
+      | locate_test_binary macos_microvm
+  )"
+  if [ -z "$test_binary" ] || [ ! -x "$test_binary" ]; then
+    xfeat_system_error "could not locate the macos_microvm test binary"
+    exit 1
+  fi
+  install -m 0755 "$test_binary" "$work_directory/bin/macos-microvm-test"
+
+  local test_log="$work_directory/test.log"
+  : > "$test_log"
+  local test_status=0
+  set +e
+  (
+    cd "$work_directory"
+    "$work_directory/bin/macos-microvm-test" --nocapture
+  ) 2>&1 | "$redact" | tee -a "$test_log"
+  test_status="${PIPESTATUS[0]}"
+  set -e
+  if [ "$test_status" -ne 0 ]; then
+    xfeat_system_error "macos microvm system tests failed with status $test_status"
+    exit "$test_status"
+  fi
+  if ! grep -Fq 'test result: ok. 2 passed; 0 failed; 0 ignored' "$test_log"; then
+    xfeat_system_error "macos microvm system tests did not report 2 passed; 0 failed; 0 ignored"
+    exit 1
+  fi
+  printf '%s\n' 'test:system:macos-microvm: ok' | tee -a "$test_log"
+  exit 0
+}
+
+main "$@" 2>&1 | "$redact"
