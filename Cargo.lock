@@ -8861,6 +8861,7 @@ dependencies = [
  "sqlx",
  "testcontainers",
  "tokio",
+ "tokio-postgres",
 ]
 
 [[package]]
