@@ -1,6 +1,6 @@
 'use strict';
 
-// XF-10 browser spike for GPUI 0.3.0 Web WASM.
+// XF-10 web system test for GPUI 0.3.0 Web WASM (mise run test:system:web).
 // Requires Playwright (pinned in mise.toml) and the browsers installed with:
 //   mise exec -- playwright install chromium firefox
 
@@ -9,7 +9,11 @@ const os = require('os');
 const path = require('path');
 const { chromium, firefox } = require('playwright');
 
-const baseUrl = process.env.XFEAT_WEB_URL || 'http://127.0.0.1:8787/index.html';
+const baseUrl = process.env.XFEAT_WEB_URL;
+if (!baseUrl) {
+  console.error('XFEAT_WEB_URL is required; set it to the served index.html URL');
+  process.exit(1);
+}
 const browsers = (process.env.XFEAT_WEB_BROWSERS || 'chromium,firefox')
   .split(',')
   .map((value) => value.trim())
@@ -314,27 +318,35 @@ async function runBrowser(name, launchOptions, contextOptions, configureContext)
   }
 
   if (browsers.includes('firefox')) {
-    const firefoxHome = path.resolve('target/xf10-web/firefox-home');
-    fs.mkdirSync(firefoxHome, { recursive: true });
-    const firefoxEnv =
-      process.platform === 'darwin'
-        ? { ...process.env, CFFIXED_USER_HOME: firefoxHome, HOME: firefoxHome }
-        : process.env;
-    try {
-      results.push(
-        await runBrowser(
-          'firefox',
-          {
-            headless: true,
-            env: firefoxEnv,
-            firefoxUserPrefs: { 'dom.events.testing.asyncClipboard': true },
-          },
-          { viewport: { width: 1280, height: 800 } },
-          async () => {},
-        ),
-      );
-    } catch (error) {
-      failures.push({ browser: 'firefox', error: error.stack || error.message });
+    const firefoxHome = process.env.XFEAT_WEB_FIREFOX_HOME;
+    if (!firefoxHome) {
+      failures.push({
+        browser: 'firefox',
+        error: 'XFEAT_WEB_FIREFOX_HOME is required; set it to a writable directory under the test work directory',
+      });
+    } else {
+      const resolvedFirefoxHome = path.resolve(firefoxHome);
+      fs.mkdirSync(resolvedFirefoxHome, { recursive: true });
+      const firefoxEnv =
+        process.platform === 'darwin'
+          ? { ...process.env, CFFIXED_USER_HOME: resolvedFirefoxHome, HOME: resolvedFirefoxHome }
+          : process.env;
+      try {
+        results.push(
+          await runBrowser(
+            'firefox',
+            {
+              headless: true,
+              env: firefoxEnv,
+              firefoxUserPrefs: { 'dom.events.testing.asyncClipboard': true },
+            },
+            { viewport: { width: 1280, height: 800 } },
+            async () => {},
+          ),
+        );
+      } catch (error) {
+        failures.push({ browser: 'firefox', error: error.stack || error.message });
+      }
     }
   }
 

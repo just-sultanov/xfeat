@@ -1,6 +1,6 @@
 # Spike and clearance evidence
 
-Evidence for `XF-<N>` spikes, start gates, and clearance checks lives in `docs/spikes/XF-<N>.md`, one English file per task, committed with the code and configuration it describes. Reports contain concise excerpts and the reproducible command; raw logs, screenshots and binary dumps are **not committed** to the repository. Put transient output under `target/` (for example the UI spike under `target/xf10-web/`) and add it to the PR or issue only after redaction.
+Evidence for `XF-<N>` spikes, start gates, and clearance checks lives in `docs/spikes/XF-<N>.md`, one English file per task, committed with the code and configuration it describes. Reports contain concise excerpts and the reproducible command; raw logs, screenshots and binary dumps are **not committed** to the repository. Put transient output under `target/` (for example the web suite under `target/system-tests/web-<token>/`) and add it to the PR or issue only after redaction.
 
 Each file contains:
 

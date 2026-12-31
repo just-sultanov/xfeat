@@ -160,7 +160,5 @@ fn shared_screen_keyboard_focus_a11y_and_clipboard(ctx: &mut gpui::TestAppContex
         tree.contains(r#""selected": true"#),
         "tree lacks selected row: {tree}"
     );
-    if std::env::var_os("XFEAT_XF10_PRINT_A11Y").is_some() {
-        println!("XF10_A11Y_TREE {tree}");
-    }
+    println!("XF10_A11Y_TREE {tree}");
 }
