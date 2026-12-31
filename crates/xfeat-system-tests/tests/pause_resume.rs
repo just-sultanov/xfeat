@@ -1,7 +1,11 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
 use std::error::Error;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio_postgres::{Client, NoTls};
@@ -34,14 +38,40 @@ fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
 }
 
-fn env_or(name: &str, default: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| default.to_string())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseResumeConfig {
+    pg_port: u16,
+    pg_password: String,
+    xtdb_port: u16,
+    s3_url: String,
+    s3_region: String,
+    s3_access_key: String,
+    s3_secret_key: String,
 }
 
-fn env_u16(name: &str, default: u16) -> u16 {
-    env_or(name, &default.to_string())
-        .parse()
-        .unwrap_or(default)
+fn work_root() -> Result<PathBuf, TestError> {
+    std::env::current_dir().map_err(|error| {
+        test_error(format!(
+            "failed to resolve the pause-resume system test work directory: {error}"
+        ))
+    })
+}
+
+fn load_config() -> Result<PauseResumeConfig, TestError> {
+    let config_path = work_root()?.join("config.json");
+    let contents = fs::read_to_string(&config_path).map_err(|error| {
+        test_error(format!(
+            "failed to read {}: {error}; run mise run test:system:pause-resume",
+            config_path.display()
+        ))
+    })?;
+    serde_json::from_str(&contents).map_err(|error| {
+        test_error(format!(
+            "invalid {}: {error}; run mise run test:system:pause-resume",
+            config_path.display()
+        ))
+    })
 }
 
 fn short_id() -> String {
@@ -69,12 +99,13 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 async fn pg_connect() -> Result<Client, TestError> {
+    let pause_config = load_config()?;
     let mut config = tokio_postgres::Config::new();
     config
         .host("127.0.0.1")
-        .port(env_u16("XFEAT_XF8_PG_PORT", 35432))
+        .port(pause_config.pg_port)
         .user("xfeat")
-        .password(env_or("XFEAT_XF8_PG_PASSWORD", "xfeat-dev-local-postgres"))
+        .password(pause_config.pg_password)
         .dbname("xfeat")
         .application_name("xfeat-worker-xf8-spike");
     let (client, connection) = config.connect(NoTls).await?;
@@ -85,10 +116,11 @@ async fn pg_connect() -> Result<Client, TestError> {
 }
 
 async fn xtdb_admin_connect(database: &str) -> Result<Client, TestError> {
+    let pause_config = load_config()?;
     let mut config = tokio_postgres::Config::new();
     config
         .host("127.0.0.1")
-        .port(env_u16("XFEAT_XF8_XTDB_PORT", 35436))
+        .port(pause_config.xtdb_port)
         .user("xtdb")
         .dbname(database)
         .application_name("xfeat-worker-xf8-spike");
@@ -100,10 +132,11 @@ async fn xtdb_admin_connect(database: &str) -> Result<Client, TestError> {
 }
 
 async fn xtdb_client(database: &str) -> Result<XtdbClient, TestError> {
+    let pause_config = load_config()?;
     let mut config = tokio_postgres::Config::new();
     config
         .host("127.0.0.1")
-        .port(env_u16("XFEAT_XF8_XTDB_PORT", 35436))
+        .port(pause_config.xtdb_port)
         .user("xtdb")
         .dbname(database)
         .application_name("xfeat-worker-xf8-spike");
@@ -111,11 +144,12 @@ async fn xtdb_client(database: &str) -> Result<XtdbClient, TestError> {
 }
 
 fn data_s3() -> Result<S3Client, TestError> {
+    let pause_config = load_config()?;
     let config = S3Config {
-        endpoint: env_or("XFEAT_XF8_S3_URL", "http://127.0.0.1:38333"),
-        region: "us-east-1".to_string(),
-        access_key_id: env_or("XFEAT_XF8_S3_ACCESS_KEY", "xfeat-dev-s3-access-key"),
-        secret_access_key: env_or("XFEAT_XF8_S3_SECRET_KEY", "xfeat-dev-s3-secret-key"),
+        endpoint: pause_config.s3_url,
+        region: pause_config.s3_region,
+        access_key_id: pause_config.s3_access_key,
+        secret_access_key: pause_config.s3_secret_key,
         bucket: "xfeat-blobs".to_string(),
     };
     Ok(S3Client::new(config)?)
@@ -649,14 +683,13 @@ fn pause_request(context: &TestContext, node_id: Uuid, fencing_token: i64) -> Pa
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack and gVisor rootfs built by mise run spike:xf8:test"]
 async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_release() -> TestResult
 {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;
-    let runsc = PathBuf::from(env_or("XFEAT_XF8_RUNSC", "target/xf8-spike/gvisor/runsc"));
-    let rootfs = PathBuf::from(env_or("XFEAT_XF8_ROOTFS", "target/xf8-spike/rootfs"));
-    let work_dir = PathBuf::from(env_or("XFEAT_XF8_WORK_DIR", "target/xf8-spike"));
+    let work_dir = work_root()?;
+    let runsc = work_dir.join("gvisor").join("runsc");
+    let rootfs = work_dir.join("rootfs");
     let sandboxes_dir = work_dir.join("sandboxes");
     let (uid, gid) = current_uid_gid().map_err(|error| test_error(error.to_string()))?;
     let session_id = format!("session-{}", Uuid::now_v7());
@@ -1015,7 +1048,6 @@ async fn pause_resume_on_second_node_without_orphaned_snapshot_or_early_lease_re
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot() -> TestResult {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;
@@ -1089,7 +1121,6 @@ async fn pause_failure_before_xtdb_commit_keeps_lease_and_compensates_snapshot()
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn observer_failures_before_xtdb_commit_compensate_snapshot_and_keep_lease() -> TestResult {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;
@@ -1147,7 +1178,6 @@ async fn observer_failures_before_xtdb_commit_compensate_snapshot_and_keep_lease
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failure() -> TestResult {
     let context = setup_context("pending").await?;
     let s3 = data_s3()?;
@@ -1241,7 +1271,6 @@ async fn projector_fallback_pins_snapshot_and_keeps_lease_on_after_commit_failur
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn preapproved_pause_lost_wakeup_queues_without_waiting() -> TestResult {
     let context = setup_context("approved").await?;
     let s3 = data_s3()?;
@@ -1283,7 +1312,6 @@ async fn preapproved_pause_lost_wakeup_queues_without_waiting() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the XF-8 spike stack built by mise run spike:xf8:test"]
 async fn rejected_approval_pause_fails_run_and_releases_lease() -> TestResult {
     let context = setup_context("rejected").await?;
     let s3 = data_s3()?;

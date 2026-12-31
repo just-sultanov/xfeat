@@ -1,0 +1,368 @@
+#!/usr/bin/env bash
+#MISE description="Run Linux x86_64 gVisor pause/resume system tests"
+#MISE tags=["test"]
+set -euo pipefail
+
+repository_root="$(git rev-parse --show-toplevel)"
+cd "$repository_root"
+. mise-tasks/test/system/_lib.sh
+
+redact="$repository_root/mise-tasks/evidence/redact"
+
+fetch_pinned() {
+  local url="$1"
+  local expected="$2"
+  local destination="$3"
+  if [ ! -f "$destination" ]; then
+    local partial="${destination}.part"
+    curl -fsSL "$url" -o "$partial"
+    local partial_actual
+    partial_actual="$(sha256sum "$partial" | awk '{print $1}')"
+    if [ "$partial_actual" != "$expected" ]; then
+      rm -f -- "$partial" || true
+      xfeat_system_error "checksum mismatch for downloaded $destination: $partial_actual"
+      exit 1
+    fi
+    mv "$partial" "$destination"
+  fi
+  local actual
+  actual="$(sha256sum "$destination" | awk '{print $1}')"
+  if [ "$actual" != "$expected" ]; then
+    xfeat_system_error "checksum mismatch for cached $destination: $actual"
+    exit 1
+  fi
+}
+
+locate_test_binary() {
+  python3 -c '
+import json, sys
+name = sys.argv[1]
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    if (
+        message.get("reason") == "compiler-artifact"
+        and message.get("profile", {}).get("test")
+        and message.get("target", {}).get("name") == name
+        and message.get("executable")
+    ):
+        print(message["executable"])
+        break
+' "$1"
+}
+
+resolve_host_port() {
+  local container="$1"
+  local container_port="$2"
+  local mapping
+  local port
+  mapping="$(docker port "$container" "${container_port}/tcp" 2>/dev/null | awk 'NR == 1 { print }' || true)"
+  case "$mapping" in
+    *:*)
+      port="${mapping##*:}"
+      case "$port" in
+        '' | *[!0-9]*)
+          xfeat_system_error "failed to resolve host port for $container:$container_port from '$mapping'"
+          return 1
+          ;;
+      esac
+      printf '%s\n' "$port"
+      ;;
+    *)
+      xfeat_system_error "failed to resolve host port for $container:$container_port from '$mapping'"
+      return 1
+      ;;
+  esac
+}
+
+wait_ready() {
+  local name="$1"
+  local url="$2"
+  local attempt=0
+  while [ "$attempt" -lt 90 ]; do
+    attempt=$((attempt + 1))
+    if curl -sf --max-time 3 "$url" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  xfeat_system_error "SeaweedFS master did not become ready at $url"
+  docker logs "$name" >&2 || true
+  return 1
+}
+
+wait_s3() {
+  local name="$1"
+  local port="$2"
+  local attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    local code
+    code="$(curl -s --max-time 3 -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/" || true)"
+    if [ "$code" = '403' ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  xfeat_system_error "SeaweedFS $name S3 gateway is not ready"
+  docker logs "$name" >&2 || true
+  return 1
+}
+
+wait_pg() {
+  local container="$1"
+  local attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    attempt=$((attempt + 1))
+    # The image entrypoint's temporary server listens on the Unix socket only,
+    # so `pg_isready -h 127.0.0.1` (TCP) ensures the later query runs against
+    # the final server.
+    if docker exec "$container" pg_isready -h 127.0.0.1 -U xfeat -d xfeat >/dev/null 2>&1 \
+      && docker exec "$container" psql -U xfeat -d xfeat -tAc 'SELECT 1' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+  done
+  xfeat_system_error "PostgreSQL did not accept SELECT 1 on database 'xfeat' within 60s"
+  docker logs "$container" >&2 || true
+  return 1
+}
+
+wait_xtdb() {
+  local container="$1"
+  local pgwire_port="$2"
+  local attempt=0
+  while [ "$attempt" -lt 90 ]; do
+    attempt=$((attempt + 1))
+    local logs
+    logs="$(docker logs "$container" 2>&1 || true)"
+    case "$logs" in
+      *'Node started'*)
+        if (exec 3<>"/dev/tcp/127.0.0.1/${pgwire_port}") 2>/dev/null; then
+          return 0
+        fi
+        ;;
+    esac
+    sleep 1
+  done
+  xfeat_system_error "XTDB did not become ready"
+  docker logs "$container" >&2 || true
+  return 1
+}
+
+main() {
+  token=""
+  work_directory=""
+  network=""
+  pg_container=""
+  seaweedfs_container=""
+  xtdb_container=""
+  local pg_port=""
+  local xtdb_port=""
+  local master_port=""
+  local s3_port=""
+
+  xfeat_system_require_os Linux x86_64 || exit 1
+
+  local tool
+  for tool in docker curl zig zstd python3 cargo sha256sum tar install file awk id git mise; do
+    xfeat_system_require_command "$tool" || exit 1
+  done
+
+  xfeat_system_require_docker || exit 1
+
+  token="$(xfeat_system_token)"
+  work_directory="$repository_root/target/system-tests/pause-resume-$token"
+  network="xfeat-system-pause-resume-$token-net"
+  pg_container="xfeat-system-pause-resume-$token-pg"
+  seaweedfs_container="xfeat-system-pause-resume-$token-seaweedfs"
+  xtdb_container="xfeat-system-pause-resume-$token-xtdb"
+
+  # shellcheck disable=SC2329 # invoked by the EXIT and signal traps inside main
+  cleanup() {
+    local status="${1:-$?}"
+    trap - EXIT INT TERM HUP
+    local container
+    for container in "$xtdb_container" "$seaweedfs_container" "$pg_container"; do
+      case "$container" in
+        xfeat-system-pause-resume-*-pg | xfeat-system-pause-resume-*-seaweedfs | xfeat-system-pause-resume-*-xtdb)
+          docker rm -f -v "$container" >/dev/null 2>&1 || true
+          ;;
+      esac
+    done
+    case "$network" in
+      xfeat-system-pause-resume-*-net)
+        docker network rm "$network" >/dev/null 2>&1 || true
+        ;;
+    esac
+    case "$work_directory" in
+      "$repository_root"/target/system-tests/pause-resume-*)
+        if [ -d "$work_directory" ]; then
+          rm -rf -- "$work_directory" || true
+        fi
+        ;;
+    esac
+    exit "$status"
+  }
+  trap cleanup EXIT
+  trap 'cleanup 130' INT
+  trap 'cleanup 143' TERM
+  trap 'cleanup 129' HUP
+
+  local gvisor_version='release-20261228.0'
+  local gvisor_url="https://github.com/gvisor/gvisor/releases/download/${gvisor_version}/gvisor-x86_64.tar.zstd"
+  local gvisor_sha256='aa9c5deff6f0c112ebccf9342ecf595a875e4a94fc576ae723cdec42a627834d'
+  local alpine_version='3.24.4'
+  local alpine_url="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-minirootfs-${alpine_version}-x86_64.tar.gz"
+  local alpine_sha256='cdaa38cb8de3537967ee5b6c9b6cd00cc962da2b018e6eea48696bb274923012'
+
+  local cache="$work_directory/cache"
+  mkdir -p "$cache" "$work_directory/bin"
+
+  local gvisor_archive="$cache/gvisor-x86_64-${gvisor_version}.tar.zstd"
+  local alpine_archive="$cache/alpine-minirootfs-${alpine_version}-x86_64.tar.gz"
+  fetch_pinned "$gvisor_url" "$gvisor_sha256" "$gvisor_archive"
+  fetch_pinned "$alpine_url" "$alpine_sha256" "$alpine_archive"
+
+  echo "test:system:pause-resume: gVisor $gvisor_version sha256=$gvisor_sha256"
+  echo "test:system:pause-resume: Alpine $alpine_version sha256=$alpine_sha256"
+
+  if [ ! -x "$work_directory/gvisor/runsc" ]; then
+    rm -rf "$work_directory/gvisor"
+    mkdir -p "$work_directory/gvisor"
+    tar --zstd -xf "$gvisor_archive" -C "$work_directory/gvisor"
+  fi
+
+  local rootfs="$work_directory/rootfs"
+  rm -rf "$rootfs" "$work_directory/sandboxes"
+  mkdir -p "$rootfs"
+  tar -xzf "$alpine_archive" -C "$rootfs"
+  mkdir -p "$rootfs/workspace" "$rootfs/run/xf8-host"
+  mise exec -- zig cc -target x86_64-linux-musl -static -Os \
+    -o "$work_directory/bin/xf8-session" \
+    crates/xfeat-worker/guest/xf8_session.c
+  install -m 0755 "$work_directory/bin/xf8-session" "$rootfs/xf8-session"
+  file "$work_directory/bin/xf8-session"
+
+  "$work_directory/gvisor/runsc" --version
+  mise exec -- rustc --version
+  mise exec -- cargo --version
+
+  mise exec -- cargo test --locked -p xfeat-runtime --lib
+  mise exec -- cargo test --locked -p xfeat-worker --lib
+
+  umask 077
+
+  local pg_password
+  local s3_access_key
+  local s3_secret_key
+  local s3_region
+  pg_password="$(xfeat_system_secret)"
+  s3_access_key="$(xfeat_system_secret)"
+  s3_secret_key="$(xfeat_system_secret)"
+  s3_region="xfeat-region-$(xfeat_system_random_hex 4)"
+
+  local pg_env_file="$work_directory/postgres.env"
+  local seaweedfs_env_file="$work_directory/seaweedfs.env"
+  printf 'POSTGRES_PASSWORD=%s\n' "$pg_password" >"$pg_env_file"
+  chmod 0600 "$pg_env_file"
+  printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\nS3_REGION=%s\n' \
+    "$s3_access_key" "$s3_secret_key" "$s3_region" >"$seaweedfs_env_file"
+  chmod 0600 "$seaweedfs_env_file"
+
+  docker network create \
+    --label xfeat.system.suite=pause-resume \
+    --label "xfeat.system.token=$token" \
+    "$network" >/dev/null
+
+  docker run -d --name "$pg_container" \
+    --label xfeat.system.suite=pause-resume \
+    --label "xfeat.system.token=$token" \
+    --network "$network" --network-alias postgres \
+    -p 127.0.0.1::5432 \
+    --env-file "$pg_env_file" \
+    -e POSTGRES_USER=xfeat \
+    -e POSTGRES_DB=xfeat \
+    "$(xfeat_system_image postgres)" >/dev/null
+  wait_pg "$pg_container"
+  pg_port="$(resolve_host_port "$pg_container" 5432)"
+
+  local bootstrap_sql="$work_directory/bootstrap.sql"
+  local migration_sql="$work_directory/migration.sql"
+  : >"$bootstrap_sql"
+  : >"$migration_sql"
+  awk -v bootstrap_sql="$bootstrap_sql" -v migration_sql="$migration_sql" '
+    /^-- migration.sql/ { in_migration = 1; print "SET ROLE xfeat_owner;" > migration_sql; next }
+    { if (in_migration) print > migration_sql; else print > bootstrap_sql }
+  ' docs/reference/database/postgres-schema.sql
+  docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$bootstrap_sql" >/dev/null
+  docker exec -i "$pg_container" psql -U xfeat -d xfeat -v ON_ERROR_STOP=1 <"$migration_sql" >/dev/null
+
+  docker run -d --name "$seaweedfs_container" \
+    --label xfeat.system.suite=pause-resume \
+    --label "xfeat.system.token=$token" \
+    --network "$network" --network-alias seaweedfs \
+    -p 127.0.0.1::8333 -p 127.0.0.1::8888 -p 127.0.0.1::9333 \
+    --env-file "$seaweedfs_env_file" \
+    "$(xfeat_system_image seaweedfs)" \
+    server -ip=seaweedfs -ip.bind=0.0.0.0 -master.port=9333 -master.telemetry=false \
+    -volume.port=8080 -filer -filer.port=8888 -s3 -s3.port=8333 -s3.ip.bind=0.0.0.0 >/dev/null
+  master_port="$(resolve_host_port "$seaweedfs_container" 9333)"
+  s3_port="$(resolve_host_port "$seaweedfs_container" 8333)"
+  wait_ready "$seaweedfs_container" "http://127.0.0.1:${master_port}/cluster/status"
+  wait_s3 "$seaweedfs_container" "$s3_port"
+  docker exec -i "$seaweedfs_container" /usr/bin/weed shell -master=127.0.0.1:9333 <<'EOF' >/dev/null
+s3.bucket.create -name xfeat-blobs
+EOF
+
+  docker run -d --name "$xtdb_container" \
+    --label xfeat.system.suite=pause-resume \
+    --label "xfeat.system.token=$token" \
+    --network "$network" --network-alias xtdb \
+    -p 127.0.0.1::5432 \
+    -v "$repository_root/crates/xfeat-system-tests/tests/fixtures/xtdb-local-fast-indexer.yaml:/config/config.yaml:ro" \
+    "$(xfeat_system_image xtdb)" -f /config/config.yaml >/dev/null
+  xtdb_port="$(resolve_host_port "$xtdb_container" 5432)"
+  wait_xtdb "$xtdb_container" "$xtdb_port"
+
+  local config_file="$work_directory/config.json"
+  {
+    printf '{\n'
+    printf '  "pg_port": %s,\n' "$pg_port"
+    printf '  "pg_password": "%s",\n' "$pg_password"
+    printf '  "xtdb_port": %s,\n' "$xtdb_port"
+    printf '  "s3_url": "http://127.0.0.1:%s",\n' "$s3_port"
+    printf '  "s3_region": "%s",\n' "$s3_region"
+    printf '  "s3_access_key": "%s",\n' "$s3_access_key"
+    printf '  "s3_secret_key": "%s"\n' "$s3_secret_key"
+    printf '}\n'
+  } >"$config_file"
+  chmod 0600 "$config_file"
+
+  local test_binary
+  test_binary="$(
+    mise exec -- cargo test --locked -p xfeat-system-tests --test pause_resume --no-run --message-format=json \
+      | locate_test_binary pause_resume
+  )"
+  if [ -z "$test_binary" ] || [ ! -x "$test_binary" ]; then
+    xfeat_system_error "could not locate the pause_resume test binary"
+    exit 1
+  fi
+  install -m 0755 "$test_binary" "$work_directory/bin/pause-resume-test"
+
+  local test_log="$work_directory/test-output.log"
+  (
+    cd "$work_directory"
+    "$work_directory/bin/pause-resume-test" --nocapture
+  ) 2>&1 | tee "$test_log"
+  if ! awk '/^test result: ok\. 6 passed; 0 failed; 0 ignored/ { found = 1 } END { exit found ? 0 : 1 }' "$test_log"; then
+    xfeat_system_error "pause_resume system tests did not report six passing tests"
+    exit 1
+  fi
+
+  exit 0
+}
+
+main "$@" 2>&1 | "$redact"

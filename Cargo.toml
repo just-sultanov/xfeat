@@ -94,6 +94,7 @@ xfeat-secrets = { path = "crates/xfeat-secrets" }
 xfeat-store = { path = "crates/xfeat-store" }
 xfeat-test-support = { path = "crates/xfeat-test-support" }
 xfeat-ui = { path = "crates/xfeat-ui" }
+xfeat-worker = { path = "crates/xfeat-worker" }
 xfeat-xtdb = { path = "crates/xfeat-xtdb" }
 
 [workspace.lints.rust]
