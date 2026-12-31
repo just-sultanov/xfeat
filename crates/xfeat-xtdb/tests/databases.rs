@@ -158,6 +158,52 @@ async fn attach_with_retry(admin: &Client, attach_sql: &str) -> Result<(u32, Dur
     }
 }
 
+struct DetachReattachResult {
+    attempts: u32,
+    db_exists_responses: u32,
+    being_detached_responses: u32,
+    elapsed: Duration,
+}
+
+async fn attach_concurrently_with_detach(
+    admin: &Client,
+    attach_sql: &str,
+) -> Result<DetachReattachResult, TestError> {
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(20);
+    let mut attempts = 0_u32;
+    let mut db_exists_responses = 0_u32;
+    let mut being_detached_responses = 0_u32;
+
+    loop {
+        attempts += 1;
+        match admin.batch_execute(attach_sql).await {
+            Ok(()) => {
+                return Ok(DetachReattachResult {
+                    attempts,
+                    db_exists_responses,
+                    being_detached_responses,
+                    elapsed: started.elapsed(),
+                });
+            }
+            Err(error) => {
+                let code = error_code(&error);
+                match code.as_deref() {
+                    Some("xtdb/db-exists") => db_exists_responses += 1,
+                    Some("xtdb/db-being-detached") => being_detached_responses += 1,
+                    _ => return Err(Box::new(error)),
+                }
+            }
+        }
+        if Instant::now() > deadline {
+            return Err(test_error(
+                "timed out retrying ATTACH concurrently with DETACH",
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 fn decode_chunked(mut input: &str) -> Result<String, TestError> {
     let mut output = String::new();
     loop {
@@ -583,17 +629,28 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
         Some("xtdb/db-exists")
     );
 
-    admin
-        .batch_execute(&format!("DETACH DATABASE {database_a};"))
-        .await?;
-    let hidden_connection = connect(endpoint, "xtdb", &database_a, None).await;
-    assert!(hidden_connection.is_err());
-
-    let (reattach_attempts, reattach_elapsed) = attach_with_retry(&admin, &attach_sql_a).await?;
-    eprintln!("reattach after DETACH: {reattach_attempts} attempts, {reattach_elapsed:?}");
+    let reattach_admin = connect(endpoint, "xtdb", "xtdb", None).await?;
+    let detach_sql = format!("DETACH DATABASE {database_a};");
+    let (detach_result, reattach_result) = tokio::join!(
+        admin.batch_execute(&detach_sql),
+        attach_concurrently_with_detach(&reattach_admin, &attach_sql_a),
+    );
+    detach_result?;
+    let reattach = reattach_result?;
+    eprintln!(
+        "reattach after DETACH: {} attempts ({} db-exists, {} db-being-detached), {:?}",
+        reattach.attempts,
+        reattach.db_exists_responses,
+        reattach.being_detached_responses,
+        reattach.elapsed
+    );
     assert!(
-        reattach_attempts >= 2,
-        "expected the immediate ATTACH to observe xtdb/db-being-detached"
+        reattach.being_detached_responses >= 1,
+        "expected an ATTACH during detach to observe xtdb/db-being-detached"
+    );
+    assert!(
+        reattach.attempts >= 2,
+        "reattach must retry after a detaching response and succeed"
     );
     let preserved_rows = client_a.query("SELECT _id FROM projects", &[]).await?;
     assert_eq!(preserved_rows.len(), 5);
@@ -601,6 +658,8 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
     admin
         .batch_execute(&format!("DETACH DATABASE {database_a};"))
         .await?;
+    let hidden_connection = connect(endpoint, "xtdb", &database_a, None).await;
+    assert!(hidden_connection.is_err());
     let teardown = wait_for_detached(&admin, &database_a).await?;
     eprintln!("Kafka-backed teardown completed after {teardown:?}");
 
