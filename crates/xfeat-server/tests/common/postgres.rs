@@ -5,13 +5,14 @@ use std::sync::Arc;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use xfeat_pg::{PgPools, PgPoolsConfig, TenantSigner};
+use xfeat_test_support::postgres::PostgresConfig;
 
 use super::{TestResult, required_env, test_error};
 
-pub(crate) async fn connect_owner(owner_url_env: &str, max_connections: u32) -> TestResult<PgPool> {
+async fn connect_owner_url(owner_url: &str, max_connections: u32) -> TestResult<PgPool> {
     let owner = PgPoolOptions::new()
         .max_connections(max_connections)
-        .connect(&required_env(owner_url_env)?)
+        .connect(owner_url)
         .await?;
     xfeat_pg::MIGRATOR
         .run(&owner)
@@ -20,14 +21,41 @@ pub(crate) async fn connect_owner(owner_url_env: &str, max_connections: u32) -> 
     Ok(owner)
 }
 
+async fn connect_superuser_url(superuser_url: &str, max_connections: u32) -> TestResult<PgPool> {
+    Ok(PgPoolOptions::new()
+        .max_connections(max_connections)
+        .connect(superuser_url)
+        .await?)
+}
+
+async fn connect_pools_urls(
+    app_url: &str,
+    projector_url: &str,
+    admin_url: &str,
+    max_connections: u32,
+) -> TestResult<Arc<PgPools>> {
+    let pools = PgPools::connect(
+        &PgPoolsConfig::new(
+            app_url.to_owned(),
+            projector_url.to_owned(),
+            admin_url.to_owned(),
+        )
+        .with_max_connections(max_connections),
+    )
+    .await
+    .map_err(|error| test_error(error.to_string()))?;
+    Ok(Arc::new(pools))
+}
+
+pub(crate) async fn connect_owner(owner_url_env: &str, max_connections: u32) -> TestResult<PgPool> {
+    connect_owner_url(&required_env(owner_url_env)?, max_connections).await
+}
+
 pub(crate) async fn connect_superuser(
     superuser_url_env: &str,
     max_connections: u32,
 ) -> TestResult<PgPool> {
-    Ok(PgPoolOptions::new()
-        .max_connections(max_connections)
-        .connect(&required_env(superuser_url_env)?)
-        .await?)
+    connect_superuser_url(&required_env(superuser_url_env)?, max_connections).await
 }
 
 pub(crate) async fn connect_pools(
@@ -36,17 +64,40 @@ pub(crate) async fn connect_pools(
     admin_url_env: &str,
     max_connections: u32,
 ) -> TestResult<Arc<PgPools>> {
-    let pools = PgPools::connect(
-        &PgPoolsConfig::new(
-            required_env(app_url_env)?,
-            required_env(projector_url_env)?,
-            required_env(admin_url_env)?,
-        )
-        .with_max_connections(max_connections),
+    connect_pools_urls(
+        &required_env(app_url_env)?,
+        &required_env(projector_url_env)?,
+        &required_env(admin_url_env)?,
+        max_connections,
     )
     .await
-    .map_err(|error| test_error(error.to_string()))?;
-    Ok(Arc::new(pools))
+}
+
+pub(crate) async fn connect_owner_from_config(
+    configuration: &PostgresConfig,
+    max_connections: u32,
+) -> TestResult<PgPool> {
+    connect_owner_url(&configuration.owner_url, max_connections).await
+}
+
+pub(crate) async fn connect_superuser_from_config(
+    configuration: &PostgresConfig,
+    max_connections: u32,
+) -> TestResult<PgPool> {
+    connect_superuser_url(&configuration.superuser_url, max_connections).await
+}
+
+pub(crate) async fn connect_pools_from_config(
+    configuration: &PostgresConfig,
+    max_connections: u32,
+) -> TestResult<Arc<PgPools>> {
+    connect_pools_urls(
+        &configuration.application_url,
+        &configuration.projector_url,
+        &configuration.administrator_url,
+        max_connections,
+    )
+    .await
 }
 
 pub(crate) async fn reset_database(owner: &PgPool, key_id: &str, key: [u8; 32]) -> TestResult {

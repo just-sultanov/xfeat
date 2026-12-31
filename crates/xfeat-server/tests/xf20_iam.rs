@@ -1,7 +1,8 @@
 //! XF-20 integration tests: RBAC/ABAC `AuthContext`, IAM REST API,
 //! `Idempotency-Key` isolation/409 and `X-Min-Tx-Id` stale-read behavior.
 //!
-//! Run with `mise run spike:xf20:test` against the pinned PostgreSQL 19 image.
+//! Run with `mise run test:integration -- -p xfeat-server` against the pinned
+//! PostgreSQL 19 image.
 
 #![allow(clippy::too_many_lines)]
 
@@ -13,7 +14,10 @@ use std::time::Duration;
 
 use common::auth::session_config;
 use common::http::{auth_headers, http_client, send_get, send_patch_json, send_post_json};
-use common::postgres::{connect_owner, connect_pools, connect_superuser, reset_database, signer};
+use common::postgres::{
+    connect_owner_from_config, connect_pools_from_config, connect_superuser_from_config,
+    reset_database, signer,
+};
 use common::{SESSION_COOKIE, TestResult, test_error};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -27,10 +31,13 @@ use xfeat_server::{
     HttpReply, IamService, RateLimitPolicy, begin_bootstrap_pg_idempotency,
     finish_bootstrap_pg_idempotency, spawn_api_server,
 };
+use xfeat_test_support::stacks::{PostgresStack, SharedStack};
 
 const KEY_ID: &str = "xf20-k1";
 const KEY: [u8; 32] = [0x6B; 32];
 const PASSWORD: &str = "correct horse battery staple";
+
+static STACK: SharedStack<PostgresStack> = SharedStack::new();
 
 fn local_config() -> AuthServiceConfig {
     AuthServiceConfig {
@@ -606,19 +613,15 @@ async fn verify_auth_context_load_fails_closed(
     Ok(())
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run spike:xf20:test"]
 #[tokio::test]
 async fn rbac_iam_idempotency_and_watermark() -> TestResult {
-    let owner_pool = connect_owner("XFEAT_XF20_OWNER_URL", 2).await?;
-    let superuser = connect_superuser("XFEAT_XF20_SUPERUSER_URL", 2).await?;
+    let stack = STACK.get_or_try_init(PostgresStack::start).await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
+    let owner_pool = connect_owner_from_config(configuration, 2).await?;
+    let superuser = connect_superuser_from_config(configuration, 2).await?;
     reset_database(&owner_pool, KEY_ID, KEY).await?;
-    let pools = connect_pools(
-        "XFEAT_XF20_APP_URL",
-        "XFEAT_XF20_PROJECTOR_URL",
-        "XFEAT_XF20_ADMIN_URL",
-        8,
-    )
-    .await?;
+    let pools = connect_pools_from_config(configuration, 8).await?;
     let signing = signer(KEY_ID, KEY);
     let auth = AuthService::new(local_config(), Arc::clone(&pools), Arc::clone(&signing))
         .map_err(|error| test_error(error.to_string()))?;

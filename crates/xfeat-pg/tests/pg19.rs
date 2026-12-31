@@ -1,9 +1,10 @@
 //! PostgreSQL 19 integration test for the XF-16 schema, roles, `FORCE RLS`,
 //! signed tenant context, triggers and organization purge state machine.
 //!
-//! Run with `mise run spike:xf16:test` against the pinned `pgvector/pgvector:1.0.0-pg19`
-//! image; the task bootstraps roles as superuser and the test applies sqlx
-//! migrations as `xfeat_owner` without the superuser.
+//! Run with `mise run test:integration -- -p xfeat-pg` against the pinned
+//! `pgvector/pgvector:1.0.0-pg19` image; the test fixture bootstraps roles as
+//! superuser and the test applies sqlx migrations as `xfeat_owner` without the
+//! superuser.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -17,6 +18,7 @@ use xfeat_pg::{
     MIGRATOR, PgError, PgPools, PgPoolsConfig, TenantEnvelope, TenantPrincipal, TenantSigner,
     TenantTx,
 };
+use xfeat_test_support::stacks::{PostgresStack, SharedStack};
 
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
@@ -25,6 +27,8 @@ const KEY_ID: &str = "xf16-k1";
 const KEY: [u8; 32] = [0x42; 32];
 const OLD_KEY_ID: &str = "xf16-old";
 const OLD_KEY: [u8; 32] = [0x24; 32];
+
+static STACK: SharedStack<PostgresStack> = SharedStack::new();
 
 const ORGANIZATION_A: &str = "01900000-0000-7000-8000-000000000001";
 const ORGANIZATION_B: &str = "01900000-0000-7000-8000-000000000002";
@@ -86,10 +90,6 @@ const TENANT_TABLES: [&str; 32] = [
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
-}
-
-fn required_env(name: &str) -> TestResult<String> {
-    std::env::var(name).map_err(|_| test_error(format!("missing environment variable {name}")))
 }
 
 fn sqlstate(error: &sqlx::Error) -> Option<String> {
@@ -240,17 +240,14 @@ async fn advance_erasure(
     Ok(())
 }
 
-#[ignore = "requires PostgreSQL 19; run mise run spike:xf16:test"]
 #[tokio::test]
 async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
-    let owner_url = required_env("XFEAT_PG_TEST_OWNER_URL")?;
-    let app_url = required_env("XFEAT_PG_TEST_APP_URL")?;
-    let projector_url = required_env("XFEAT_PG_TEST_PROJECTOR_URL")?;
-    let admin_url = required_env("XFEAT_PG_TEST_ADMIN_URL")?;
-    let superuser_url = required_env("XFEAT_PG_TEST_SUPERUSER_URL")?;
+    let stack = STACK.get_or_try_init(PostgresStack::start).await?;
+    let database = stack.create_isolated_database().await?;
+    let configuration = database.config();
 
     // 1. Migrations are applied as xfeat_owner without the superuser.
-    let owner_pool = xfeat_pg::connect_owner(&owner_url).await?;
+    let owner_pool = xfeat_pg::connect_owner(&configuration.owner_url).await?;
     let (current_role, is_superuser, can_bypass_rls, can_login): (String, bool, bool, bool) =
         sqlx::query_as(
             "SELECT current_user, r.rolsuper, r.rolbypassrls, r.rolcanlogin \
@@ -483,13 +480,17 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
 
     // 2. Three pools connect via the three LOGIN roles.
     let pools = PgPools::connect(
-        &PgPoolsConfig::new(app_url.clone(), projector_url.clone(), admin_url.clone())
-            .with_max_connections(1),
+        &PgPoolsConfig::new(
+            configuration.application_url.clone(),
+            configuration.projector_url.clone(),
+            configuration.administrator_url.clone(),
+        )
+        .with_max_connections(1),
     )
     .await?;
     let superuser_pool = PgPoolOptions::new()
         .max_connections(1)
-        .connect(&superuser_url)
+        .connect(&configuration.superuser_url)
         .await?;
 
     // 3. Fixtures: base global rows, memory partitions (created as xfeat_admin),
@@ -750,7 +751,7 @@ async fn schema_roles_rls_context_purge_and_triggers() -> TestResult {
     // 6. Replay/tamper binding: PID, txid, nonce, organization, principal, key.
     let replay_pool = PgPoolOptions::new()
         .max_connections(2)
-        .connect(&app_url)
+        .connect(&configuration.application_url)
         .await?;
     let mut connection_one = replay_pool.acquire().await?;
     let mut connection_two = replay_pool.acquire().await?;
