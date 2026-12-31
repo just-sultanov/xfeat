@@ -14,6 +14,7 @@ Each file contains:
 Rules:
 
 - Durable decisions and requirements belong in `docs/adr/` and `docs/architecture/`, not only in a spike report.
+- Historical spike reports may cite former task names or commands as evidence of the original run; reproduce current checks with the `mise run test:*` and `mise run test:system:*` layer commands in [Testing](../process/testing.md).
 - Vendor-specific guarantees stay `[REQUIRES VERIFICATION]` until a file here (or an ADR) records the evidence that closes them.
 - Link the spike report from the ADR when it changes a decision, and from the issue when the task is closed.
 - Do not commit real secrets, tokens, or personal data to reports or logs. Redact local repository paths, home directories and hostnames as `<repository>`, `<home>` and `<host>` with `mise run evidence:redact -- <file>` before sharing any transient log.

@@ -200,7 +200,9 @@ async fn attach_concurrently_with_detach(
                 "timed out retrying ATTACH concurrently with DETACH",
             ));
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Poll continuously through the async teardown window instead of sleeping;
+        // a 20 ms gap can let DETACH finish before the next ATTACH is sent.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -631,9 +633,9 @@ async fn attach_detach_isolation_and_prefix_cleanup() -> TestResult {
 
     let reattach_admin = connect(endpoint, "xtdb", "xtdb", None).await?;
     let detach_sql = format!("DETACH DATABASE {database_a};");
-    let (detach_result, reattach_result) = tokio::join!(
-        admin.batch_execute(&detach_sql),
+    let (reattach_result, detach_result) = tokio::join!(
         attach_concurrently_with_detach(&reattach_admin, &attach_sql_a),
+        admin.batch_execute(&detach_sql),
     );
     detach_result?;
     let reattach = reattach_result?;

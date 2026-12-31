@@ -23,19 +23,19 @@ dependencies:
   - .agents/skills/xtdb/references/xfeat-pinned-2.2.1.md
   - .agents/skills/xtdb/references/xtql-and-transactions.md
   deployed_file_hashes:
-    .agents/skills/xfeat-repository-workflow/SKILL.md: sha256:8d2978822f8f9318e58805e28402813f8d1a13a283efeed2a67a48c694c1f0bb
+    .agents/skills/xfeat-repository-workflow/SKILL.md: sha256:195fc3ace743d3f63c52a7f53d4748de24738afaf52bfdcf99bd333aa12ee97a
     .agents/skills/xfeat-review/SKILL.md: sha256:3306e1774cc725d519285323b783d3ac765bafa876ea22401543080ee467b080
     .agents/skills/xtdb/SKILL.md: sha256:9ad5c10624e5da0553c3b8315e6d759c1b34cc63376c0af004ddc644fea8b38a
     .agents/skills/xtdb/references/drivers.md: sha256:97fd0bdde85e0c2bcd161160e79c124d416830678a59932beb1b38ebc231e54a
     .agents/skills/xtdb/references/operations.md: sha256:4a47dbe917c0ca92a1d969279c3e3b851abed78cafa54ca5050d42e17290e47c
     .agents/skills/xtdb/references/sql-and-stdlib.md: sha256:07b4f61fce4b63637fd5138ffb3ac39ccb4d89c4d3299c64d50f7a65406e7969
     .agents/skills/xtdb/references/xfeat-guardrails.md: sha256:c9cf7b831b0fd0599dedb1a3f313f74a9273edd5198102d24867666ed64b4908
-    .agents/skills/xtdb/references/xfeat-operations.md: sha256:a140f9c420ec8a4fb183787fe39b90b711572307d166438f1a980a0246406520
-    .agents/skills/xtdb/references/xfeat-pinned-2.2.1.md: sha256:e2b00ea521961af45317f0a8c28b539ba22ca9fa8f007c1dad5b38323bd185a9
+    .agents/skills/xtdb/references/xfeat-operations.md: sha256:5b17e588758f2dd6575dad9784d422ca0798b019f46eb49a1b10053bd4cfb0ab
+    .agents/skills/xtdb/references/xfeat-pinned-2.2.1.md: sha256:ff0d67ab13e1fc238063d37f61e95be66f16abaed42f6ff64c826629e1ae123e
     .agents/skills/xtdb/references/xtql-and-transactions.md: sha256:71f2638e895bb8a740a3d1b24d42dc8c33de300fd568b408f1d3110ebb62ac9d
   source: local
   local_path: ./ai/xfeat-skills
-  content_hash: sha256:57544a1df6c195a2ab95b3872a1aacc42a4fd0ad0c4d45cbd24e352d42a44532
+  content_hash: sha256:dac315598394a3580906c3c2cc55fc087e002453600c622edc12b2f66360e930
   package_targets:
   - agent-skills
   - opencode
@@ -6394,7 +6394,7 @@ deployments:
   owners:
   - ./ai/xfeat-skills
   active_owner: ./ai/xfeat-skills
-  content_hash: sha256:8d2978822f8f9318e58805e28402813f8d1a13a283efeed2a67a48c694c1f0bb
+  content_hash: sha256:195fc3ace743d3f63c52a7f53d4748de24738afaf52bfdcf99bd333aa12ee97a
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/xfeat-review
@@ -6475,7 +6475,7 @@ deployments:
   owners:
   - ./ai/xfeat-skills
   active_owner: ./ai/xfeat-skills
-  content_hash: sha256:a140f9c420ec8a4fb183787fe39b90b711572307d166438f1a980a0246406520
+  content_hash: sha256:5b17e588758f2dd6575dad9784d422ca0798b019f46eb49a1b10053bd4cfb0ab
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/xtdb/references/xfeat-pinned-2.2.1.md
@@ -6484,7 +6484,7 @@ deployments:
   owners:
   - ./ai/xfeat-skills
   active_owner: ./ai/xfeat-skills
-  content_hash: sha256:e2b00ea521961af45317f0a8c28b539ba22ca9fa8f007c1dad5b38323bd185a9
+  content_hash: sha256:ff0d67ab13e1fc238063d37f61e95be66f16abaed42f6ff64c826629e1ae123e
 - kind: project-relative
   target: agent-skills
   value: .agents/skills/xtdb/references/xtql-and-transactions.md
