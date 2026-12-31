@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 getrandom.workspace = true
 testcontainers.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "net"] }
 
 [dev-dependencies]
 chrono.workspace = true
@@ -21,3 +21,4 @@ reqwest.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-postgres.workspace = true

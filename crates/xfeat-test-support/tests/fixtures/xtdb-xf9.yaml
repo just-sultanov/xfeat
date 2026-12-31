@@ -1,0 +1,44 @@
+server:
+  host: '*'
+  port: 5432
+
+flightSql:
+  host: '*'
+  port: 3000
+
+indexer:
+  rowsPerBlock: 2
+  flushDuration: PT1S
+
+remotes:
+  kafkaCluster: !Kafka
+    bootstrapServers: !Env KAFKA_BOOTSTRAP_SERVERS
+  s3Remote: !S3
+    accessKey: !Env AWS_ACCESS_KEY_ID
+    secretKey: !Env AWS_SECRET_ACCESS_KEY
+
+log: !Kafka
+  cluster: kafkaCluster
+  topic: !Env XTDB_LOG_TOPIC
+  replicaTopic: !Env XTDB_REPLICA_LOG_TOPIC
+  autoCreateTopic: true
+
+storage: !Remote
+  objectStore: !S3
+    bucket: !Env XTDB_S3_BUCKET
+    prefix: "xtdb-object-store"
+    endpoint: !Env XTDB_S3_ENDPOINT
+    remote: s3Remote
+    pathStyleAccessEnabled: true
+
+# XTDB 2.2.1: keep memoryCache smaller than diskCache so a held memory
+# entry cannot pin a disk-cache file past its maxSizeBytes limit.
+diskCache:
+  path: /var/lib/xtdb/buffers
+  maxSizeBytes: 1073741824
+memoryCache:
+  maxSizeBytes: 536870912
+
+healthz:
+  host: '*'
+  port: 8080

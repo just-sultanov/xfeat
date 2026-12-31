@@ -12,6 +12,7 @@ pub mod images;
 pub mod kafka;
 pub mod postgres;
 pub mod seaweedfs;
+pub mod xtdb;
 
 /// Shared fallible error type for test support helpers.
 pub type TestError = Box<dyn Error + Send + Sync>;
