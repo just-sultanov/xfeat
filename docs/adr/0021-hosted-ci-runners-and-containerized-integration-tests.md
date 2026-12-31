@@ -1,6 +1,6 @@
 # ADR-0021: Hosted CI runners and containerized integration tests
 
-- Status: Accepted
+- Status: Amended by ADR-0022
 - Date: 2026-12-29
 - Deciders: XFeat architecture (CI migration)
 

@@ -2,11 +2,13 @@
 
 XFeat is at **Ready for Implementation (Core v0.1)**: Block 0 core launch gates passed at `XF-14` on 2026-12-28. Tasks `XF-1`–`XF-10`, `XF-13` and `XF-14` are complete; the non-blocking spikes `XF-11` (terminal) and `XF-12` (Windows) remain open, and Block 1 starts with `XF-15`. The workspace still contains the Block 0 prototypes under `crates/xfeat-*`; implementation crates are added by the tasks tracked in GitHub Issues.
 
-Entry points: `README.md`, `docs/README.md`, `docs/architecture/overview.md` and `docs/planning/roadmap.md`. Toolchains and commands are defined in `mise.toml` and `mise-tasks/`: use `mise run setup`, `mise run check`, `mise run dev:up` and the other existing tasks; do not invent commands that do not exist. Discover project tasks with `mise tasks --no-global`. Do not invoke `cargo`, `rustc`, `fnox`, `apm`, `protoc`, `sqlx` or linters directly; use the corresponding `mise run <task>` (for one-off pinned-tool invocations without a task use `mise exec -- <tool> ...`).
+Entry points: `README.md`, `docs/README.md`, `docs/architecture/overview.md`, `docs/planning/roadmap.md` and [docs/process/testing.md](docs/process/testing.md). Toolchains and commands are defined in `mise.toml` and `mise-tasks/`: use `mise run setup`, `mise run check`, `mise run dev:up` and the other existing tasks; do not invent commands that do not exist. Discover project tasks with `mise tasks --no-global`. Do not invoke `cargo`, `rustc`, `fnox`, `apm`, `protoc`, `sqlx` or linters directly; use the corresponding `mise run <task>` (for one-off pinned-tool invocations without a task use `mise exec -- <tool> ...`).
 
 ## Task workflow
 
 For any `XF-<N>` task, follow `docs/process/issue-workflow.md`: read the GitHub issue and owning `R7-*` controls, keep the local checklist at `.plans/XF-<N>.md`, record verification in `docs/spikes/XF-<N>.md`, sync docs/ADR/traceability/issue on requirement changes, and close only with verified evidence. Raw logs, screenshots and binary dumps are not committed: keep transient output under `target/` and run `mise run evidence:redact -- <file>` before attaching any log to a PR or issue. Durable decisions and requirements belong in `docs/adr/` or `docs/architecture/`, not only in a spike report.
+
+Tests follow the three-layer architecture in [docs/process/testing.md](docs/process/testing.md) and ADR-0022: add tests to the unit, integration or system layer, never to `mise-tasks/spike/xfNN/test`, and never guard permanent tests with `#[ignore]` for a shell harness. The layer command surface (`test:unit`, `test:integration`, `test`, `test:system`, `test:system:<suite>`) is added by the `#141` migration; the testing guide defines how to add each layer.
 
 Issue titles, commit and PR naming rules live in `docs/process/issue-workflow.md` `## Issue, commit and pull request naming`: use Conventional Commits for commits and PR titles, `[XF-<N>]` issue titles, and `Closes #<N>` in closing PR bodies.
 

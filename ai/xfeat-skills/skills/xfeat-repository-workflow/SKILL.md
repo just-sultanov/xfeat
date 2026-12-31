@@ -16,6 +16,7 @@ description: Use when working on, editing, reviewing, or starting any task in th
    - `docs/architecture/api-contracts.md` — planned crate layout, REST/WSS/gRPC/MCP contracts, naming of config files, roles, buckets.
    - `docs/reference/database/postgres-schema.sql` and `xtdb-schema.sql` — reference DDL/record schemas, not migrations.
    - `docs/process/issue-workflow.md` and `docs/spikes/README.md` — task lifecycle, identifiers, labels, and evidence conventions.
+   - [Testing](../../../../docs/process/testing.md) and [ADR-0022](../../../../docs/adr/0022-three-layer-test-architecture.md) — three-layer test architecture, layer commands, container isolation and CI matrix.
 3. Treat vendor-specific claims as unverified until closed by spikes in `docs/planning/roadmap.md`. Never present specification text as implemented.
 
 ## Task start/finish protocol
@@ -47,6 +48,7 @@ Follow this for every `XF-<N>` task; the canonical process is `docs/process/issu
 - Accepted ADRs are immutable in Context/Decision/Consequences. Add a new next-numbered ADR, set the old one to `Superseded by ADR-NNNN` or `Amended by ADR-NNNN`, and update `docs/adr/README.md`. Never reuse or delete ADR numbers.
 - Never introduce `Makefile`, `justfile`, or third-party task runners. Toolchains, secrets, and commands are exclusively `mise` (`mise.toml`, `mise-tasks/`) and `fnox` (`fnox.toml`) per ADR-0016. Canonical naming-lint command: `mise run typos:lint`.
 - Run repository commands through `mise run <task>`; discover project tasks with `mise tasks --no-global`. Do not invoke `cargo`, `rustc`, `fnox`, `apm`, `protoc`, `sqlx` or project linters directly. For a one-off invocation of a pinned tool with no task, use `mise exec -- <tool> ...`. Individual Rust tasks are `rust:fmt`, `rust:fmt:check`, `rust:clippy`, `rust:test`, `rust:build`; `rust:check` combines the validation steps.
+- Tests follow the three-layer architecture in [Testing](../../../../docs/process/testing.md) (ADR-0022): unit, integration and system. The target command surface is `mise run test:unit`, `mise run test:integration` (with `-- -p <crate>` argument forwarding), `mise run test`, `mise run test:system` and `mise run test:system:<suite>`; it is added by the `#141` migration, so confirm availability with `mise tasks --no-global` before running it. Permanent tests never live in `mise-tasks/spike/xfNN/test` and are never guarded by `#[ignore]` for a shell harness; `docs/spikes/XF-<N>.md` is historical evidence, not a test harness location.
 - Planned crate boundaries (`docs/architecture/api-contracts.md`): `xfeat-core` owns domain types/constants, `xfeat-proto` owns wire contracts, `xfeat-server` is library+control-plane binary, `xfeat-worker` is a separate daemon (1 process = 1 server), and UI crates `xfeat-ui-state`/`xfeat-ui-a2ui`/`xfeat-ui-term` must stay GPU/GPUI-free.
 
 ## Domain and naming guardrails
