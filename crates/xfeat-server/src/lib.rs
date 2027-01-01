@@ -23,6 +23,7 @@ pub mod projector;
 pub mod reaper;
 pub mod reconciler;
 pub mod run_jwt;
+pub mod secret_config;
 pub mod stale_read;
 pub(crate) mod tenant_mutation;
 pub mod worker;
@@ -81,6 +82,10 @@ pub use reconciler::{
 pub use run_jwt::{
     RUN_SCOPED_JWT_ALGORITHM, RUN_SCOPED_JWT_AUDIENCE, RUN_SCOPED_JWT_ISSUER, RunJwtError,
     RunScopedJwtClaims, RunScopedJwtKeyRing, VerifiedRunScopedJwt, intersect_permissions,
+};
+pub use secret_config::{
+    SECRET_KEK_ACTIVE_VERSION_ENV, SECRET_KEK_VERSION_PREFIX, SecretKekConfigError,
+    parse_secret_kek_environment, secret_backend_from_env,
 };
 pub use stale_read::{
     DEFAULT_STALE_READ_TIMEOUT, MAX_STALE_READ_TIMEOUT, STALE_READ_RETRY_AFTER_SECONDS,

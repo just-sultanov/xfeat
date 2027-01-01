@@ -13,6 +13,7 @@
 pub mod dns;
 pub mod mitm;
 pub mod proxy;
+pub mod secret_backend;
 pub mod ssh_signing;
 pub mod tls;
 
@@ -23,6 +24,12 @@ pub use mitm::{CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, EphemeralCaMitm};
 pub use proxy::{
     ListenerBinding, PeerIdentity, SecretHeader, SecretValue, SecretlessProxy, SocketDialer,
     SystemSocketDialer, TransportPeer, UpstreamTarget,
+};
+pub use secret_backend::{
+    AES_256_KEY_BYTES, EncryptedSecret, GCM_NONCE_BYTES, GCM_TAG_BYTES, PgEnvelopeSecretBackend,
+    PlaintextSecret, SecretAad, SecretBackend, SecretBackendError, WRAPPED_DEK_BYTES, generate_dek,
+    key_version_from_i32, open_self_contained_bytes, seal_self_contained_bytes,
+    unwrap_subject_s3_key, wrap_subject_s3_key,
 };
 pub use ssh_signing::{
     BotSigningKey, ChangeSetState, CommitIdentity, ParsedCommit, SIGN_ERROR_MAGIC,

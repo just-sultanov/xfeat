@@ -1273,9 +1273,13 @@ async fn create_agent_grant(
         ctx.require_can_manage_project(*project_id)?;
     }
     for secret_id in &request.allowed_secret_ids {
+        // Lock the secret row for the rest of this transaction so a concurrent
+        // secret DELETE serializes with grant creation: either the grant
+        // validates and commits before the delete sees the reference, or the
+        // delete commits first and this validation sees no row.
         let secret_project: Option<Option<Uuid>> = sqlx::query_scalar(
             "SELECT project_id FROM secrets \
-             WHERE organization_id = $1::UUID AND id = $2::UUID",
+             WHERE organization_id = $1::UUID AND id = $2::UUID FOR KEY SHARE",
         )
         .bind(organization_id.as_uuid())
         .bind(secret_id)

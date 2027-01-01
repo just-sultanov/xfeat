@@ -394,6 +394,13 @@ INSERT INTO audit_events RECORDS {
     client_ip_hmac: 'hmac-sha256:...', -- HMAC-SHA256 with a rotating key (not an unsalted hash, protection against IPv4 enumeration)
     metadata: '{"role":"organization_member","execution_mode":"remote_team"}' -- strictly typed schema WITHOUT free text or personal data
 };
+-- XF-25 emergency secret deletion (`DELETE /v1/secrets/{secret_id}?force=true`) writes
+-- domain_events(event_type = 'secret.force_deleted', entity_type = 'secret', entity_id = secret_id,
+-- payload = {secret_id, force: true, unlinked: {projects, agents, repositories}}) and
+-- audit_events(action = 'secret.force_delete', resource_type = 'secret', resource_id = secret_id,
+-- metadata = the same non-secret payload) in the same XTDB transaction that unlinks XTDB policy
+-- bindings/repository references, before the PostgreSQL transaction unlinks PG references and
+-- deletes the secret row. No secret value ever appears in these events or metadata.
 -- NOTE: audit_events are written to XTDB strictly append-only WITHOUT a synchronous serialization point (audit_chain_heads
 -- was removed from the hot path of domain transactions to exclude write contention and a flood of ASSERT rollbacks).
 -- Sequential chaining of the hash chain (prev_hash -> event_hash) and the Ed25519 signature are performed in WormAuditExporter

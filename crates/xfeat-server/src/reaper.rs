@@ -296,9 +296,7 @@ impl LeaseReaper {
                 id: row.try_get("id")?,
                 xtdb_cluster_id: row.try_get("xtdb_cluster_id")?,
                 xtdb_database_name: row.try_get("xtdb_database_name")?,
-                policy: row
-                    .try_get::<Value, _>("policy")
-                    .unwrap_or_else(|_| Value::Null),
+                policy: row.try_get::<Value, _>("policy").unwrap_or(Value::Null),
             });
         }
         Ok(organizations)
