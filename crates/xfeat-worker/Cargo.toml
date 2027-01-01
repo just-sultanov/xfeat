@@ -16,9 +16,15 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "proce
 tokio-postgres.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 xfeat-core.workspace = true
+xfeat-proto.workspace = true
 xfeat-runtime.workspace = true
+xfeat-secrets.workspace = true
 xfeat-store.workspace = true
 xfeat-xtdb.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 tempfile.workspace = true

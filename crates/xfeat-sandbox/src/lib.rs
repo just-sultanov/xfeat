@@ -637,6 +637,81 @@ mod xf24_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn materialized_ca_bundle_is_accepted_as_private_launch_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let authority = match xfeat_secrets::RunCaAuthority::generate() {
+            Ok(authority) => authority,
+            Err(error) => panic!("run CA generation failed: {error}"),
+        };
+        let ca_directory = test_root().join("materialized-ca");
+        let _ = fs::remove_dir_all(&ca_directory);
+        let bundle =
+            match xfeat_secrets::materialize_ca_bundle(&ca_directory, authority.ca_bundle_pem()) {
+                Ok(bundle) => bundle,
+                Err(error) => panic!("CA materialization failed: {error}"),
+            };
+        assert_eq!(bundle.path(), ca_directory.join("ca-bundle.pem"));
+        let directory_metadata = match fs::symlink_metadata(&ca_directory) {
+            Ok(metadata) => metadata,
+            Err(error) => panic!("CA directory metadata failed: {error}"),
+        };
+        assert_eq!(directory_metadata.permissions().mode() & 0o777, 0o700);
+        let file_metadata = match fs::symlink_metadata(bundle.path()) {
+            Ok(metadata) => metadata,
+            Err(error) => panic!("CA file metadata failed: {error}"),
+        };
+        assert_eq!(file_metadata.permissions().mode() & 0o777, 0o600);
+        let content = match fs::read_to_string(bundle.path()) {
+            Ok(content) => content,
+            Err(error) => panic!("CA bundle read failed: {error}"),
+        };
+        assert!(content.contains("-----BEGIN CERTIFICATE-----"));
+
+        let policy = ca_policy("microvm");
+        let mut launch_request = request("materialized-ca");
+        launch_request.ca_bundle_source = Some(bundle.path().to_path_buf());
+        let kata_plan = ok(
+            KataDriver::new("/run/xfeat/containerd.sock", "xf24-ns")
+                .with_ctr_binary("/usr/bin/ctr")
+                .plan_launch(&policy, &launch_request),
+            "Kata plan with materialized CA",
+        );
+        let expected_ca = bundle.path().to_string_lossy().into_owned();
+        assert!(kata_plan.arguments.iter().any(|argument| {
+            argument
+                == &format!(
+                    "type=bind,src={expected_ca},dst={CA_BUNDLE_MOUNT_PATH},options=rbind:ro"
+                )
+        }));
+        let gvisor_policy = ca_policy("userspace_kernel");
+        let gvisor_plan = ok(
+            GvisorDriver::new("/work/gvisor/runsc").plan_launch(&gvisor_policy, &launch_request),
+            "gVisor plan with materialized CA",
+        );
+        let config: Value = ok(
+            serde_json::from_str(&gvisor_plan.files[0].content),
+            "gVisor OCI config with materialized CA",
+        );
+        assert!(config["mounts"].as_array().is_some_and(|mounts| {
+            mounts.iter().any(|mount| {
+                mount["destination"] == CA_BUNDLE_MOUNT_PATH
+                    && mount["source"] == expected_ca.as_str()
+                    && mount["options"]
+                        .as_array()
+                        .is_some_and(|options| options.iter().any(|option| option == "ro"))
+            })
+        }));
+        let bundle_path = bundle.path().to_path_buf();
+        if let Err(error) = bundle.cleanup() {
+            panic!("CA bundle cleanup failed: {error}");
+        }
+        assert!(!bundle_path.exists());
+        assert!(!ca_directory.exists());
+    }
+
     #[test]
     fn kata_plan_enforces_policy_runtime_limits_ca_and_cleanup() {
         let policy = ca_policy("microvm");

@@ -4,6 +4,7 @@
 //! finite state machines, the declarative `SandboxPolicy` floor merge,
 //! effective node selector merge and the unified API error type.
 
+pub mod egress;
 pub mod error;
 pub mod ids;
 pub mod leases;
@@ -11,6 +12,11 @@ pub mod policy;
 pub mod selector;
 pub mod status;
 
+pub use egress::{
+    InternalEgressAllowlistEntry, MANDATORY_PLATFORM_EGRESS_DENYLIST_CIDRS, PlatformEgressPolicy,
+    SecretProxyUpstream, ValidatedInternalEgressEntry, allowed_hosts_allows,
+    parse_secret_proxy_upstream_url, validate_internal_egress_allowlist,
+};
 pub use error::AppError;
 pub use ids::{
     AgentId, ApprovalId, ChangeSetId, NodeId, OrganizationId, OrganizationMemberId, ProjectId,

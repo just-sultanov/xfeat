@@ -6,6 +6,7 @@ pub mod http;
 use std::sync::Arc;
 use std::time::Duration;
 
+use xfeat_core::egress::PlatformEgressPolicy;
 use xfeat_pg::{PgPools, TenantSigner};
 use xfeat_secrets::SecretBackend;
 use xfeat_xtdb::XtdbTenantRouter;
@@ -74,6 +75,7 @@ pub struct IamService {
     pub bootstrap: BootstrapPolicy,
     pub audit_ip_hmac_key: [u8; 32],
     pub secret_backend: Option<Arc<dyn SecretBackend>>,
+    pub platform_egress_policy: PlatformEgressPolicy,
 }
 
 impl IamService {
@@ -106,6 +108,7 @@ impl IamService {
             bootstrap: BootstrapPolicy::from_env(),
             audit_ip_hmac_key,
             secret_backend: None,
+            platform_egress_policy: PlatformEgressPolicy::mandatory_only(),
         }
     }
 
@@ -136,6 +139,11 @@ impl IamService {
 
     pub fn with_secret_backend(mut self, backend: Arc<dyn SecretBackend>) -> Self {
         self.secret_backend = Some(backend);
+        self
+    }
+
+    pub fn with_platform_egress_policy(mut self, policy: PlatformEgressPolicy) -> Self {
+        self.platform_egress_policy = policy;
         self
     }
 }

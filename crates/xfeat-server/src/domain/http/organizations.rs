@@ -26,6 +26,10 @@ use crate::auth::invitation::{
     resolve_invitation_token,
 };
 use crate::auth_context::list_user_organizations;
+use crate::domain::http::secret_proxy_validation::{
+    SecretBindingScope, parse_internal_egress_allowlist_value,
+    validate_secret_proxy_bindings_for_policy,
+};
 use crate::domain::xtdb_schema::organization_database_initialization_sql;
 use crate::http_support::load_context;
 use crate::iam::IamService;
@@ -388,6 +392,11 @@ async fn provision_organization(
     if !input.policy.is_object() {
         return Err(AuthError::validation("policy must be a JSON object"));
     }
+    if let Some(allowlist) = input.policy.get("internal_egress_allowlist")
+        && !allowlist.is_null()
+    {
+        let _ = parse_internal_egress_allowlist_value(allowlist)?;
+    }
     let parent_floor_layer = if input.parent_policy_floor.is_object() {
         SandboxPolicy::from_json_value_structure(input.parent_policy_floor.clone()).map_err(
             |_| AuthError::validation("parent_policy_floor must be a valid SandboxPolicy object"),
@@ -404,8 +413,22 @@ async fn provision_organization(
                 AuthError::validation("policy.sandbox_policy must be a valid SandboxPolicy object")
             })?,
     };
-    SandboxPolicy::merge_floor_layers(&[parent_floor_layer, organization_layer])
-        .map_err(super::map_app_error)?;
+    let effective_policy =
+        SandboxPolicy::merge_floor_layers(&[parent_floor_layer, organization_layer])
+            .map_err(super::map_app_error)?;
+    // A newly provisioned organization (bootstrap or child) has no secrets yet,
+    // so any saved binding is rejected fail-closed before opening the pooled
+    // provisioning transaction (no nested tenant connection acquisition).
+    if effective_policy
+        .network
+        .as_ref()
+        .and_then(|network| network.secret_proxy_bindings.as_ref())
+        .is_some_and(|bindings| !bindings.is_empty())
+    {
+        return Err(
+            crate::domain::http::secret_proxy_validation::secret_proxy_target_not_allowed(),
+        );
+    }
     let key = super::idempotency_key_header(request.headers)?;
     if let Some(key) = key.as_deref() {
         crate::idempotency::validate_idempotency_key(key)?;
@@ -492,6 +515,7 @@ async fn provision_organization(
     let database_name = organization_database_name(organization_id);
     let owner_user_id = UserId::from_uuid(input.owner_user_id)
         .map_err(|error| AuthError::validation(error.to_string()))?;
+
     let organization_uuid_id = OrganizationId::from_uuid(organization_id)
         .map_err(|error| AuthError::internal(error.to_string()))?;
     let provisioning_target = ProvisioningFailureTarget {
@@ -1014,6 +1038,14 @@ pub(super) async fn update_child_policy_floor(
         (parent_id, child_uuid)
     };
 
+    validate_secret_proxy_bindings_for_policy(
+        &service,
+        identity.user_id,
+        child_uuid,
+        SecretBindingScope::Organization,
+        &proposed,
+    )
+    .await?;
     let mut mutation = match begin_tenant_mutation(
         &service,
         identity.user_id,

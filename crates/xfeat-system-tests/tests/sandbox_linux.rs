@@ -3,20 +3,32 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::Write as _;
-use std::net::TcpListener;
+use std::io::{Read, Write as _};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use xfeat_sandbox::{
     CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, GVISOR_HOST_UDS_OPEN_FLAG, GvisorDriver, KataDriver,
     PolicyAwareSandboxDriver, ProcessSandboxRunner, SandboxLaunchRequest, SandboxRunner,
     execute_sandbox_plan, parse_sandbox_policy_json,
+};
+use xfeat_secrets::transport::VsockListener;
+use xfeat_secrets::{
+    EgressError, IpResolver, ListenerBinding, ListenerManager, PeerIdentity, ProxyFrontend,
+    RunCaAuthority, SecretHeader, SecretValue, SecretlessProxy, SocketDialer, TlsClient,
+    UpstreamTarget, materialize_ca_bundle,
 };
 use xfeat_system_tests::lab_container_log_capture_allowed;
 
@@ -73,6 +85,35 @@ fn require_contains(haystack: &str, needle: &str, label: &str) -> TestResult {
     if !haystack.contains(needle) {
         return Err(test_error(format!(
             "{label} is missing {needle:?}:\n{haystack}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_empty_probe_response_block(report: &str, port: u32, label: &str) -> TestResult {
+    let begin = format!("vsock_http port={port} response_begin");
+    let end = format!("vsock_http port={port} response_end");
+    let lines: Vec<&str> = report.lines().collect();
+    let Some(begin_index) = lines.iter().position(|line| *line == begin) else {
+        return Err(test_error(format!(
+            "{label}: missing probe begin marker {begin:?}; report:\n{report}"
+        )));
+    };
+    let Some(relative_end) = lines[begin_index + 1..]
+        .iter()
+        .position(|line| *line == end)
+    else {
+        return Err(test_error(format!(
+            "{label}: missing probe end marker {end:?}; report:\n{report}"
+        )));
+    };
+    let end_index = begin_index + 1 + relative_end;
+    if lines[begin_index + 1..end_index]
+        .iter()
+        .any(|line| !line.trim().is_empty())
+    {
+        return Err(test_error(format!(
+            "{label}: expected empty rejected response block, report:\n{report}"
         )));
     }
     Ok(())
@@ -1053,8 +1094,15 @@ fn gvisor_policy_driver_enforces_limits_ca_mount_timeout_and_cleanup() -> TestRe
     let suffix = unique_suffix()?;
     let root_directory = WorkDirectory::create(&work, "xf24-gvisor", suffix)?;
     let root = root_directory.path();
-    let ca_source = root.join("ca-bundle.pem");
-    fs::write(&ca_source, b"XF24-CA-BUNDLE\n")?;
+    let ca_authority = RunCaAuthority::generate().map_err(|error| test_error(error.to_string()))?;
+    let ca_bundle = materialize_ca_bundle(&root.join("ca"), ca_authority.ca_bundle_pem())
+        .map_err(|error| test_error(error.to_string()))?;
+    let ca_source = ca_bundle.path().to_path_buf();
+    let ca_bundle_path = ca_source.clone();
+    assert_eq!(
+        fs::symlink_metadata(&ca_source)?.permissions().mode() & 0o777,
+        0o600
+    );
     let tcp_listeners = TcpHostListeners::bind_loopback(2)?;
     let mut command = vec!["/xf5-probe".to_string()];
     command.extend(tcp_listeners.probe_args());
@@ -1183,6 +1231,12 @@ fn gvisor_policy_driver_enforces_limits_ca_mount_timeout_and_cleanup() -> TestRe
         return Err(test_error("gVisor crash cleanup left work directory"));
     }
     assert_no_process_mentioning(&crash_plan.container_name, "gVisor crash cleanup")?;
+    ca_bundle
+        .cleanup()
+        .map_err(|error| test_error(error.to_string()))?;
+    if ca_bundle_path.exists() {
+        return Err(test_error("materialized CA bundle was not cleaned up"));
+    }
     Ok(())
 }
 
@@ -1201,8 +1255,15 @@ fn kata_policy_driver_enforces_limits_ca_mount_timeout_and_cleanup() -> TestResu
     let suffix = unique_suffix()?;
     let root_directory = WorkDirectory::create(&work, "xf24-kata", suffix)?;
     let root = root_directory.path();
-    let ca_source = root.join("ca-bundle.pem");
-    fs::write(&ca_source, b"XF24-CA-BUNDLE\n")?;
+    let ca_authority = RunCaAuthority::generate().map_err(|error| test_error(error.to_string()))?;
+    let ca_bundle = materialize_ca_bundle(&root.join("ca"), ca_authority.ca_bundle_pem())
+        .map_err(|error| test_error(error.to_string()))?;
+    let ca_source = ca_bundle.path().to_path_buf();
+    let ca_bundle_path = ca_source.clone();
+    assert_eq!(
+        fs::symlink_metadata(&ca_source)?.permissions().mode() & 0o777,
+        0o600
+    );
     let lab = KataLab::start(&work.join(format!("kata-xf24-{suffix}")))?;
     let namespace = format!("xf24-sandbox-{suffix}");
     let driver = KataDriver::new(lab.socket(), namespace.clone()).with_ctr_binary("/usr/bin/ctr");
@@ -1384,5 +1445,328 @@ fn kata_policy_driver_enforces_limits_ca_mount_timeout_and_cleanup() -> TestResu
         "ctr containers after crash cleanup",
     )?;
     assert_no_process_mentioning(&crash_plan.container_name, "Kata crash cleanup")?;
+    ca_bundle
+        .cleanup()
+        .map_err(|error| test_error(error.to_string()))?;
+    if ca_bundle_path.exists() {
+        return Err(test_error("materialized CA bundle was not cleaned up"));
+    }
+    Ok(())
+}
+
+struct HostPublicResolver;
+
+impl IpResolver for HostPublicResolver {
+    fn resolve(&self, _host: &str, _port: u16) -> Result<Vec<IpAddr>, EgressError> {
+        "93.184.216.34"
+            .parse::<IpAddr>()
+            .map(|address| vec![address])
+            .map_err(|error| EgressError::ResolveFailed(error.to_string()))
+    }
+}
+
+struct HostMappingDialer {
+    expected: SocketAddr,
+    local: SocketAddr,
+}
+
+impl SocketDialer for HostMappingDialer {
+    fn connect(&self, address: SocketAddr, timeout: Duration) -> Result<TcpStream, EgressError> {
+        if address != self.expected {
+            return Err(EgressError::ConnectFailed(
+                "unexpected host dial target".to_string(),
+            ));
+        }
+        TcpStream::connect_timeout(&self.local, timeout)
+            .map_err(|error| EgressError::ConnectFailed(error.to_string()))
+    }
+}
+
+struct HostTlsResolver {
+    certified: Arc<CertifiedKey>,
+}
+
+impl std::fmt::Debug for HostTlsResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("HostTlsResolver")
+    }
+}
+
+impl ResolvesServerCert for HostTlsResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.certified.clone())
+    }
+}
+
+fn generate_host_certificate(
+    host: &str,
+) -> Result<
+    (
+        CertificateDer<'static>,
+        CertificateDer<'static>,
+        PrivateKeyDer<'static>,
+    ),
+    TestError,
+> {
+    let ca_key = KeyPair::generate()?;
+    let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_cert = ca_params.self_signed(&ca_key)?;
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate()?;
+    let mut leaf_params = CertificateParams::new(vec![host.to_string()])?;
+    leaf_params.use_authority_key_identifier_extension = true;
+    let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer)?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    Ok((ca_cert.der().clone(), leaf_cert.der().clone(), key))
+}
+
+fn read_host_http_request<R: Read>(
+    stream: &mut R,
+) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    let mut buffer = Vec::new();
+    let header_end = loop {
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Err(test_error("upstream closed before headers"));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let headers = String::from_utf8_lossy(&buffer[..header_end]).to_ascii_lowercase();
+    let mut content_length = 0usize;
+    for line in headers.split("\r\n") {
+        if let Some(value) = line.strip_prefix("content-length:") {
+            content_length = value.trim().parse::<usize>()?;
+        }
+    }
+    while buffer.len() < header_end + content_length {
+        let mut chunk = [0u8; 4096];
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Err(test_error("upstream closed before body"));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    Ok(buffer)
+}
+
+#[allow(deprecated, clippy::type_complexity)]
+fn spawn_host_tls_upstream(
+    certificate: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+    body: &str,
+) -> Result<
+    (
+        SocketAddr,
+        Arc<Mutex<Vec<Vec<u8>>>>,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ),
+    TestError,
+> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let certified = CertifiedKey::from_der(vec![certificate], key, &provider)
+        .map_err(|error| test_error(error.to_string()))?;
+    let config = Arc::new(
+        ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|error| test_error(error.to_string()))?
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(HostTlsResolver {
+                certified: Arc::new(certified),
+            })),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let address = listener.local_addr()?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&requests);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes();
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let Ok(connection) = ServerConnection::new(Arc::clone(&config)) else {
+                        continue;
+                    };
+                    let mut tls = StreamOwned::new(connection, stream);
+                    if let Ok(request) = read_host_http_request(&mut tls) {
+                        if let Ok(mut recorded) = recorded.lock() {
+                            recorded.push(request);
+                        }
+                        let _ = tls.write_all(&response);
+                        let _ = tls.flush();
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((address, requests, stop, handle))
+}
+
+#[test]
+fn kata_neighbor_microvm_is_rejected_by_production_vsock_listener() -> TestResult {
+    require_lab_container()?;
+    let work = work_root()?;
+    let rootfs_path = work.join("rootfs");
+    if !rootfs_path.is_dir() {
+        return Err(test_error(format!(
+            "Kata rootfs does not exist: {}; run mise run test:system:sandbox-linux",
+            rootfs_path.display()
+        )));
+    }
+    let rootfs = fs::canonicalize(&rootfs_path)?
+        .to_str()
+        .ok_or_else(|| test_error("non-UTF-8 rootfs"))?
+        .to_owned();
+    let suffix = unique_suffix()?;
+    let (port_a, _port_b) = dynamic_vsock_ports(suffix)?;
+    let lab = KataLab::start(&work.join(format!("kata-xf26-{suffix}")))?;
+    let namespace = format!("xf26-sandbox-{suffix}");
+
+    let id_a = format!("xf26-kata-vm-a-{suffix}");
+    let id_b = format!("xf26-kata-vm-b-{suffix}");
+    let command_args = vec![
+        "/xf5-probe".to_owned(),
+        "vsock-http".to_owned(),
+        port_a.to_string(),
+    ];
+    let args_a = kata_run_args(&rootfs, &id_a, &command_args);
+    let args_b = kata_run_args(&rootfs, &id_b, &command_args);
+    let mut command_a = ctr_base_command(&lab, &namespace, &args_a);
+    let mut command_b = ctr_base_command(&lab, &namespace, &args_b);
+    command_a.stdout(Stdio::piped()).stderr(Stdio::piped());
+    command_b.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let child_a = command_a.spawn()?;
+    let child_b = command_b.spawn()?;
+    let (cid_a, cid_b) = wait_for_two_guest_cids(&id_a, &id_b, Duration::from_secs(20))?;
+    if cid_a == cid_b {
+        return Err(test_error(format!(
+            "parallel microVMs reported the same guest CID {cid_a}"
+        )));
+    }
+
+    let secret = "sk-ant-test-fixture-only-xf26-kata-0123456789abcdef";
+    let response_body = r#"{"id":"msg_vsock_proxy"}"#;
+    let (ca_der, leaf_der, key_der) = generate_host_certificate("api.example.test")?;
+    let (upstream_address, requests, stop, upstream_handle) =
+        spawn_host_tls_upstream(leaf_der, key_der, response_body)?;
+    let upstream_ip: IpAddr = "93.184.216.34".parse()?;
+    let binding = ListenerBinding {
+        run_id: format!("run-xf26-{suffix}"),
+        binding_id: "ANTHROPIC_BASE_URL".to_string(),
+        fencing_token: "1".to_string(),
+        peer_identity: PeerIdentity::VsockGuestCid(cid_a),
+        upstream: UpstreamTarget::https("api.example.test", 443)
+            .map_err(|error| test_error(error.to_string()))?,
+        secret_id: "0193f1a0-7000-7000-8000-000000000002".to_string(),
+        secret_header: SecretHeader::new("x-api-key", "")
+            .map_err(|error| test_error(error.to_string()))?,
+        secret: SecretValue::new(secret).map_err(|error| test_error(error.to_string()))?,
+        allowed_methods: vec!["POST".to_string()],
+        allowed_path_prefixes: vec!["/v1/messages".to_string()],
+    };
+    let proxy = Arc::new(
+        SecretlessProxy::new(
+            binding.clone(),
+            Arc::new(HostPublicResolver),
+            TlsClient::with_roots(vec![ca_der]).map_err(|error| test_error(error.to_string()))?,
+            Arc::new(HostMappingDialer {
+                expected: SocketAddr::new(upstream_ip, 443),
+                local: upstream_address,
+            }),
+        )
+        .map_err(|error| test_error(error.to_string()))?,
+    );
+    let manager = ListenerManager::new();
+    manager
+        .start_binding(
+            binding,
+            ProxyFrontend::BaseUrlRewrite(proxy),
+            Box::new(VsockListener::bind(port_a).map_err(|error| test_error(error.to_string()))?),
+        )
+        .map_err(|error| test_error(error.to_string()))?;
+
+    let output_a = child_a.wait_with_output()?;
+    let output_b = child_b.wait_with_output()?;
+    stop.store(true, Ordering::SeqCst);
+    let _ = upstream_handle.join();
+    manager
+        .shutdown()
+        .map_err(|error| test_error(error.to_string()))?;
+    if !manager.active_keys().is_empty() {
+        return Err(test_error("vsock listener manager left active listeners"));
+    }
+    if !output_a.status.success() || !output_b.status.success() {
+        return Err(test_error(format!(
+            "parallel Kata run failed: a={} b={}",
+            output_text(&output_a),
+            output_text(&output_b)
+        )));
+    }
+    let report_a = String::from_utf8_lossy(&output_a.stdout).into_owned();
+    let report_b = String::from_utf8_lossy(&output_b.stdout).into_owned();
+    println!("xf26: kata_vsock_vm_a_report\n{report_a}");
+    println!("xf26: kata_vsock_vm_b_report\n{report_b}");
+    require_contains(
+        &report_a,
+        "HTTP/1.1 200 OK",
+        "VM A production listener report",
+    )?;
+    require_contains(&report_a, response_body, "VM A production listener report")?;
+    require_absent(&report_a, secret, "VM A production listener report")?;
+    require_absent(
+        &report_b,
+        "HTTP/1.1 200 OK",
+        "VM B production listener report",
+    )?;
+    require_absent(&report_b, secret, "VM B production listener report")?;
+    require_empty_probe_response_block(&report_b, port_a, "VM B production listener report")?;
+
+    let recorded = requests
+        .lock()
+        .map_err(|_| test_error("poisoned upstream request log"))?;
+    if recorded.len() != 1 {
+        return Err(test_error(format!(
+            "neighbor microVM must be rejected before upstream dial; got {} upstream requests",
+            recorded.len()
+        )));
+    }
+    let upstream_text = String::from_utf8_lossy(&recorded[0]);
+    require_contains(
+        &upstream_text,
+        &format!("x-api-key: {secret}\r\n"),
+        "production listener upstream request",
+    )?;
+    require_contains(
+        &upstream_text,
+        "Host: api.example.test\r\n",
+        "production listener upstream request",
+    )?;
+    require_absent(&upstream_text, "guest-planted", "upstream request")?;
+    require_absent(&upstream_text, "evil.example", "upstream request")?;
+    drop(recorded);
+
+    let listings = ctr_containers_listing(&lab, &namespace)?;
+    require_absent(&listings, &id_a, "ctr containers after VM A")?;
+    require_absent(&listings, &id_b, "ctr containers after VM B")?;
+    println!("xf26: kata_vsock_cid_rejection cid_a={cid_a} cid_b={cid_b} upstream_requests=1");
     Ok(())
 }

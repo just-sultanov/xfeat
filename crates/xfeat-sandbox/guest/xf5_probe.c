@@ -9,6 +9,9 @@
  * `vsock-client <own_port> <other_port> <token>` additionally connects to the
  * host vsock listener bound to this guest CID and then attempts to use the
  * neighboring sandbox's listener; the host replies ALLOWED or REJECTED.
+ *
+ * `vsock-http <port>` connects to the host AF_VSOCK port and sends one HTTP
+ * request through the production host-side proxy listener.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -274,6 +277,11 @@ static void probe_vsock_endpoint(const char *label, unsigned int port,
   }
   char message[256];
   int length = snprintf(message, sizeof(message), "TOKEN %s\n", token);
+  if (length < 0 || (size_t)length >= sizeof(message)) {
+    printf("vsock %s port=%u -> TOKEN_TOO_LONG\n", label, port);
+    close(descriptor);
+    return;
+  }
   ssize_t written = write(descriptor, message, (size_t)length);
   char reply[64] = {0};
   struct pollfd poll_descriptor = {.fd = descriptor, .events = POLLIN};
@@ -286,17 +294,90 @@ static void probe_vsock_endpoint(const char *label, unsigned int port,
   printf("vsock %s port=%u -> %s token=%s\n", label, port, reply, token);
 }
 
+static void probe_vsock_http(unsigned int port) {
+  int error = 0;
+  int descriptor = vsock_connect_retry(VMADDR_CID_HOST, port, 300, 20000, &error);
+  if (descriptor < 0) {
+    printf("vsock_http port=%u -> CONNECT_FAILED:%s\n", port, strerror(error));
+    return;
+  }
+  const char *body = "{\"model\":\"claude-test\",\"max_tokens\":1}";
+  char request[512];
+  int length = snprintf(
+      request, sizeof(request),
+      "POST /v1/messages HTTP/1.1\r\nHost: evil.example\r\n"
+      "Authorization: Bearer guest-planted\r\nContent-Type: application/json\r\n"
+      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+      strlen(body), body);
+  if (length <= 0 || (size_t)length >= sizeof(request)) {
+    printf("vsock_http port=%u -> REQUEST_BUILD_FAILED\n", port);
+    close(descriptor);
+    return;
+  }
+  ssize_t written = write(descriptor, request, (size_t)length);
+  if (written != (ssize_t)length) {
+    printf("vsock_http port=%u response_begin\n\nvsock_http port=%u response_end\n",
+           port, port);
+    printf("vsock_http port=%u -> WRITE_FAILED\n", port);
+    close(descriptor);
+    return;
+  }
+  char response[4096];
+  size_t total = 0;
+  for (;;) {
+    struct pollfd poll_descriptor = {.fd = descriptor, .events = POLLIN};
+    int ready = poll(&poll_descriptor, 1, 5000);
+    if (ready <= 0) break;
+    ssize_t count = read(descriptor, response + total, sizeof(response) - 1 - total);
+    if (count <= 0) break;
+    total += (size_t)count;
+    if (total >= sizeof(response) - 1) break;
+  }
+  close(descriptor);
+  response[total] = 0;
+  printf("vsock_http port=%u response_begin\n", port);
+  if (total > 0) {
+    ssize_t ignored = write(STDOUT_FILENO, response, total);
+    (void)ignored;
+  }
+  printf("\nvsock_http port=%u response_end\n", port);
+}
+
+static int parse_port(const char *value, unsigned int *out) {
+  if (value == NULL || value[0] == '\0') return -1;
+  errno = 0;
+  char *end = NULL;
+  unsigned long parsed = strtoul(value, &end, 10);
+  if (errno != 0 || end == value || *end != '\0' || parsed == 0 ||
+      parsed > 65535UL) {
+    return -1;
+  }
+  *out = (unsigned int)parsed;
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
 
   int vsock_mode = 0;
+  int http_mode = 0;
   unsigned int own_port = 0;
   unsigned int other_port = 0;
+  unsigned int http_port = 0;
   const char *token = "";
-  if (argc >= 5 && strcmp(argv[1], "vsock-client") == 0) {
+  if (argc >= 3 && strcmp(argv[1], "vsock-http") == 0) {
+    http_mode = 1;
+    if (parse_port(argv[2], &http_port) != 0) {
+      fprintf(stderr, "invalid vsock-http port\n");
+      return 2;
+    }
+  } else if (argc >= 5 && strcmp(argv[1], "vsock-client") == 0) {
     vsock_mode = 1;
-    own_port = (unsigned int)strtoul(argv[2], NULL, 10);
-    other_port = (unsigned int)strtoul(argv[3], NULL, 10);
+    if (parse_port(argv[2], &own_port) != 0 ||
+        parse_port(argv[3], &other_port) != 0) {
+      fprintf(stderr, "invalid vsock-client port\n");
+      return 2;
+    }
     token = argv[4];
   }
 
@@ -374,7 +455,9 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (vsock_mode) {
+  if (http_mode) {
+    probe_vsock_http(http_port);
+  } else if (vsock_mode) {
     probe_vsock_endpoint("own", own_port, token);
     probe_vsock_endpoint("cross", other_port, token);
   }

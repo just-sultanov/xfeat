@@ -12,3 +12,6 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 xfeat-core.workspace = true
+
+[dev-dependencies]
+xfeat-secrets.workspace = true

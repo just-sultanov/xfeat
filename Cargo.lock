@@ -5665,6 +5665,7 @@ dependencies = [
  "time",
  "x509-parser",
  "yasna",
+ "zeroize",
 ]
 
 [[package]]
@@ -8704,6 +8705,7 @@ dependencies = [
 name = "xfeat-core"
 version = "0.1.0"
 dependencies = [
+ "ipnet",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -8777,6 +8779,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "xfeat-core",
+ "xfeat-secrets",
 ]
 
 [[package]]
@@ -8784,16 +8787,22 @@ name = "xfeat-secrets"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
+ "aho-corasick",
  "ed25519-dalek",
  "getrandom 0.4.4",
  "hmac",
  "rcgen",
+ "rustix",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
+ "socket2",
  "tempfile",
  "uuid",
  "webpki-roots",
+ "x509-parser",
  "xfeat-core",
  "zeroize",
 ]
@@ -8873,6 +8882,9 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -8929,6 +8941,9 @@ dependencies = [
 name = "xfeat-worker"
 version = "0.1.0"
 dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
@@ -8936,9 +8951,12 @@ dependencies = [
  "tokio-postgres",
  "uuid",
  "xfeat-core",
+ "xfeat-proto",
  "xfeat-runtime",
+ "xfeat-secrets",
  "xfeat-store",
  "xfeat-xtdb",
+ "zeroize",
 ]
 
 [[package]]

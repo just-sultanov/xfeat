@@ -12,6 +12,7 @@ pub mod auth;
 pub mod auth_context;
 pub mod background;
 pub mod domain;
+pub mod egress_config;
 pub mod http;
 pub(crate) mod http_response;
 pub(crate) mod http_support;
@@ -44,6 +45,11 @@ pub use auth_context::{
     resolve_project_organization, resolve_run_organization,
 };
 pub use domain::http::domain_router;
+pub use egress_config::{
+    EgressConfigError, PLATFORM_EGRESS_ALLOWLIST_ENV, PLATFORM_EGRESS_DENYLIST_ENV,
+    parse_platform_egress_config, parse_platform_egress_environment,
+    platform_egress_policy_from_env,
+};
 pub use iam::{
     ApiServerHandle, BootstrapPolicy, IamService, api_router, iam_router, spawn_api_server,
 };

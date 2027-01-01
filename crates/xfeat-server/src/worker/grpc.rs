@@ -27,6 +27,7 @@ use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use tonic::{Request, Response, Status};
 use tower::{Layer, Service};
 use uuid::Uuid;
+use xfeat_core::egress::allowed_hosts_allows;
 use xfeat_core::leases::{CLAIM_TTL_SECONDS, RUN_LEASE_TTL_SECONDS};
 use xfeat_core::{
     AgentRuntimeKind, IsolationTier, OrganizationId, OrganizationMemberId, RunId, RunStatus,
@@ -54,6 +55,9 @@ use zeroize::Zeroizing;
 
 use super::ca::{
     IssuedServerCertificate, NodeCertAuthority, certificate_is_current, parse_node_certificate,
+};
+use crate::domain::http::secret_proxy_validation::{
+    binding_mode_proto, parse_internal_egress_allowlist_policy_value,
 };
 use crate::iam::IamService;
 use crate::run_jwt::{RunScopedJwtClaims, RunScopedJwtKeyRing, intersect_permissions};
@@ -754,9 +758,7 @@ struct StagedRunSecret {
     delivery_mode: worker_v1::SecretDeliveryMode,
     plaintext: Zeroizing<Vec<u8>>,
     allowed_hosts: Vec<String>,
-    local_upstream_env: Option<String>,
-    upstream_url: Option<String>,
-    inject_header: Option<String>,
+    bindings: Vec<worker_v1::RunSecretBinding>,
     key_version: u32,
 }
 
@@ -947,6 +949,12 @@ struct RunTimeoutContext {
     policy: Value,
 }
 
+// Worker-path decision (XF-26): this organization policy read stays on the
+// admin pool keyed by the mTLS-bound node organization_id because the
+// RunWorker tenant principal has no interactive user membership required by
+// get_organization_summary(); secret rows and fetch checks use the signed
+// run-worker tenant transaction (`begin_run_worker_tx`). Recorded in
+// docs/architecture/security.md and impl-report-r3.md.
 async fn load_organization_policy(
     service: &WorkerGrpcService,
     organization_id: Uuid,
@@ -3875,9 +3883,29 @@ impl WorkerGrpcService {
             .clone()
             .or_else(|| self.iam.secret_backend.clone())
             .ok_or_else(|| Status::unavailable("secret backend is not configured"))?;
+        let organization_policy = load_organization_policy(self, node.organization_id).await?;
+        let internal_egress_allowlist = parse_internal_egress_allowlist_policy_value(
+            &organization_policy.policy,
+        )
+        .map_err(|_| Status::failed_precondition("stored internal egress allowlist is invalid"))?;
+        let platform_egress_policy = worker_v1::PlatformEgressPolicySnapshot {
+            denylist_cidrs: self.iam.platform_egress_policy.effective_denylist_cidrs(),
+            allowlist_cidrs: self.iam.platform_egress_policy.operator_allowlist_cidrs(),
+        };
+        let internal_egress_allowlist_proto: Vec<worker_v1::InternalEgressAllowlistEntry> =
+            internal_egress_allowlist
+                .iter()
+                .map(|entry| worker_v1::InternalEgressAllowlistEntry {
+                    hostname: entry.hostname.clone(),
+                    pinned_ip_cidr: entry.pinned_ip_cidr.clone(),
+                    port: u32::from(entry.port),
+                })
+                .collect();
         if request.secret_ids.is_empty() {
             return Ok(worker_v1::FetchRunSecretsResponse {
                 secrets: Vec::new(),
+                platform_egress_policy: Some(platform_egress_policy),
+                internal_egress_allowlist: internal_egress_allowlist_proto,
             });
         }
         let mut requested_ids: Vec<Uuid> = Vec::with_capacity(request.secret_ids.len());
@@ -3957,19 +3985,37 @@ impl WorkerGrpcService {
         )
         .await?;
         let policy = effective_policy(&layers)?;
-        let mut bindings: HashMap<Uuid, (String, String, String)> = HashMap::new();
+        let mut bindings_by_secret: HashMap<Uuid, Vec<worker_v1::RunSecretBinding>> =
+            HashMap::new();
         if let Some(network) = policy.network.as_ref()
             && let Some(secret_bindings) = network.secret_proxy_bindings.as_ref()
         {
             for binding in secret_bindings {
-                bindings
+                let upstream = binding.parsed_upstream().map_err(|_| {
+                    Status::failed_precondition("stored secret proxy binding is invalid")
+                })?;
+                let Some(row) = by_id.get(&binding.secret_id.as_uuid()) else {
+                    continue;
+                };
+                if !allowed_hosts_allows(
+                    &row.allowed_hosts,
+                    &upstream.scheme,
+                    &upstream.host,
+                    upstream.port,
+                ) {
+                    return Err(Status::failed_precondition(
+                        "secret proxy binding target is not allowed by secret allowed_hosts",
+                    ));
+                }
+                bindings_by_secret
                     .entry(binding.secret_id.as_uuid())
-                    .or_insert_with(|| {
-                        (
-                            binding.local_upstream_env.clone(),
-                            binding.upstream_url.clone(),
-                            binding.inject_header.clone(),
-                        )
+                    .or_default()
+                    .push(worker_v1::RunSecretBinding {
+                        binding_id: binding.local_upstream_env.clone(),
+                        mode: binding_mode_proto(binding.mode) as i32,
+                        local_upstream_env: binding.local_upstream_env.clone(),
+                        upstream_url: binding.upstream_url.clone(),
+                        inject_header: binding.inject_header.clone(),
                     });
             }
         }
@@ -3999,7 +4045,7 @@ impl WorkerGrpcService {
                 "ssh_signing_proxy" => worker_v1::SecretDeliveryMode::SshSigningProxy,
                 _ => return Err(secret_denied()),
             };
-            let binding = bindings.get(&secret_id);
+            let run_bindings = bindings_by_secret.remove(&secret_id).unwrap_or_default();
             staged.push(StagedRunSecret {
                 secret_id,
                 delivery_mode,
@@ -4007,9 +4053,7 @@ impl WorkerGrpcService {
                 // later error before the response is built.
                 plaintext: plaintext.into_zeroizing(),
                 allowed_hosts: row.allowed_hosts.clone(),
-                local_upstream_env: binding.map(|value| value.0.clone()),
-                upstream_url: binding.map(|value| value.1.clone()),
-                inject_header: binding.map(|value| value.2.clone()),
+                bindings: run_bindings,
                 key_version,
             });
         }
@@ -4019,19 +4063,25 @@ impl WorkerGrpcService {
             // extra copy; tonic/prost serialization copies are the documented
             // residual response-memory boundary.
             let secret_value = std::mem::take(&mut *entry.plaintext);
+            let first_binding = entry.bindings.first();
             secrets.push(worker_v1::RunSecret {
                 secret_id: entry.secret_id.to_string(),
                 delivery_mode: entry.delivery_mode as i32,
                 secret_value,
                 allowed_hosts: entry.allowed_hosts,
-                local_upstream_env: entry.local_upstream_env,
-                upstream_url: entry.upstream_url,
-                inject_header: entry.inject_header,
+                local_upstream_env: first_binding.map(|binding| binding.local_upstream_env.clone()),
+                upstream_url: first_binding.map(|binding| binding.upstream_url.clone()),
+                inject_header: first_binding.map(|binding| binding.inject_header.clone()),
                 expires_at: None,
                 key_version: entry.key_version,
+                secret_proxy_bindings: entry.bindings,
             });
         }
-        Ok(worker_v1::FetchRunSecretsResponse { secrets })
+        Ok(worker_v1::FetchRunSecretsResponse {
+            secrets,
+            platform_egress_policy: Some(platform_egress_policy),
+            internal_egress_allowlist: internal_egress_allowlist_proto,
+        })
     }
 
     async fn require_active_skeleton(

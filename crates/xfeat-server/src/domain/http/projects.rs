@@ -28,6 +28,9 @@ use super::{
 };
 use crate::auth::AuthError;
 use crate::auth_context::AuthContext;
+use crate::domain::http::secret_proxy_validation::{
+    SecretBindingScope, validate_secret_proxy_bindings_for_policy,
+};
 use crate::http_support::load_context;
 use crate::iam::IamService;
 use crate::idempotency::HttpReply;
@@ -251,7 +254,22 @@ pub(super) async fn create_project(
             project_policy.require_attested_sandbox.unwrap_or(false) || require_attested_sandbox,
         );
     }
-    let _effective = resolve_effective_floor(&floor, &organization_policy, &project_policy)?;
+    // Validate merge/weakening against floor and organization layers, but
+    // validate secret bindings only for the layer being saved (the new
+    // project policy). Presave validation for a new project follows the
+    // organization-management rule for organization-scoped secrets; inherited
+    // org/floor bindings were validated at their own save point and are
+    // re-checked fail-closed by FetchRunSecrets.
+    let _ = resolve_effective_floor(&floor, &organization_policy, &project_policy)?;
+    let project_id = Uuid::now_v7();
+    validate_secret_proxy_bindings_for_policy(
+        &service,
+        identity.user_id,
+        organization_id.as_uuid(),
+        SecretBindingScope::NewProject,
+        &project_policy,
+    )
+    .await?;
     let policy = serde_json::to_value(&project_policy)?;
     let policy_text = serde_json::to_string(&policy)?;
     if let Some(owner_team_id) = request.owner_team_id
@@ -260,7 +278,6 @@ pub(super) async fn create_project(
     {
         return Err(AuthError::not_found("owner team not found"));
     }
-    let project_id = Uuid::now_v7();
     let owner_team_id = request.owner_team_id.unwrap_or_else(Uuid::nil);
     let view = ProjectView {
         id: project_id,
@@ -444,7 +461,15 @@ pub(super) async fn update_project(
         Some(project_policy.require_attested_sandbox.unwrap_or(false) || require_attested);
     let floor = policy_floor(&summary.parent_policy_floor)?;
     let organization_policy = organization_sandbox_policy(&summary.policy)?;
-    let _effective = resolve_effective_floor(&floor, &organization_policy, &project_policy)?;
+    let _ = resolve_effective_floor(&floor, &organization_policy, &project_policy)?;
+    validate_secret_proxy_bindings_for_policy(
+        &service,
+        identity.user_id,
+        organization_id.as_uuid(),
+        SecretBindingScope::Project(project_id),
+        &project_policy,
+    )
+    .await?;
     let policy = serde_json::to_value(&project_policy)?;
     let policy_text = serde_json::to_string(&policy)?;
     let view = ProjectView {

@@ -11,7 +11,6 @@ use serde::de::{Error as DeError, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
-use url::Url;
 
 use crate::error::AppError;
 use crate::ids::SecretId;
@@ -155,6 +154,13 @@ pub struct SecretProxyBinding {
     pub secret_id: SecretId,
     pub upstream_url: String,
     pub inject_header: String,
+}
+
+impl SecretProxyBinding {
+    /// Parses and validates this binding's single HTTPS `upstream_url`.
+    pub fn parsed_upstream(&self) -> Result<crate::egress::SecretProxyUpstream, AppError> {
+        crate::egress::parse_secret_proxy_upstream_url(&self.upstream_url)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -714,37 +720,9 @@ pub fn validate_read_only_mount_path(mount: &str) -> Result<(), AppError> {
 }
 
 fn validate_upstream_url(field: &str, value: &str) -> Result<(), AppError> {
-    if value.trim() != value || value.is_empty() {
-        return Err(invalid_policy(format!(
-            "{field} must be a non-empty https URL without surrounding whitespace"
-        )));
-    }
-    let parsed = Url::parse(value).map_err(|_| {
-        invalid_policy(format!(
-            "{field} must be a valid https URL with a host and no path, query, fragment or userinfo"
-        ))
-    })?;
-    if parsed.scheme() != "https" {
-        return Err(invalid_policy(format!("{field} must use the https scheme")));
-    }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(invalid_policy(format!("{field} must include a host")));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(invalid_policy(format!("{field} must not include userinfo")));
-    }
-    if parsed.port().is_some_and(|port| port == 0) {
-        return Err(invalid_policy(format!("{field} port must be valid")));
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(invalid_policy(format!(
-            "{field} must not include a query or fragment"
-        )));
-    }
-    if !parsed.path().is_empty() && parsed.path() != "/" {
-        return Err(invalid_policy(format!("{field} must not include a path")));
-    }
-    Ok(())
+    crate::egress::parse_secret_proxy_upstream_url(value)
+        .map(|_| ())
+        .map_err(|error| invalid_policy(format!("{field}: {}", error.message())))
 }
 
 fn is_valid_env_name(value: &str) -> bool {
@@ -873,6 +851,11 @@ fn validate_policy_structure(policy: &SandboxPolicy) -> Result<(), AppError> {
                 if !is_valid_header_name(&binding.inject_header) {
                     return Err(invalid_policy(format!(
                         "{field}.inject_header must be a valid HTTP header name"
+                    )));
+                }
+                if crate::egress::is_reserved_secret_header_name(&binding.inject_header) {
+                    return Err(invalid_policy(format!(
+                        "{field}.inject_header must not be a reserved framing or hop-by-hop header name"
                     )));
                 }
                 validate_upstream_url(&format!("{field}.upstream_url"), &binding.upstream_url)?;
@@ -1715,6 +1698,10 @@ mod tests {
             ("1BAD", "x-api-key"),
             ("API_URL", ""),
             ("API_URL", "bad header"),
+            ("API_URL", "host"),
+            ("API_URL", "Content-Length"),
+            ("API_URL", "transfer-encoding"),
+            ("API_URL", "connection"),
         ] {
             let policy = SandboxPolicy::from_json_str(&format!(
                 r#"{{"network":{{"secret_proxy_bindings":[{{"mode":"base_url_rewrite","local_upstream_env":"{env_name}","secret_id":"0193f1a0-7000-7000-8000-000000000002","upstream_url":"https://api.anthropic.com:443","inject_header":"{header}"}}]}}}}"#
