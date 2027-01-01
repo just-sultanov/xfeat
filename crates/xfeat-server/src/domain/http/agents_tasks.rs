@@ -36,6 +36,9 @@ use super::{
 use crate::auth::AuthError;
 use crate::auth_context::AuthContext;
 use crate::domain::http::projects::{is_team_lead, team_exists};
+use crate::domain::http::secret_proxy_validation::{
+    SecretBindingScope, validate_secret_proxy_bindings_for_policy,
+};
 use crate::iam::IamService;
 use crate::idempotency::{build_domain_idempotency_request, validate_idempotency_key};
 
@@ -257,15 +260,13 @@ fn validate_agent_policy_layers(
     organization_policy: &SandboxPolicy,
     project_policy: Option<&SandboxPolicy>,
     agent_policy: &SandboxPolicy,
-) -> Result<(), AuthError> {
+) -> Result<SandboxPolicy, AuthError> {
     let mut layers = vec![floor.clone(), organization_policy.clone()];
     if let Some(project_policy) = project_policy {
         layers.push(project_policy.clone());
     }
     layers.push(agent_policy.clone());
-    SandboxPolicy::merge_floor_layers(&layers)
-        .map(|_| ())
-        .map_err(map_app_error)
+    SandboxPolicy::merge_floor_layers(&layers).map_err(map_app_error)
 }
 
 pub(super) async fn create_agent(
@@ -325,12 +326,23 @@ pub(super) async fn create_agent(
         Some(value) => parse_sandbox_policy(&value, "sandbox_policy")?,
         None => xfeat_core::SandboxPolicy::default(),
     };
-    validate_agent_policy_layers(
+    let _ = validate_agent_policy_layers(
         &floor,
         &organization_policy,
         project_policy.as_ref(),
         &agent_policy,
     )?;
+    validate_secret_proxy_bindings_for_policy(
+        &service,
+        identity.user_id,
+        organization_id.as_uuid(),
+        match request.project_id {
+            Some(project_id) => SecretBindingScope::Project(project_id),
+            None => SecretBindingScope::Organization,
+        },
+        &agent_policy,
+    )
+    .await?;
     let (node_selector, _selector) =
         validate_agent_node_selector(request.node_selector, runtime_kind)?;
     let default_repositories = request.default_repositories.unwrap_or_else(|| json!([]));
@@ -568,6 +580,9 @@ pub(super) async fn update_agent(
         Some(value) => value,
         None => current.project_id,
     };
+    if project_id != current.project_id {
+        require_can_manage_agent(&ctx, project_id, team_lead, organization_id)?;
+    }
     let project_policy = match project_id {
         Some(project_id) => {
             let Some(project) = fetch_project(&client, project_id).await? else {
@@ -605,12 +620,23 @@ pub(super) async fn update_agent(
         Some(value) => parse_sandbox_policy(&value, "sandbox_policy")?,
         None => parse_sandbox_policy(&current.sandbox_policy, "stored sandbox_policy")?,
     };
-    validate_agent_policy_layers(
+    let _ = validate_agent_policy_layers(
         &floor,
         &organization_policy,
         project_policy.as_ref(),
         &agent_policy,
     )?;
+    validate_secret_proxy_bindings_for_policy(
+        &service,
+        identity.user_id,
+        organization_id.as_uuid(),
+        match project_id {
+            Some(project_id) => SecretBindingScope::Project(project_id),
+            None => SecretBindingScope::Organization,
+        },
+        &agent_policy,
+    )
+    .await?;
     let sandbox_policy = serde_json::to_value(&agent_policy)?;
     let view = AgentView {
         id: agent_id,
@@ -1717,7 +1743,7 @@ mod tests {
             Some(&project_policy),
             &weak_agent,
         ) {
-            Ok(()) => panic!("project-scoped agent weakening project policy must fail"),
+            Ok(_) => panic!("project-scoped agent weakening project policy must fail"),
             Err(error) => error,
         };
         assert_eq!(error.status(), 422);

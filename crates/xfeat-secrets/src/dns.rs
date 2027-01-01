@@ -1,6 +1,11 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 
+use xfeat_core::egress::{
+    InternalEgressAllowlistEntry, PlatformEgressPolicy, ValidatedInternalEgressEntry,
+    validate_internal_egress_allowlist,
+};
+
 use crate::EgressError;
 
 /// Resolves a host name to candidate IP addresses.
@@ -32,6 +37,72 @@ fn deduplicate_ips(addresses: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
     ips
 }
 
+/// Destination policy applied to every resolved address of a new connection.
+///
+/// The default policy is strict `is_global` plus the mandatory platform
+/// denylist and no internal allowlist entries. A run's policy adds the
+/// organization's validated internal egress allowlist and the effective
+/// platform policy snapshot from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DestinationPolicy {
+    internal_allowlist: Vec<ValidatedInternalEgressEntry>,
+    platform: PlatformEgressPolicy,
+}
+
+impl Default for DestinationPolicy {
+    fn default() -> Self {
+        Self::strict_global()
+    }
+}
+
+impl DestinationPolicy {
+    /// Builds a policy from already-validated internal entries and a platform
+    /// policy.
+    pub fn new(
+        platform: PlatformEgressPolicy,
+        internal_allowlist: Vec<ValidatedInternalEgressEntry>,
+    ) -> Self {
+        Self {
+            internal_allowlist,
+            platform,
+        }
+    }
+
+    /// Builds a policy from raw internal allowlist entries, validating their
+    /// shape and canonical form first.
+    pub fn from_allowlist_entries(
+        platform: PlatformEgressPolicy,
+        entries: &[InternalEgressAllowlistEntry],
+    ) -> Result<Self, EgressError> {
+        let validated = validate_internal_egress_allowlist(entries)
+            .map_err(|_| EgressError::InvalidUpstream("invalid internal egress allowlist"))?;
+        Ok(Self::new(platform, validated))
+    }
+
+    /// Strict `is_global` policy with the mandatory denylist and no internal
+    /// allowlist entries.
+    pub fn strict_global() -> Self {
+        Self {
+            internal_allowlist: Vec::new(),
+            platform: PlatformEgressPolicy::mandatory_only(),
+        }
+    }
+
+    pub fn platform(&self) -> &PlatformEgressPolicy {
+        &self.platform
+    }
+
+    pub fn internal_allowlist(&self) -> &[ValidatedInternalEgressEntry] {
+        &self.internal_allowlist
+    }
+
+    fn internal_allows(&self, host: &str, port: u16, address: IpAddr) -> bool {
+        self.internal_allowlist
+            .iter()
+            .any(|entry| entry.matches(host, port, address))
+    }
+}
+
 /// Resolves the upstream name and pins the single verified IP address.
 ///
 /// A response containing any non-global address is rejected as a whole, so a
@@ -41,17 +112,69 @@ pub fn resolve_and_pin(
     port: u16,
     resolver: &dyn IpResolver,
 ) -> Result<IpAddr, EgressError> {
+    let policy = DestinationPolicy::strict_global();
+    resolve_and_pin_with_policy(host, port, resolver, &policy)
+}
+
+/// Resolves `host` with `resolver` and validates every answer against
+/// `policy` before pinning the first verified address.
+///
+/// Resolution happens on every call (no TTL cache), so a later connection
+/// re-resolves and cannot reuse a previously pinned answer. Every answer must
+/// pass the policy; one rejected answer rejects the whole answer set.
+///
+/// Error categorization:
+/// * a mandatory or operator platform-denied address returns
+///   `PlatformDeniedAddress` when it would otherwise be allowed by
+///   `is_global` or by a matching organization allowlist entry, and
+///   `NonGlobalAddress` otherwise;
+/// * an internal address excluded by the operator allowlist returns
+///   `PlatformDeniedAddress`;
+/// * any other non-global address returns `NonGlobalAddress`.
+pub fn resolve_and_pin_with_policy(
+    host: &str,
+    port: u16,
+    resolver: &dyn IpResolver,
+    policy: &DestinationPolicy,
+) -> Result<IpAddr, EgressError> {
     if host.is_empty() || host.len() > 253 {
         return Err(EgressError::InvalidUpstream("invalid host length"));
     }
-    let addresses = resolver.resolve(host, port)?;
+    let addresses = deduplicate_ips(resolver.resolve(host, port)?);
     let Some(&first) = addresses.first() else {
         return Err(EgressError::NoGlobalAddress);
     };
-    if let Some(address) = addresses.iter().find(|address| !is_global_ip(**address)) {
-        return Err(EgressError::NonGlobalAddress(address.to_string()));
+    for &address in &addresses {
+        evaluate_address(host, port, address, policy)?;
     }
     Ok(first)
+}
+
+fn evaluate_address(
+    host: &str,
+    port: u16,
+    address: IpAddr,
+    policy: &DestinationPolicy,
+) -> Result<(), EgressError> {
+    let internal_match = policy.internal_allows(host, port, address);
+    let global = is_global_ip(address);
+    if policy.platform.denied(address) {
+        if global || internal_match {
+            return Err(EgressError::PlatformDeniedAddress(address.to_string()));
+        }
+        return Err(EgressError::NonGlobalAddress(address.to_string()));
+    }
+    if global {
+        return Ok(());
+    }
+    if !internal_match {
+        return Err(EgressError::NonGlobalAddress(address.to_string()));
+    }
+    if policy.platform.operator_allows_internal(address) {
+        Ok(())
+    } else {
+        Err(EgressError::PlatformDeniedAddress(address.to_string()))
+    }
 }
 
 /// Strict `is_global` filter for IPv4 and IPv6 addresses.

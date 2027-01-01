@@ -42,6 +42,18 @@ paths:
         `organization_owner` and is rejected with `403 ALLOW_SELF_APPROVAL_OWNER_ONLY`
         (PostgreSQL SQLSTATE `42501` is also raised by
         `update_organization_settings()`). Auditors are read-only.
+        Updates merge into the stored `organizations.policy` object instead
+        of replacing it from an empty object: keys in `policy` replace those
+        keys and preserve all other stored keys, while
+        `internal_egress_allowlist` is validated as a typed
+        `InternalEgressAllowlistEntry[]` and replaces only that key (a
+        `policy` update without that key preserves the stored allowlist).
+        Malformed entries return `422 VALIDATION_FAILED`. Entries are stored
+        as submitted and always filtered at resolution time by the mandatory
+        and operator `platform_egress_denylist` and the optional operator
+        allowlist. Saving a `SandboxPolicy` whose `secret_proxy_bindings`
+        target is outside the referenced secret's `allowed_hosts` returns
+        `422 SECRET_PROXY_TARGET_NOT_ALLOWED`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -779,6 +791,19 @@ paths:
         SLUG_ALREADY_EXISTS`). The same transaction creates
         `dag_versions(project:<project_id>, version=0)`. The project policy must not
         weaken the parent/organization floor (`422 SANDBOX_POLICY_WEAKENING`).
+        Saving own `sandbox_policy.network.secret_proxy_bindings` is validated
+        under the organization-management rule: the caller needs
+        secret-management rights for an organization-scoped secret (`project_id`
+        null) whose `allowed_hosts` allows the target, so an organization
+        manager can create a project with its initial binding. A binding
+        referencing another project's project-scoped secret, a missing secret,
+        an unauthorized secret or a host-mismatched target returns the same
+        generic `422 SECRET_PROXY_TARGET_NOT_ALLOWED` without oracle detail.
+        `FetchRunSecrets` still enforces project/share visibility until the
+        organization secret is shared with the new project via
+        `shareable_with_project_ids`; inherited organization/floor bindings are
+        validated at their own save points and re-checked fail-closed by
+        `FetchRunSecrets`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -836,7 +861,12 @@ paths:
       description: |
         Requires `project_admin+` on the project or `organization_admin+`.
         Weakening the effective policy floor returns `422
-        SANDBOX_POLICY_WEAKENING`.
+        SANDBOX_POLICY_WEAKENING`. Saving own
+        `sandbox_policy.network.secret_proxy_bindings` whose target is missing,
+        unauthorized or outside the referenced secret's `allowed_hosts`
+        returns `422 SECRET_PROXY_TARGET_NOT_ALLOWED`; inherited
+        organization/floor bindings are re-checked fail-closed by
+        `FetchRunSecrets`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -1117,7 +1147,12 @@ paths:
         Project profile requires `project_admin+`; team-wide profile requires
         `organization_admin+` or a `team_lead` of `owner_team_id`. The agent policy
         must not weaken the organization floor; `delegation_policy=auto_accept`
-        requires a non-empty `allowed_caller_project_ids` allowlist.
+        requires a non-empty `allowed_caller_project_ids` allowlist. Saving own
+        `sandbox_policy.network.secret_proxy_bindings` whose target is missing,
+        unauthorized or outside the referenced secret's `allowed_hosts`
+        returns `422 SECRET_PROXY_TARGET_NOT_ALLOWED`; inherited
+        organization/project bindings are re-checked fail-closed by
+        `FetchRunSecrets`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -1165,7 +1200,13 @@ paths:
     patch:
       operationId: updateAgent
       summary: Update an agent profile
-      description: Increments `profile_version`; same authorization and policy rules as create.
+      description: >
+        Increments `profile_version`; same authorization and policy rules as
+        create. Saving own `sandbox_policy.network.secret_proxy_bindings` whose
+        target is missing, unauthorized or outside the referenced secret's
+        `allowed_hosts` returns `422 SECRET_PROXY_TARGET_NOT_ALLOWED`; inherited
+        organization/project bindings are re-checked fail-closed by
+        `FetchRunSecrets`.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -2327,7 +2368,7 @@ components:
           properties:
             code:
               type: string
-              description: Stable machine code; includes IDEMPOTENCY_KEY_MISMATCH, STALE_READ_TIMEOUT, AUDITOR_READ_ONLY, ORGANIZATION_OWNER_REQUIRED, ALLOW_SELF_APPROVAL_OWNER_ONLY, LAST_ORGANIZATION_OWNER.
+              description: Stable machine code; includes IDEMPOTENCY_KEY_MISMATCH, STALE_READ_TIMEOUT, AUDITOR_READ_ONLY, ORGANIZATION_OWNER_REQUIRED, ALLOW_SELF_APPROVAL_OWNER_ONLY, LAST_ORGANIZATION_OWNER, SECRET_PROXY_TARGET_NOT_ALLOWED.
             message:
               type: string
             retryable:
@@ -2384,7 +2425,14 @@ components:
             format: uuid
         allowed_hosts:
           type: array
-          description: Validated hostnames or host:port allowlist entries.
+          description: |
+            Validated hostnames or host:port allowlist entries. On save and
+            on `FetchRunSecrets`, every `secret_proxy_bindings` target
+            `(scheme, host, port)` is checked against this list: only `https`
+            is accepted, host comparison is ASCII case-insensitive, a bare
+            hostname matches only port `443`, `host:port` matches only that
+            exact port, `[ipv6]:port` is supported, and wildcard entries
+            match nothing (fail-closed). An empty list denies every target.
           items:
             type: string
             minLength: 1
@@ -2446,7 +2494,14 @@ components:
           $ref: "#/components/schemas/SecretDeliveryMode"
         allowed_hosts:
           type: array
-          description: Validated hostnames or host:port allowlist entries.
+          description: |
+            Validated hostnames or host:port allowlist entries. On save and
+            on `FetchRunSecrets`, every `secret_proxy_bindings` target
+            `(scheme, host, port)` is checked against this list: only `https`
+            is accepted, host comparison is ASCII case-insensitive, a bare
+            hostname matches only port `443`, `host:port` matches only that
+            exact port, `[ipv6]:port` is supported, and wildcard entries
+            match nothing (fail-closed). An empty list denies every target.
           items:
             type: string
             minLength: 1
@@ -2563,14 +2618,82 @@ components:
           minLength: 1
           maxLength: 200
         policy:
-          type: object
+          $ref: "#/components/schemas/OrganizationPolicy"
+          description: >
+            Partial policy object merged into the stored
+            `organizations.policy`; keys not present are preserved. A
+            `sandbox_policy` binding target in the saved layer must be within
+            the referenced secret's `allowed_hosts`
+            (`422 SECRET_PROXY_TARGET_NOT_ALLOWED`).
         internal_egress_allowlist:
           type: array
+          description: >
+            Replaces only `organizations.policy.internal_egress_allowlist`.
+            Hostnames must be canonical lowercase ASCII (non-lowercase input is
+            rejected with `422 VALIDATION_FAILED`, not normalized); CIDRs must
+            have zero network bits and a non-zero prefix, and `port` is
+            1..65535. Matching at resolution time requires exact hostname
+            (ASCII case-insensitive), exact port, resolved IP inside
+            `pinned_ip_cidr`, and passing the platform denylist/operator
+            allowlist. Entries are filtered at resolution time; changing
+            operator configuration does not rewrite stored policy.
           items:
-            type: object
+            $ref: "#/components/schemas/InternalEgressAllowlistEntry"
         retention_days:
           type: integer
           minimum: 1
+    InternalEgressAllowlistEntry:
+      type: object
+      additionalProperties: false
+      required: [hostname, pinned_ip_cidr, port]
+      properties:
+        hostname:
+          type: string
+          minLength: 1
+          maxLength: 253
+          pattern: '^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$'
+          description: >
+            Canonical lowercase ASCII DNS hostname without wildcard, trailing
+            dot, IP literal or non-lowercase characters; labels are 1..63
+            characters and the total is at most 253.
+        pinned_ip_cidr:
+          type: string
+          pattern: '^[0-9a-fA-F:.]+/(?:[1-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$'
+          description: >
+            Canonical IPv4 or IPv6 CIDR with a non-zero prefix length
+            (`0.0.0.0/0` and `::/0` are rejected). The schema pattern accepts
+            prefixes `1..128` so valid IPv6 entries such as `fd00:1::/48` are
+            accepted; the server additionally enforces family-specific limits
+            (`/1..32` for IPv4, `/1..128` for IPv6), canonical formatting and
+            zero host/network bits and returns `422 VALIDATION_FAILED`
+            otherwise. IPv4-mapped IPv6 addresses do not match IPv4 CIDRs.
+            Entries matching the mandatory platform egress denylist are always
+            denied at resolution time before the internal allowlist is
+            consulted.
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+    OrganizationPolicy:
+      type: object
+      additionalProperties: true
+      description: >
+        Partial or stored organization policy object. Known keys are typed;
+        additional policy keys are preserved (for example
+        `allow_self_approval`, LLM access flags or custom policy keys merged by
+        organization updates). Only `sandbox_policy` and
+        `internal_egress_allowlist` are validated as secret/egress policy
+        fields.
+      properties:
+        internal_egress_allowlist:
+          type: array
+          description: >
+            `organizations.policy.internal_egress_allowlist` entries; validated
+            with `InternalEgressAllowlistEntry` rules.
+          items:
+            $ref: "#/components/schemas/InternalEgressAllowlistEntry"
+        sandbox_policy:
+          $ref: "#/components/schemas/SandboxPolicy"
     Organization:
       type: object
       required:
@@ -2612,9 +2735,9 @@ components:
         active_embedding_model:
           type: string
         parent_policy_floor:
-          type: object
+          $ref: "#/components/schemas/SandboxPolicy"
         policy:
-          type: object
+          $ref: "#/components/schemas/OrganizationPolicy"
     Membership:
       type: object
       required:
@@ -2904,7 +3027,14 @@ components:
           minimum: 1
           default: 90
         policy:
-          type: object
+          $ref: "#/components/schemas/OrganizationPolicy"
+          description: >
+            Partial organization policy. `internal_egress_allowlist` is
+            validated with the same `InternalEgressAllowlistEntry` rules as
+            organization updates. Any non-empty `sandbox_policy.network.secret_
+            proxy_bindings` is rejected fail-closed with
+            `422 SECRET_PROXY_TARGET_NOT_ALLOWED` during bootstrap because the
+            new organization has no secrets yet.
     OrganizationListResponse:
       type: object
       required: [items]
@@ -2948,9 +3078,25 @@ components:
           type: integer
           minimum: 1
         policy:
-          type: object
+          $ref: "#/components/schemas/OrganizationPolicy"
+          description: >
+            Partial child-organization policy. `internal_egress_allowlist` is
+            validated with the same `InternalEgressAllowlistEntry` rules; any
+            non-empty `sandbox_policy.network.secret_proxy_bindings` is rejected
+            fail-closed with `422 SECRET_PROXY_TARGET_NOT_ALLOWED` during
+            provisioning because the new child organization has no secrets yet.
         parent_policy_floor:
           $ref: "#/components/schemas/SandboxPolicy"
+          description: >
+            Upper policy layer for the child organization. During child
+            provisioning any non-empty `secret_proxy_bindings` in this floor
+            (or in `policy`) is rejected unconditionally fail-closed with
+            `422 SECRET_PROXY_TARGET_NOT_ALLOWED` because the newly provisioned
+            child organization has no secrets yet. Later policy-floor updates
+            through `PATCH /v1/organizations/{organization_id}/policy-floor`
+            validate bindings against child-organization secrets visible to
+            the caller with secret-management rights and return the same
+            generic error.
     ChildOrganization:
       type: object
       required:
@@ -2991,6 +3137,13 @@ components:
       properties:
         parent_policy_floor:
           $ref: "#/components/schemas/SandboxPolicy"
+          description: >
+            Proposed child policy floor. Every `secret_proxy_bindings` target is
+            validated against child-organization secrets visible to the caller
+            with secret-management rights; missing, unauthorized or
+            host-mismatched references return the same generic
+            `422 SECRET_PROXY_TARGET_NOT_ALLOWED` without per-binding index or
+            existence detail.
         child_organization_id:
           type: [string, "null"]
           format: uuid
@@ -3108,7 +3261,29 @@ components:
         fixed to `/workspace`; read-only mounts reject reserved system paths
         (`/proc`, `/sys`, `/dev`, `/etc`, non-CA `/run/xfeat`); `allow_nested_docker`
         is a permission that a child policy cannot enable; resource limits must
-        be positive and `max_snapshot_mb <= disk_mb`.
+        be positive and `max_snapshot_mb <= disk_mb`. Every saved binding target
+        `(https, host, port)` must match the referenced secret's
+        `allowed_hosts`, and the saving caller must hold secret-management
+        rights or explicit project/share visibility for the referenced secret
+        on every save path (organization policy, child policy floor, project
+        and project-scoped or team-scoped agent); on project creation the
+        organization-management rule accepts organization-scoped secrets
+        (`project_id` null) manageable by the caller and rejects another
+        project's project-scoped secret, while `FetchRunSecrets` keeps
+        enforcing project/share visibility until the organization secret is
+        shared. Failures return one generic
+        `422 SECRET_PROXY_TARGET_NOT_ALLOWED` without per-binding index,
+        existence or allowed-host metadata (see `Secret` matching semantics),
+        and fetch re-checks fail closed in `FetchRunSecrets`. Save paths never
+        persist a binding to an unauthorized or cross-project project-scoped
+        secret; a project created with an organization-scoped secret binding
+        still requires sharing before `FetchRunSecrets` delivery.
+        `FetchRunSecrets` delivers every binding in
+        `RunSecret.secret_proxy_bindings` with `binding_id` equal to the
+        binding's unique `local_upstream_env`, the binding mode, and the
+        effective platform egress policy snapshot plus the organization's
+        validated `internal_egress_allowlist`; legacy singular binding fields
+        remain populated from the first binding.
       additionalProperties: false
       properties:
         version:

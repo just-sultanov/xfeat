@@ -102,6 +102,13 @@ enum SecretDeliveryMode {
   SECRET_DELIVERY_MODE_WEBHOOK_SIGNING = 4;
 }
 
+// Host-side proxy frontend for one RunSecretBinding.
+enum SecretProxyBindingMode {
+  SECRET_PROXY_BINDING_MODE_UNSPECIFIED = 0;
+  SECRET_PROXY_BINDING_MODE_BASE_URL_REWRITE = 1;
+  SECRET_PROXY_BINDING_MODE_EPHEMERAL_CA_MITM = 2;
+}
+
 enum UsageEventStatus {
   USAGE_EVENT_STATUS_UNSPECIFIED = 0;
   USAGE_EVENT_STATUS_COMMITTED = 1;
@@ -362,6 +369,33 @@ message FetchRunSecretsRequest {
   repeated string secret_ids = 3;
 }
 
+// One host-side listener binding derived from the effective SandboxPolicy.
+// `binding_id` is the binding's unique `local_upstream_env` (already unique per
+// validated policy, so the SandboxPolicy schema and canonical hash stay
+// unchanged). Binding metadata never contains secret material.
+message RunSecretBinding {
+  string binding_id = 1;
+  SecretProxyBindingMode mode = 2;
+  string local_upstream_env = 3;
+  string upstream_url = 4;
+  string inject_header = 5;
+}
+
+// Validated shape of one organizations.policy.internal_egress_allowlist entry.
+message InternalEgressAllowlistEntry {
+  string hostname = 1;
+  string pinned_ip_cidr = 2;
+  uint32 port = 3;
+}
+
+// Effective platform egress policy snapshot delivered by the server. The
+// worker unions `denylist_cidrs` with its built-in mandatory denylist; an empty
+// `allowlist_cidrs` means no operator allowlist restriction.
+message PlatformEgressPolicySnapshot {
+  repeated string denylist_cidrs = 1;
+  repeated string allowlist_cidrs = 2;
+}
+
 // Secret material is delivered only into host-side proxy memory; it never
 // enters the sandbox, prompts, artifacts, logs or OTel.
 message RunSecret {
@@ -374,10 +408,16 @@ message RunSecret {
   optional string inject_header = 7;
   optional google.protobuf.Timestamp expires_at = 8;
   uint32 key_version = 9;
+  // Every effective policy binding whose secret_id matches this secret, in
+  // policy order. Legacy singular fields above stay populated from the first
+  // binding for compatibility.
+  repeated RunSecretBinding secret_proxy_bindings = 10;
 }
 
 message FetchRunSecretsResponse {
   repeated RunSecret secrets = 1;
+  optional PlatformEgressPolicySnapshot platform_egress_policy = 2;
+  repeated InternalEgressAllowlistEntry internal_egress_allowlist = 3;
 }
 
 message GetArtifactUploadUrlRequest {

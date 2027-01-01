@@ -51,6 +51,12 @@ impl TlsClient {
         })
     }
 
+    /// Opaque identity of the root-store configuration used for change
+    /// detection in listener reconciliation (not a secret).
+    pub(crate) fn config_fingerprint(&self) -> usize {
+        Arc::as_ptr(&self.config) as usize
+    }
+
     /// Performs the TLS handshake against the pinned TCP connection.
     ///
     /// `host` is used both as SNI and for certificate hostname verification;

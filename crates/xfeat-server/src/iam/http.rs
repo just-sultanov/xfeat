@@ -223,27 +223,48 @@ fn validate_update_organization(
             "retention_days must be greater than 0",
         ));
     }
-    let mut policy = match request.policy {
-        Some(value) => {
-            if !value.is_object() {
-                return Err(AuthError::validation("policy must be a JSON object"));
-            }
-            Some(value)
-        }
-        None => None,
-    };
-    if let Some(allowlist) = request.internal_egress_allowlist {
-        if !allowlist.is_array() {
-            return Err(AuthError::validation(
-                "internal_egress_allowlist must be a JSON array",
+    let policy_touched = request.policy.is_some() || request.internal_egress_allowlist.is_some();
+    let mut merged = match &current_summary.policy {
+        Value::Object(object) => object.clone(),
+        Value::Null => serde_json::Map::new(),
+        _ => {
+            return Err(AuthError::internal(
+                "stored organizations.policy must be a JSON object",
             ));
         }
-        let entry = policy.get_or_insert_with(|| json!({}));
-        let object = entry
-            .as_object_mut()
-            .ok_or_else(|| AuthError::validation("policy must be a JSON object"))?;
-        object.insert("internal_egress_allowlist".to_string(), allowlist);
+    };
+    if let Some(value) = request.policy {
+        let Some(object) = value.as_object() else {
+            return Err(AuthError::validation("policy must be a JSON object"));
+        };
+        for (key, value) in object {
+            merged.insert(key.clone(), value.clone());
+        }
     }
+    if let Some(allowlist) = request.internal_egress_allowlist {
+        let entries =
+            crate::domain::http::secret_proxy_validation::parse_internal_egress_allowlist_value(
+                &allowlist,
+            )?;
+        let value = serde_json::to_value(&entries)?;
+        merged.insert("internal_egress_allowlist".to_string(), value);
+    }
+    if policy_touched
+        && let Some(stored_allowlist) = merged.get("internal_egress_allowlist")
+        && !stored_allowlist.is_null()
+    {
+        let entries =
+            crate::domain::http::secret_proxy_validation::parse_internal_egress_allowlist_value(
+                stored_allowlist,
+            )?;
+        let value = serde_json::to_value(&entries)?;
+        merged.insert("internal_egress_allowlist".to_string(), value);
+    }
+    let policy = if policy_touched {
+        Some(Value::Object(merged))
+    } else {
+        None
+    };
     if let Some(sandbox_policy) = policy
         .as_ref()
         .and_then(|policy| policy.get("sandbox_policy"))
@@ -315,6 +336,28 @@ pub(crate) async fn update_organization(
     ctx.require_organization_admin()?;
     let current_summary = fetch_organization_summary(mutation.connection()).await?;
     let validated = validate_update_organization(&ctx, &current_summary, request)?;
+    if let Some(policy_value) = validated.policy.as_ref() {
+        let sandbox_policy = match policy_value.get("sandbox_policy") {
+            None | Some(Value::Null) => xfeat_core::SandboxPolicy::default(),
+            Some(sandbox_policy) => {
+                xfeat_core::SandboxPolicy::from_json_value_structure(sandbox_policy.clone())
+                    .map_err(|error| {
+                        AuthError::validation(format!(
+                            "invalid sandbox_policy: {}",
+                            error.message()
+                        ))
+                    })?
+            }
+        };
+        crate::domain::http::secret_proxy_validation::validate_secret_proxy_bindings_for_policy_with_context(
+            mutation.connection(),
+            &ctx,
+            organization_id,
+            crate::domain::http::secret_proxy_validation::SecretBindingScope::Organization,
+            &sandbox_policy,
+        )
+        .await?;
+    }
     sqlx::query("SELECT update_organization_settings($1::TEXT, $2::JSONB, $3::INT)")
         .bind(validated.display_name.as_deref())
         .bind(validated.policy.as_ref())

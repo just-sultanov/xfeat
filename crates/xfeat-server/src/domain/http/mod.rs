@@ -6,6 +6,7 @@ pub mod nodes;
 pub mod organizations;
 pub mod projects;
 pub mod runs;
+pub(crate) mod secret_proxy_validation;
 pub mod secrets;
 
 use std::net::SocketAddr;

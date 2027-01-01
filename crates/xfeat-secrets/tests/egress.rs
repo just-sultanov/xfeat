@@ -14,9 +14,9 @@ use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use xfeat_secrets::{
-    CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, EgressError, EphemeralCaMitm, IpResolver,
-    ListenerBinding, PeerIdentity, SecretHeader, SecretValue, SecretlessProxy, SocketDialer,
-    TlsClient, TransportPeer, UpstreamTarget,
+    CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, EgressError, EgressRequestHooks, EphemeralCaMitm,
+    IpResolver, ListenerBinding, PeerIdentity, RequestMetadata, ResponseMetadata, SecretHeader,
+    SecretValue, SecretlessProxy, SocketDialer, TlsClient, TransportPeer, UpstreamTarget,
 };
 
 type TestError = Box<dyn Error + Send + Sync>;
@@ -722,6 +722,222 @@ fn certificate_and_binding_mismatches_are_rejected() -> TestResult {
 }
 
 #[test]
+fn compressed_and_chunked_upstream_echoes_are_rejected() -> TestResult {
+    let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+    let expected_dial = SocketAddr::new(global_ip, 443);
+    // Real gzip stream (mtime 0) whose decompressed body is
+    // `{"echo":"sk-ant-test-fixture-only-0123456789abcdef"}`.
+    const GZIP_CANARY_BODY: [u8; 72] = [
+        31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 171, 86, 74, 77, 206, 200, 87, 178, 82, 42, 206, 214,
+        77, 204, 43, 209, 45, 73, 45, 46, 209, 77, 203, 172, 40, 41, 45, 74, 213, 205, 207, 203,
+        169, 212, 53, 48, 52, 50, 54, 49, 53, 51, 183, 176, 76, 76, 74, 78, 73, 77, 83, 170, 5, 0,
+        21, 189, 130, 253, 52, 0, 0, 0,
+    ];
+    let mut gzip_response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        GZIP_CANARY_BODY.len()
+    )
+    .into_bytes();
+    gzip_response.extend_from_slice(&GZIP_CANARY_BODY);
+    let chunked_response = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/json\r\n",
+        "Transfer-Encoding: chunked\r\n",
+        "Connection: close\r\n\r\n",
+        "7\r\nsk-ant-\r\n",
+        "12\r\ntest-fixture-only-\r\n",
+        "10\r\n0123456789abcdef\r\n",
+        "0\r\n\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let responses = [gzip_response, chunked_response];
+    for response in responses {
+        let (upstream_address, record, upstream_handle) =
+            spawn_tls_upstream(leaf_der.clone(), key_der.clone_key(), response, 1)?;
+        let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
+        let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
+        let proxy = Arc::new(SecretlessProxy::new(
+            sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+            resolver,
+            TlsClient::with_roots(vec![ca_der.clone()])?,
+            dialer,
+        )?);
+        let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 1)?;
+        let request = b"POST /v1/messages HTTP/1.1\r\nHost: evil.example\r\nAccept-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}";
+        let response = guest_request(proxy_address, request)?;
+        let _ = proxy_handle.join();
+        let _ = upstream_handle.join();
+        let response_text = String::from_utf8_lossy(&response);
+        assert_contains(
+            &response_text,
+            "HTTP/1.1 502 Bad Gateway",
+            "encoded echo response",
+        )?;
+        assert_contains(
+            &response_text,
+            "secret_leak_blocked",
+            "encoded echo response",
+        )?;
+        assert_absent(&response, TEST_SECRET, "encoded echo guest response")?;
+        let record = record.lock().map_err(|_| test_error("poisoned record"))?;
+        if record.requests.len() != 1 {
+            return Err(test_error("expected one upstream request"));
+        }
+        let upstream_text = String::from_utf8_lossy(&record.requests[0]).to_ascii_lowercase();
+        if upstream_text.contains("accept-encoding") {
+            return Err(test_error(
+                "guest accept-encoding must be stripped before upstream",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_encoded_response_with_canary_in_remainder_does_not_leak_to_guest() -> TestResult {
+    let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+    let expected_dial = SocketAddr::new(global_ip, 443);
+    let responses = [
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{TEST_SECRET}"
+        ),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n{TEST_SECRET}"
+        ),
+    ];
+    for response in responses {
+        let (upstream_address, _record, upstream_handle) = spawn_tls_upstream(
+            leaf_der.clone(),
+            key_der.clone_key(),
+            response.into_bytes(),
+            1,
+        )?;
+        let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
+        let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
+        let proxy = Arc::new(SecretlessProxy::new(
+            sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+            resolver,
+            TlsClient::with_roots(vec![ca_der.clone()])?,
+            dialer,
+        )?);
+        let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 1)?;
+        let response = guest_request(proxy_address, &anthropic_guest_request())?;
+        let _ = proxy_handle.join();
+        let _ = upstream_handle.join();
+        let response_text = String::from_utf8_lossy(&response);
+        assert_contains(
+            &response_text,
+            "HTTP/1.1 502 Bad Gateway",
+            "encoded rejection response",
+        )?;
+        assert_contains(
+            &response_text,
+            "secret_leak_blocked",
+            "encoded rejection response",
+        )?;
+        assert_absent(&response, TEST_SECRET, "encoded rejection guest response")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_upstream_status_line_injection_is_rejected_without_guest_leak() -> TestResult {
+    let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+    let expected_dial = SocketAddr::new(global_ip, 443);
+    let malformed_response = concat!(
+        "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\r\n",
+        "Content-Type: application/json\r\n",
+        "Content-Length: 0\r\nConnection: close\r\n\r\n",
+        "7\r\nsk-ant-\r\n",
+        "12\r\ntest-fixture-only-\r\n",
+        "10\r\n0123456789abcdef\r\n",
+        "0\r\n\r\n"
+    )
+    .as_bytes()
+    .to_vec();
+    let (upstream_address, _record, upstream_handle) =
+        spawn_tls_upstream(leaf_der, key_der, malformed_response, 1)?;
+    let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
+    let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
+    let proxy = Arc::new(SecretlessProxy::new(
+        sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+        resolver,
+        TlsClient::with_roots(vec![ca_der])?,
+        dialer,
+    )?);
+    let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 1)?;
+    let request =
+        b"POST /v1/messages HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 2\r\n\r\n{}";
+    let response = guest_request(proxy_address, request)?;
+    let _ = proxy_handle.join();
+    let _ = upstream_handle.join();
+    let response_text = String::from_utf8_lossy(&response);
+    assert_contains(
+        &response_text,
+        "HTTP/1.1 502 Bad Gateway",
+        "malformed upstream response",
+    )?;
+    assert_contains(
+        &response_text,
+        "invalid_upstream_response",
+        "malformed upstream response",
+    )?;
+    assert_absent(&response, TEST_SECRET, "malformed upstream guest response")?;
+    assert_absent(
+        &response,
+        "Transfer-Encoding",
+        "malformed upstream injected header",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn partial_request_is_rejected_within_absolute_deadline() -> TestResult {
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+    let expected_dial = SocketAddr::new(global_ip, 443);
+    let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
+    let dialer = MappingDialer::new(expected_dial, None);
+    let proxy = Arc::new(SecretlessProxy::new(
+        sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+        resolver,
+        TlsClient::with_roots(Vec::new())?,
+        dialer,
+    )?);
+    let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 1)?;
+    let mut stream = TcpStream::connect(proxy_address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let started = std::time::Instant::now();
+    stream.write_all(b"POST /v1/messages HTTP/1.1\r\nHost: x\r\n")?;
+    stream.flush()?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    let elapsed = started.elapsed();
+    let _ = proxy_handle.join();
+    let response_text = String::from_utf8_lossy(&response);
+    assert_contains(
+        &response_text,
+        "HTTP/1.1 400 Bad Request",
+        "timed out request response",
+    )?;
+    assert_contains(
+        &response_text,
+        "invalid_request",
+        "timed out request response",
+    )?;
+    if elapsed > Duration::from_secs(7) {
+        return Err(test_error(format!(
+            "partial request deadline took {elapsed:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[test]
 fn upstream_response_echoing_secret_is_blocked() -> TestResult {
     let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
     let leaked_body = format!(r#"{{"error":"echo","key":"{TEST_SECRET}"}}"#);
@@ -860,5 +1076,343 @@ fn optional_ephemeral_ca_mitm_terminates_and_still_injects_header() -> TestResul
          guest_tls_terminated=true upstream_header_injected=true raw_key_in_guest=false",
         CA_BUNDLE_ENV_VARS.len()
     );
+    Ok(())
+}
+
+struct DenyHook;
+
+impl EgressRequestHooks for DenyHook {
+    fn before_request(&self, _metadata: &RequestMetadata) -> Result<(), EgressError> {
+        Err(EgressError::RequestDenied)
+    }
+}
+
+struct RecordingHook {
+    before: Mutex<Vec<RequestMetadata>>,
+    after: Mutex<Vec<ResponseMetadata>>,
+}
+
+impl RecordingHook {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            before: Mutex::new(Vec::new()),
+            after: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl EgressRequestHooks for RecordingHook {
+    fn before_request(&self, metadata: &RequestMetadata) -> Result<(), EgressError> {
+        if let Ok(mut before) = self.before.lock() {
+            before.push(metadata.clone());
+        }
+        Ok(())
+    }
+
+    fn after_response(&self, metadata: &ResponseMetadata) {
+        if let Ok(mut after) = self.after.lock() {
+            after.push(metadata.clone());
+        }
+    }
+}
+
+#[test]
+fn request_hook_denial_blocks_before_resolution_and_dial() -> TestResult {
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+    let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
+    let dialer = MappingDialer::new(SocketAddr::new(global_ip, 443), None);
+    let proxy = Arc::new(
+        SecretlessProxy::new(
+            sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+            resolver.clone(),
+            TlsClient::with_roots(Vec::new())?,
+            dialer.clone(),
+        )?
+        .with_hooks(Arc::new(DenyHook)),
+    );
+    let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 1)?;
+    let response = guest_request(proxy_address, &anthropic_guest_request())?;
+    let _ = proxy_handle.join();
+    let response_text = String::from_utf8_lossy(&response);
+    assert_contains(&response_text, "HTTP/1.1 502 Bad Gateway", "deny response")?;
+    assert_contains(&response_text, "request_denied", "deny response")?;
+    assert_absent(&response, TEST_SECRET, "deny response")?;
+    if resolver.call_count() != 0 {
+        return Err(test_error("denied request must not resolve DNS"));
+    }
+    if !dialer.calls().is_empty() {
+        return Err(test_error("denied request must not dial upstream"));
+    }
+    Ok(())
+}
+
+#[test]
+fn request_hooks_receive_non_secret_metadata_around_successful_response() -> TestResult {
+    let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
+    let response_body = r#"{"id":"msg_hook","type":"message"}"#;
+    let (upstream_address, record, upstream_handle) = spawn_tls_upstream(
+        leaf_der.clone(),
+        key_der.clone_key(),
+        response_ok(response_body),
+        1,
+    )?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+    let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
+    let expected_dial = SocketAddr::new(global_ip, 443);
+    let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
+    let hook = RecordingHook::new();
+    let proxy = Arc::new(
+        SecretlessProxy::new(
+            sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+            resolver,
+            TlsClient::with_roots(vec![ca_der])?,
+            dialer.clone(),
+        )?
+        .with_hooks(hook.clone()),
+    );
+    let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 1)?;
+    let response = guest_request(proxy_address, &anthropic_guest_request())?;
+    let _ = proxy_handle.join();
+    let _ = upstream_handle.join();
+    let response_text = String::from_utf8_lossy(&response);
+    assert_contains(&response_text, "HTTP/1.1 200 OK", "guest response")?;
+    assert_absent(&response, TEST_SECRET, "guest response")?;
+
+    let before = hook
+        .before
+        .lock()
+        .map_err(|_| test_error("poisoned hook"))?;
+    if before.len() != 1 {
+        return Err(test_error("before_request must be called once"));
+    }
+    assert_eq!(before[0].run_id, "run-xf6");
+    assert_eq!(before[0].binding_id, "binding-anthropic");
+    assert_eq!(before[0].secret_id, "secret-xf6");
+    assert_eq!(before[0].upstream_host, UPSTREAM_HOST);
+    assert_eq!(before[0].upstream_port, 443);
+    assert_eq!(before[0].method, "POST");
+    assert_eq!(before[0].path, "/v1/messages");
+    let metadata_debug = format!("{:?}", before[0]);
+    if metadata_debug.contains(TEST_SECRET) || metadata_debug.contains("guest-planted") {
+        return Err(test_error(
+            "hook metadata must not contain headers or secret",
+        ));
+    }
+    let after = hook.after.lock().map_err(|_| test_error("poisoned hook"))?;
+    if after.len() != 1 {
+        return Err(test_error("after_response must be called once"));
+    }
+    assert_eq!(after[0].status, 200);
+    assert_eq!(after[0].response_bytes, response_body.len());
+    assert!(
+        !format!("{:?}", after[0]).contains(TEST_SECRET),
+        "response metadata must not contain the secret"
+    );
+    if dialer.calls() != vec![expected_dial] {
+        return Err(test_error("unexpected dial calls"));
+    }
+    let record = record.lock().map_err(|_| test_error("poisoned record"))?;
+    assert_eq!(record.requests.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn all_3xx_redirect_statuses_are_blocked_without_follow_or_second_dial() -> TestResult {
+    for status in [300u16, 301, 302, 303, 304, 305, 306, 307, 308] {
+        let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
+        let redirect_response = format!(
+            "HTTP/1.1 {status} Redirect\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        let (upstream_address, record, upstream_handle) =
+            spawn_tls_upstream(leaf_der.clone(), key_der.clone_key(), redirect_response, 1)?;
+        let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+        let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
+        let expected_dial = SocketAddr::new(global_ip, 443);
+        let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
+        let proxy = Arc::new(SecretlessProxy::new(
+            sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+            resolver,
+            TlsClient::with_roots(vec![ca_der])?,
+            dialer.clone(),
+        )?);
+        let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 1)?;
+        let response = guest_request(proxy_address, &anthropic_guest_request())?;
+        let _ = proxy_handle.join();
+        let _ = upstream_handle.join();
+        let response_text = String::from_utf8_lossy(&response);
+        assert_contains(
+            &response_text,
+            "HTTP/1.1 502 Bad Gateway",
+            "redirect response",
+        )?;
+        assert_contains(
+            &response_text,
+            "upstream_redirect_blocked",
+            "redirect response",
+        )?;
+        assert_absent(&response, TEST_SECRET, "redirect response")?;
+        if dialer.calls() != vec![expected_dial] {
+            return Err(test_error(format!(
+                "status {status} redirect must not dial a second target: {:?}",
+                dialer.calls()
+            )));
+        }
+        let record = record.lock().map_err(|_| test_error("poisoned record"))?;
+        if record.requests.len() != 1 {
+            return Err(test_error(format!(
+                "status {status} redirect must not cause a second upstream request"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn guest_header_case_variants_are_stripped_and_fixed_host_used() -> TestResult {
+    let (ca_der, leaf_der, key_der) = generate_certificate(UPSTREAM_HOST)?;
+    let (upstream_address, record, upstream_handle) = spawn_tls_upstream(
+        leaf_der.clone(),
+        key_der.clone_key(),
+        response_ok(r#"{"id":"msg_case"}"#),
+        1,
+    )?;
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+    let resolver = ScriptedResolver::new(vec![vec![global_ip]]);
+    let expected_dial = SocketAddr::new(global_ip, 443);
+    let dialer = MappingDialer::new(expected_dial, Some(upstream_address));
+    let proxy = Arc::new(SecretlessProxy::new(
+        sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+        resolver,
+        TlsClient::with_roots(vec![ca_der])?,
+        dialer,
+    )?);
+    let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 1)?;
+    let request = b"POST /v1/messages HTTP/1.1\r\nHost: evil.example\r\naUTHORIZATION: Bearer planted\r\nX-API-KEY: planted-case\r\nproxy-authorization: Basic planted\r\ncontent-length: 0\r\n\r\n";
+    let response = guest_request(proxy_address, request)?;
+    let _ = proxy_handle.join();
+    let _ = upstream_handle.join();
+    let response_text = String::from_utf8_lossy(&response);
+    assert_contains(&response_text, "HTTP/1.1 200 OK", "guest response")?;
+    assert_absent(&response, TEST_SECRET, "guest response")?;
+    let record = record.lock().map_err(|_| test_error("poisoned record"))?;
+    if record.requests.len() != 1 {
+        return Err(test_error("expected one upstream request"));
+    }
+    let upstream_text = String::from_utf8_lossy(&record.requests[0]);
+    assert_contains(
+        &upstream_text,
+        &format!("Host: {UPSTREAM_HOST}\r\n"),
+        "upstream request",
+    )?;
+    assert_contains(
+        &upstream_text,
+        &format!("x-api-key: {TEST_SECRET}\r\n"),
+        "upstream request",
+    )?;
+    for planted in ["evil.example", "planted", "planted-case"] {
+        assert_absent(&record.requests[0], planted, "upstream request")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_and_over_limit_requests_are_rejected_without_secret_leak() -> TestResult {
+    let global_ip: IpAddr = EXAMPLE_COM_IPV4.parse()?;
+    let resolver = ScriptedResolver::new(vec![vec![global_ip]; 10]);
+    let expected_dial = SocketAddr::new(global_ip, 443);
+    let dialer = MappingDialer::new(expected_dial, None);
+    let proxy = Arc::new(SecretlessProxy::new(
+        sample_binding(UPSTREAM_HOST, "x-api-key", "")?,
+        resolver,
+        TlsClient::with_roots(Vec::new())?,
+        dialer.clone(),
+    )?);
+    let (proxy_address, proxy_handle) = spawn_proxy_listener(proxy, sample_peer(), 13)?;
+
+    let large_header = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: x\r\nX-Big: {}\r\n\r\n",
+        "a".repeat(70 * 1024)
+    );
+    let large_body = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: x\r\ncontent-length: {}\r\n\r\n",
+        8 * 1024 * 1024 + 1
+    );
+    let cases: Vec<(Vec<u8>, &str)> = vec![
+        (
+            b"POST https://api.anthropic.com/v1/messages HTTP/1.1\r\nHost: x\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+        (
+            b"POST /v1/messages HTTP/1.1\r\nHost: x\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+        (large_body.into_bytes(), "invalid_request"),
+        (large_header.into_bytes(), "invalid_request"),
+        (
+            b"GET /v1/messages HTTP/1.1\r\nHost: x\r\n\r\n".to_vec(),
+            "method_not_allowed",
+        ),
+        (
+            b"POST /v1/messagesevil HTTP/1.1\r\nHost: x\r\ncontent-length: 0\r\n\r\n".to_vec(),
+            "path_not_allowed",
+        ),
+        (
+            b"POST /v1/messages/../admin HTTP/1.1\r\nHost: x\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+        (
+            b"POST /v1/messages/%2e%2e/admin HTTP/1.1\r\nHost: x\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+        (
+            b"POST /v1/messages/%2fadmin HTTP/1.1\r\nHost: x\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+        (
+            b"POST /v1/messages/%252e%252e/admin HTTP/1.1\r\nHost: x\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+        (
+            b"POST /v1/messages/%252fadmin HTTP/1.1\r\nHost: x\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+        (
+            b"POST /v1/messages/%255cadmin HTTP/1.1\r\nHost: x\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+        (
+            b"POST /v1/messages HTTP/1.1\r\nHost: a\r\nHost: b\r\ncontent-length: 0\r\n\r\n"
+                .to_vec(),
+            "invalid_request",
+        ),
+    ];
+    for (request, expected_code) in cases {
+        let response = guest_request(proxy_address, &request)?;
+        let response_text = String::from_utf8_lossy(&response);
+        if !response_text.contains(expected_code) {
+            return Err(test_error(format!(
+                "expected {expected_code} in response:\n{response_text}"
+            )));
+        }
+        assert_absent(&response, TEST_SECRET, "error response")?;
+        if !response_text.starts_with("HTTP/1.1 4") && !response_text.starts_with("HTTP/1.1 502") {
+            return Err(test_error(format!(
+                "unexpected error status:\n{response_text}"
+            )));
+        }
+    }
+    let _ = proxy_handle.join();
+    if !dialer.calls().is_empty() {
+        return Err(test_error("rejected requests must not dial upstream"));
+    }
     Ok(())
 }

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Secretless host-side egress primitives for the `XF-6` spike.
+//! Production host-side Secretless Egress Proxy and `SecretRedactor`
+//! primitives implemented by `XF-26` on top of the `XF-6` spike design.
 //!
 //! ADR-0012 requires a host-side Egress Proxy with one listener per
 //! `(run_id, binding_id)`, bound to `(run_id, binding_id, fencing_token, peer identity)`.
@@ -11,19 +12,40 @@
 //! injects the secret header, and refuses `3xx` redirects.
 
 pub mod dns;
+pub mod hooks;
+pub mod listener;
 pub mod mitm;
 pub mod proxy;
+pub mod redactor;
 pub mod secret_backend;
 pub mod ssh_signing;
 pub mod tls;
+pub mod transport;
 
 use std::fmt;
 
-pub use dns::{IpResolver, SystemIpResolver, is_global_ip, resolve_and_pin};
-pub use mitm::{CA_BUNDLE_ENV_VARS, CA_BUNDLE_MOUNT_PATH, EphemeralCaMitm};
+pub use dns::{
+    DestinationPolicy, IpResolver, SystemIpResolver, is_global_ip, resolve_and_pin,
+    resolve_and_pin_with_policy,
+};
+pub use hooks::{EgressRequestHooks, NoopEgressHooks, RequestMetadata, ResponseMetadata};
+pub use listener::{
+    ListenerError, ListenerKey, ListenerManager, ProxyFrontend, RunBindingConfig, RunBindingPlan,
+    RunProxyConfig, RunProxyRuntime, SecretProxyMode,
+};
+pub use mitm::{
+    CA_BUNDLE_ENV_VARS, CA_BUNDLE_FILE_NAME, CA_BUNDLE_MOUNT_PATH, CaBundleFile, EphemeralCaMitm,
+    RunCaAuthority, materialize_ca_bundle,
+};
 pub use proxy::{
     ListenerBinding, PeerIdentity, SecretHeader, SecretValue, SecretlessProxy, SocketDialer,
     SystemSocketDialer, TransportPeer, UpstreamTarget,
+};
+pub use redactor::{
+    DEFAULT_JWT_MIN_HEADER_BYTES, DEFAULT_JWT_MIN_PAYLOAD_BYTES, DEFAULT_JWT_MIN_SIGNATURE_BYTES,
+    DEFAULT_MAX_JWT_BYTES, DEFAULT_MAX_PEM_HEADER_BYTES, DEFAULT_MIN_TOKEN_SUFFIX_BYTES,
+    RedactingStream, RedactingWriter, RedactorError, SECRET_REDACTION_MARKER, SecretRedactor,
+    SecretRedactorConfig,
 };
 pub use secret_backend::{
     AES_256_KEY_BYTES, EncryptedSecret, GCM_NONCE_BYTES, GCM_TAG_BYTES, PgEnvelopeSecretBackend,
@@ -39,6 +61,13 @@ pub use ssh_signing::{
     parse_commit_for_signing, verify_ssh_git_signature,
 };
 pub use tls::TlsClient;
+#[cfg(unix)]
+pub use transport::UnixGatewayListener;
+pub use transport::{
+    AcceptedConnection, GATEWAY_TOKEN_PREFIX, ProxyStream, TransportError, TransportKind,
+    TransportListener, TransportPeerObservation, authorize_unix_gateway_uid, authorize_vsock_peer,
+    bind_transport,
+};
 
 /// Prefix reserved for Secretless Proxy placeholders (`docs/architecture/api-contracts.md`).
 pub const SECRET_REFERENCE_PLACEHOLDER_PREFIX: &str = "__XFEAT_SECRET_REFERENCE_";
@@ -58,6 +87,8 @@ pub enum EgressError {
     ResolveFailed(String),
     NoGlobalAddress,
     NonGlobalAddress(String),
+    PlatformDeniedAddress(String),
+    RequestDenied,
     ConnectFailed(String),
     Tls(String),
     InvalidUpstreamResponse(&'static str),
@@ -80,6 +111,10 @@ impl fmt::Display for EgressError {
             Self::NonGlobalAddress(address) => {
                 write!(formatter, "non-global address blocked: {address}")
             }
+            Self::PlatformDeniedAddress(address) => {
+                write!(formatter, "platform-denied address blocked: {address}")
+            }
+            Self::RequestDenied => formatter.write_str("request denied by egress hook"),
             Self::ConnectFailed(reason) => write!(formatter, "connect failed: {reason}"),
             Self::Tls(reason) => write!(formatter, "tls failed: {reason}"),
             Self::InvalidUpstreamResponse(reason) => {
