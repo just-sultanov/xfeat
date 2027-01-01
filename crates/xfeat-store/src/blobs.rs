@@ -7,6 +7,7 @@
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use xfeat_secrets::{key_version_from_i32, unwrap_subject_s3_key, wrap_subject_s3_key};
 
 use crate::s3::S3Error;
 
@@ -32,13 +33,17 @@ fn validate_key_length(key: &[u8]) -> Result<(), S3Error> {
 
 /// Generates a fresh 256-bit subject DEK.
 pub fn generate_subject_dek() -> Result<[u8; DEK_LENGTH], S3Error> {
-    random_array::<DEK_LENGTH>()
+    xfeat_secrets::generate_dek()
+        .map_err(|error| S3Error::Crypto(format!("subject DEK generation failed: {error}")))
 }
 
 fn fresh_nonce() -> Result<[u8; NONCE_LENGTH], S3Error> {
     random_array::<NONCE_LENGTH>()
 }
 
+// ChaCha20-Poly1305 is retained only for personal blob payloads (worker
+// snapshots) per ADR-0019. Subject DEK wrapping above uses the canonical
+// AES-256-GCM `SubjectS3Keys` helpers from `xfeat-secrets`.
 fn seal(key: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
     validate_key_length(key)?;
     let nonce_bytes = fresh_nonce()?;
@@ -75,7 +80,9 @@ fn open(key: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
 }
 
 /// Wraps a subject DEK with the deployment KEK, binding it to
-/// `(organization_id, organization_member_id, key_version)` through AAD.
+/// `(organization_id, organization_member_id, key_version)` through the
+/// canonical `xfeat-secrets` `SubjectS3Keys` AAD and AES-256-GCM envelope.
+/// The returned envelope is self-contained (`nonce || ciphertext || tag`).
 pub fn wrap_subject_dek(
     kek: &[u8],
     organization_id: uuid::Uuid,
@@ -83,8 +90,16 @@ pub fn wrap_subject_dek(
     key_version: i32,
     dek: &[u8],
 ) -> Result<Vec<u8>, S3Error> {
-    let aad = subject_aad(organization_id, organization_member_id, key_version);
-    seal(kek, dek, aad.as_bytes())
+    let key_version = key_version_from_i32(key_version)
+        .map_err(|error| S3Error::Crypto(format!("subject DEK wrap failed: {error}")))?;
+    wrap_subject_s3_key(
+        kek,
+        organization_id,
+        organization_member_id,
+        key_version,
+        dek,
+    )
+    .map_err(|error| S3Error::Crypto(format!("subject DEK wrap failed: {error}")))
 }
 
 /// Unwraps a subject DEK. Fails closed when the key was destroyed (no
@@ -96,12 +111,16 @@ pub fn unwrap_subject_dek(
     key_version: i32,
     dek_encrypted: &[u8],
 ) -> Result<[u8; DEK_LENGTH], S3Error> {
-    let aad = subject_aad(organization_id, organization_member_id, key_version);
-    let plaintext = open(kek, dek_encrypted, aad.as_bytes())?;
-    let dek: [u8; DEK_LENGTH] = plaintext
-        .try_into()
-        .map_err(|_| S3Error::Crypto("unwrapped DEK has invalid length".to_string()))?;
-    Ok(dek)
+    let key_version = key_version_from_i32(key_version)
+        .map_err(|error| S3Error::Crypto(format!("subject DEK unwrap failed: {error}")))?;
+    unwrap_subject_s3_key(
+        kek,
+        organization_id,
+        organization_member_id,
+        key_version,
+        dek_encrypted,
+    )
+    .map_err(|error| S3Error::Crypto(format!("subject DEK unwrap failed: {error}")))
 }
 
 /// Encrypts a personal blob with the subject DEK and its AAD.
@@ -112,14 +131,6 @@ pub fn encrypt_blob(dek: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>,
 /// Decrypts a personal blob with the subject DEK and its AAD.
 pub fn decrypt_blob(dek: &[u8], ciphertext: &[u8], aad: &[u8]) -> Result<Vec<u8>, S3Error> {
     open(dek, ciphertext, aad)
-}
-
-fn subject_aad(
-    organization_id: uuid::Uuid,
-    organization_member_id: uuid::Uuid,
-    key_version: i32,
-) -> String {
-    format!("{organization_id}:{organization_member_id}:{key_version}")
 }
 
 #[cfg(test)]
@@ -150,6 +161,25 @@ mod tests {
             decrypt_blob(&dek, &ciphertext, b"other-aad").is_err(),
             "wrong AAD must fail"
         );
+        Ok(())
+    }
+    #[test]
+    fn subject_dek_envelope_is_self_contained_and_aes_gcm_domain_bound() -> Result<(), S3Error> {
+        let kek = [9_u8; 32];
+        let organization_id = uuid::Uuid::now_v7();
+        let member_id = uuid::Uuid::now_v7();
+        let dek = generate_subject_dek()?;
+        let wrapped = wrap_subject_dek(&kek, organization_id, member_id, 1, &dek)?;
+        assert_eq!(wrapped.len(), 12 + 32 + 16);
+        assert_eq!(
+            unwrap_subject_dek(&kek, organization_id, member_id, 1, &wrapped)?,
+            dek
+        );
+        assert!(
+            unwrap_subject_dek(&kek, organization_id, uuid::Uuid::now_v7(), 1, &wrapped).is_err()
+        );
+        assert!(unwrap_subject_dek(&kek, organization_id, member_id, 2, &wrapped).is_err());
+        assert!(wrap_subject_dek(&kek, organization_id, member_id, 0, &dek).is_err());
         Ok(())
     }
 }

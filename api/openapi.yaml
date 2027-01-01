@@ -1800,6 +1800,187 @@ paths:
                 $ref: "#/components/schemas/ErrorEnvelope"
         "422":
           $ref: "#/components/responses/ValidationError"
+  /v1/secrets:
+    get:
+      operationId: listSecrets
+      summary: List secret metadata and IDs
+      description: |
+        Returns metadata and IDs only; ciphertext, nonce, wrapped DEK and raw
+        secret values are never returned. `organization_admin+` can list all
+        secrets of an organization; `project_admin+` can list secrets of their
+        managed projects. `organization_auditor`, `project_viewer`,
+        `project_member` and non-members are denied with `403`.
+      parameters:
+        - $ref: "#/components/parameters/secrets_organization_id_query"
+        - $ref: "#/components/parameters/secrets_project_id_query"
+      responses:
+        "200":
+          description: Secret metadata list.
+          headers:
+            X-Watermark-Tx-Id:
+              $ref: "#/components/headers/X-Watermark-Tx-Id"
+            X-Stale-Read:
+              $ref: "#/components/headers/X-Stale-Read"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SecretListResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/SecretBackendUnavailable"
+  /v1/secrets/{secret_id}:
+    parameters:
+      - $ref: "#/components/parameters/secret_id"
+    put:
+      operationId: putSecret
+      summary: Create or replace a secret
+      description: |
+        Upsert a secret at the client-supplied UUIDv7 `secret_id`. The raw
+        request `value` is encrypted with the active KEK version under the
+        `secrets` AAD `(organization_id, project_id_or_nil, secret_id,
+        key_version)` and is never echoed, logged or returned. The response is
+        metadata only. `project_id` omitted/`null` creates or replaces an
+        organization-level secret; `shareable_with_project_ids` is its explicit
+        project allowlist. A duplicate `(organization_id, project_id, name)`
+        returns `409 RESOURCE_ALREADY_EXISTS`. Changing `project_id` or
+        `shareable_with_project_ids` while active webhooks depend on the secret
+        returns `409 SECRET_SCOPE_CONFLICT` (a `delivery_mode` change is blocked
+        while any webhook row still references the secret). `project_admin+`
+        may manage secrets of their managed projects; organization-level
+        secrets require `organization_admin+`; `organization_auditor` is
+        read-only and denied. When `organization_id` is present, membership and
+        secret-management authorization are validated for that target
+        organization before any secret lookup, and only that organization's
+        `secrets` row is queried or upserted (no cross-organization scan or
+        existence leak). When `organization_id` is omitted, an existing secret
+        is resolved only among organizations where the caller may manage it;
+        if the same UUID exists in more than one such organization the request
+        fails with `422 SECRET_ORGANIZATION_REQUIRED` and requires an explicit
+        `organization_id`. For secret routes the `Idempotency-Key` request
+        hash is a domain-separated HMAC-SHA256 derived from the active
+        secret-backend KEK rather than a plain SHA-256 of the request body;
+        rotating the active KEK therefore changes hashes for new records, so
+        in-flight idempotency records older than the rotation need their TTL
+        to expire before replay (other routes keep plain SHA-256 request
+        hashes). Idempotency records are scoped to the resolved organization
+        (the explicit request `organization_id` or the resolved/default
+        organization).
+      parameters:
+        - $ref: "#/components/parameters/idempotency_key"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PutSecretRequest"
+      responses:
+        "200":
+          description: Stored secret metadata (never the raw value).
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Secret"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            Duplicate secret name (`RESOURCE_ALREADY_EXISTS`), scope or
+            `delivery_mode` change blocked by webhooks
+            (`SECRET_SCOPE_CONFLICT`) or Idempotency-Key mismatch
+            (`IDEMPOTENCY_KEY_MISMATCH`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "503":
+          $ref: "#/components/responses/SecretBackendUnavailable"
+    delete:
+      operationId: deleteSecret
+      summary: Delete a secret after reference checks
+      description: |
+        Non-force `DELETE` checks references in PostgreSQL (`webhooks.signing_secret_id`
+        including stored inactive rows, `agent_grants.allowed_secret_ids`) and
+        XTDB (`projects.sandbox_policy` / `agents.sandbox_policy`
+        `secret_proxy_bindings[].secret_id`, `repositories.auth_secret_id`).
+        The missing `repositories` table in v0.1 is treated as an empty set;
+        other XTDB errors fail the request and never delete the secret. Any
+        stored reference returns `409 SECRET_REFERENCES_EXIST` with
+        `error.details.dependencies` sorted deterministically and containing no
+        secret value. `organizations.policy_json` secret references are an
+        explicit follow-up gap outside this check.
+
+        `organization_id` is an optional query selector. When present,
+        membership for that organization is validated first and the request
+        operates only on that organization's secret without scanning other
+        organizations; a caller without secret-management scope receives a
+        uniform `403` regardless of whether the UUID exists. When omitted, the
+        server selects organizations where the secret exists and the caller may
+        manage it: no accessible match returns a uniform `404`/`403`, one match
+        proceeds, and more than one accessible organization containing the
+        same secret UUID fails with `422 SECRET_ORGANIZATION_REQUIRED` unless
+        `organization_id` selects one. A non-managed organization where the
+        same UUID exists does not block a managed organization. Idempotency
+        replay is scoped to the resolved organization.
+
+        `?force=true` is the explicit emergency confirmation; `force` accepts
+        only the exact canonical value `true` (`false`, `1`, `TRUE`, empty or
+        repeated values return `422 INVALID_FORCE_PARAMETER`). The force path
+        first unlinks XTDB references and commits XTDB `domain_events` and
+        `audit_events` (`action = secret.force_delete`,
+        `event_type = secret.force_deleted`) and only then runs the PostgreSQL
+        transaction that sets referencing webhooks to `is_active = false` and
+        `signing_secret_id = NULL` (preserving webhook rows and delivery
+        history), removes the ID from `agent_grants.allowed_secret_ids`
+        preserving other IDs/order, and deletes the secret row. If the
+        PostgreSQL transaction fails, the secret and PostgreSQL references
+        remain while XTDB references stay unlinked; retrying the same force
+        request (after removing the failure) succeeds safely and never leaves
+        a deleted secret with live references. Idempotency replays return the
+        stored response without repeating destructive unlink/audit steps.
+        Force and non-force requests use distinct path-scoped idempotency
+        records (`/v1/secrets/{secret_id}?force=true` versus
+        `/v1/secrets/{secret_id}`), and an explicit `organization_id` selector
+        is part of the canonical path (`?organization_id=<uuid>`, combined as
+        `?force=true&organization_id=<uuid>`), so requests with different query
+        selectors never share a stored record; a retry with the same
+        query/body replays its own stored response in the resolved
+        organization.
+        Reusing a stored `Idempotency-Key` on the same path with a different
+        keyed request hash (for example after active KEK rotation) returns
+        `409 IDEMPOTENCY_KEY_MISMATCH`; on `PUT`, a different request body
+        has the same mismatch behavior.
+      parameters:
+        - $ref: "#/components/parameters/secret_delete_organization_id"
+        - $ref: "#/components/parameters/idempotency_key"
+        - $ref: "#/components/parameters/secret_delete_force"
+      responses:
+        "204":
+          description: Secret deleted (or force-unlinked and deleted).
+          headers:
+            Idempotency-Replayed:
+              $ref: "#/components/headers/Idempotency-Replayed"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/SecretReferenceConflict"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "503":
+          $ref: "#/components/responses/SecretBackendUnavailable"
 components:
   securitySchemes:
     bearerAuth:
@@ -1950,6 +2131,54 @@ components:
       schema:
         type: string
         format: uuid
+    secret_id:
+      name: secret_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+        x-uuid-version: 7
+    secrets_organization_id_query:
+      name: organization_id
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    secrets_project_id_query:
+      name: project_id
+      in: query
+      required: false
+      schema:
+        type: string
+        format: uuid
+    secret_delete_organization_id:
+      name: organization_id
+      in: query
+      required: false
+      description: |
+        Optional organization selector for `DELETE /v1/secrets/{secret_id}`.
+        When present the server validates membership for that organization and
+        operates only on that tenant's secret without scanning other
+        organizations. When omitted, only organizations where the caller may
+        manage secrets are considered; the same UUID in multiple accessible
+        organizations returns `422 SECRET_ORGANIZATION_REQUIRED`. Repeated or
+        malformed values return `422 VALIDATION_FAILED`.
+      schema:
+        type: string
+        format: uuid
+    secret_delete_force:
+      name: force
+      in: query
+      required: false
+      description: |
+        Emergency confirmation for `DELETE /v1/secrets/{secret_id}`. Only the
+        exact value `true` is accepted; any other value, an empty value or a
+        repeated parameter returns `422 INVALID_FORCE_PARAMETER`.
+      schema:
+        type: string
+        enum: ["true"]
     idempotency_key:
       name: Idempotency-Key
       in: header
@@ -1959,7 +2188,11 @@ components:
         `(method, path, key)`. Retrying with the same body replays the stored
         status/body; a different body returns `409 IDEMPOTENCY_KEY_MISMATCH`.
         Stored in `idempotency_keys` inside the same PostgreSQL transaction
-        as the mutation.
+        as the mutation. Secret routes (`/v1/secrets*`) store a keyed
+        `hmac-sha256:` request hash derived from the active secret KEK with
+        domain separation instead of plain SHA-256, so low-entropy secret
+        bodies cannot be verified offline; KEK rotation changes new hashes
+        and in-flight records expire with the 24-hour TTL.
       schema:
         type: string
         minLength: 1
@@ -2044,6 +2277,33 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
+    SecretReferenceConflict:
+      description: |
+        `DELETE /v1/secrets/{secret_id}` conflicts with either:
+        - `SECRET_REFERENCES_EXIST`: the secret is referenced by dependent
+          resources; `error.details.dependencies` lists every blocking reference
+          sorted deterministically by `(store, entity_type, entity_id, field)`
+          and contains no secret value (`SecretReferencesConflictErrorEnvelope`);
+        - `IDEMPOTENCY_KEY_MISMATCH`: the `Idempotency-Key` was reused on the
+          same path with a different keyed request hash (for example replaying
+          a stored keyed hash after active KEK rotation), using
+          `IdempotencyKeyMismatchErrorEnvelope` with strict empty details.
+        The two `oneOf` branches are disjoint by code (`SECRET_REFERENCES_EXIST`
+        vs `IDEMPOTENCY_KEY_MISMATCH`) and details shape.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/SecretReferencesConflictErrorEnvelope"
+              - $ref: "#/components/schemas/IdempotencyKeyMismatchErrorEnvelope"
+    SecretBackendUnavailable:
+      description: |
+        Secret backend keyring is not configured (`SECRET_BACKEND_UNAVAILABLE`);
+        the server starts unconfigured with no default key and fails closed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
     StaleReadTimeout:
       description: Projection watermark did not reach X-Min-Tx-Id within the timeout (`STALE_READ_TIMEOUT`).
       headers:
@@ -2076,6 +2336,210 @@ components:
               type: [string, "null"]
             details:
               type: object
+              additionalProperties: true
+              description: |
+                Arbitrary structured details; empty object by default.
+                `409 SECRET_REFERENCES_EXIST` uses the dedicated
+                `SecretReferenceConflict` response schema with
+                `SecretReferencesConflictDetails`.
+    SecretDeliveryMode:
+      type: string
+      enum: [egress_proxy, git_gateway, ssh_signing_proxy, webhook_signing]
+    Secret:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - delivery_mode
+        - project_id
+        - shareable_with_project_ids
+        - allowed_hosts
+        - key_version
+        - updated_by_user_id
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+          x-uuid-version: 7
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: "\\S"
+          description: |
+            Trimmed before validation; after trimming it must contain 1..=200
+            Unicode characters including at least one non-whitespace
+            character. The stored name is the trimmed value.
+        delivery_mode:
+          $ref: "#/components/schemas/SecretDeliveryMode"
+        project_id:
+          type: [string, "null"]
+          format: uuid
+        shareable_with_project_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        allowed_hosts:
+          type: array
+          description: Validated hostnames or host:port allowlist entries.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 253
+            pattern: '^[A-Za-z0-9._:*\[\]-]+$'
+            description: |
+              Non-empty ASCII hostname or host:port entry containing only
+              letters, digits, `.`, `_`, `-`, `:`, `*`, `[` and `]`.
+        key_version:
+          type: integer
+          minimum: 1
+        updated_by_user_id:
+          type: string
+          format: uuid
+        updated_at:
+          type: string
+          format: date-time
+    SecretListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Secret"
+    PutSecretRequest:
+      type: object
+      additionalProperties: false
+      required: [name, delivery_mode, value]
+      properties:
+        organization_id:
+          type: [string, "null"]
+          format: uuid
+          description: |
+            Explicit target organization. When present, membership and
+            secret-management authorization are validated for this organization
+            before querying or upserting its secret; no cross-organization scan
+            occurs. When omitted, an existing secret is resolved only among
+            organizations the caller may manage; ambiguity returns
+            `422 SECRET_ORGANIZATION_REQUIRED`.
+        project_id:
+          type: [string, "null"]
+          format: uuid
+        shareable_with_project_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 200
+          pattern: "\\S"
+          description: |
+            Trimmed before validation; after trimming it must contain 1..=200
+            Unicode characters including at least one non-whitespace
+            character. The stored name is the trimmed value.
+        delivery_mode:
+          $ref: "#/components/schemas/SecretDeliveryMode"
+        allowed_hosts:
+          type: array
+          description: Validated hostnames or host:port allowlist entries.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 253
+            pattern: '^[A-Za-z0-9._:*\[\]-]+$'
+            description: |
+              Non-empty ASCII hostname or host:port entry containing only
+              letters, digits, `.`, `_`, `-`, `:`, `*`, `[` and `]`.
+        value:
+          type: string
+          minLength: 1
+          maxLength: 65536
+          pattern: "\\S"
+          writeOnly: true
+          description: |
+            Raw secret value. Must contain at least one non-whitespace
+            character; leading/trailing whitespace is preserved. The maximum
+            size is 65,536 UTF-8 bytes (enforced in bytes by the handler, not
+            Unicode code points). Encrypted with the active KEK version and
+            the canonical `secrets` AAD; never echoed, logged, returned or
+            stored in audit metadata.
+    SecretDependency:
+      type: object
+      additionalProperties: false
+      required: [store, entity_type, entity_id, field]
+      properties:
+        store:
+          type: string
+          enum: [postgresql, xtdb]
+        entity_type:
+          type: string
+          enum: [webhook, agent_grant, project, agent, repository]
+        entity_id:
+          type: string
+          format: uuid
+        field:
+          type: string
+    SecretReferencesConflictDetails:
+      type: object
+      additionalProperties: false
+      required: [dependencies]
+      properties:
+        dependencies:
+          type: array
+          items:
+            $ref: "#/components/schemas/SecretDependency"
+    SecretReferencesConflictErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, retryable, request_id, details]
+          properties:
+            code:
+              type: string
+              const: SECRET_REFERENCES_EXIST
+            message:
+              type: string
+            retryable:
+              type: boolean
+              const: false
+            request_id:
+              type: [string, "null"]
+            details:
+              $ref: "#/components/schemas/SecretReferencesConflictDetails"
+    IdempotencyKeyMismatchErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, retryable, request_id, details]
+          properties:
+            code:
+              type: string
+              const: IDEMPOTENCY_KEY_MISMATCH
+            message:
+              type: string
+            retryable:
+              type: boolean
+              const: false
+            request_id:
+              type: [string, "null"]
+            details:
+              type: object
+              additionalProperties: false
+              maxProperties: 0
+              description: Strict empty details object for idempotency mismatch.
     OrganizationRole:
       type: string
       description: Canonical organization roles.

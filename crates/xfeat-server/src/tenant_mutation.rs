@@ -15,7 +15,8 @@ use crate::http_response::{JsonResponseEnvelope, NoContentBehavior, build_json_r
 use crate::iam::IamService;
 use crate::idempotency::{
     HttpReply, IdempotentOutcome, PendingTenantIdempotency, TenantIdempotencyStart,
-    begin_tenant_pg_idempotency, finish_tenant_pg_idempotency, idempotency_key,
+    begin_tenant_pg_idempotency, begin_tenant_pg_idempotency_with_request_hash,
+    finish_tenant_pg_idempotency, idempotency_key,
 };
 
 fn reply_response(outcome: IdempotentOutcome) -> Response {
@@ -48,6 +49,57 @@ pub(crate) async fn begin_tenant_mutation(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<MutationStart, AuthError> {
+    begin_tenant_mutation_internal(
+        service,
+        identity_user_id,
+        organization_id,
+        method,
+        path,
+        headers,
+        body,
+        None,
+    )
+    .await
+}
+
+/// Begins a tenant mutation whose idempotency request hash is computed by the
+/// caller (for secret routes this is a keyed HMAC rather than plain SHA-256).
+pub(crate) async fn begin_tenant_mutation_with_request_hash(
+    service: &IamService,
+    identity_user_id: UserId,
+    organization_id: OrganizationId,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    request_hash: &str,
+) -> Result<MutationStart, AuthError> {
+    begin_tenant_mutation_internal(
+        service,
+        identity_user_id,
+        organization_id,
+        method,
+        path,
+        headers,
+        &[],
+        Some(request_hash),
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared tenant mutation implementation for plain and keyed request hashes"
+)]
+async fn begin_tenant_mutation_internal(
+    service: &IamService,
+    identity_user_id: UserId,
+    organization_id: OrganizationId,
+    method: &str,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    request_hash: Option<&str>,
+) -> Result<MutationStart, AuthError> {
     let key = idempotency_key(headers)?;
     let mut tx = service
         .pools
@@ -57,18 +109,35 @@ pub(crate) async fn begin_tenant_mutation(
             &service.signer,
         )
         .await?;
-    let pending = match begin_tenant_pg_idempotency(
-        &mut tx,
-        organization_id,
-        identity_user_id,
-        method,
-        path,
-        key.as_deref(),
-        body,
-        service.idempotency_ttl,
-    )
-    .await?
-    {
+    let start = match request_hash {
+        Some(request_hash) => {
+            begin_tenant_pg_idempotency_with_request_hash(
+                &mut tx,
+                organization_id,
+                identity_user_id,
+                method,
+                path,
+                key.as_deref(),
+                request_hash,
+                service.idempotency_ttl,
+            )
+            .await?
+        }
+        None => {
+            begin_tenant_pg_idempotency(
+                &mut tx,
+                organization_id,
+                identity_user_id,
+                method,
+                path,
+                key.as_deref(),
+                body,
+                service.idempotency_ttl,
+            )
+            .await?
+        }
+    };
+    let pending = match start {
         TenantIdempotencyStart::Execute(pending) => pending,
         TenantIdempotencyStart::Replayed(reply) => {
             tx.rollback().await?;

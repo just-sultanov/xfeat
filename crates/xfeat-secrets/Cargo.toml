@@ -10,13 +10,18 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aes-gcm.workspace = true
 ed25519-dalek.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 sha2.workspace = true
+uuid.workspace = true
 webpki-roots.workspace = true
 xfeat-core.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

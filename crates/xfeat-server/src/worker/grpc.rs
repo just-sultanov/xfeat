@@ -1,7 +1,7 @@
 //! gRPC `WorkerService` implementation, unified mTLS node interceptor and
 //! server lifecycle (`XF-22`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -43,12 +43,14 @@ use xfeat_proto::worker_v1::{
     StreamRunIoResponse,
     worker_service_server::{WorkerService, WorkerServiceServer},
 };
+use xfeat_secrets::{EncryptedSecret, SecretAad, SecretBackend, key_version_from_i32};
 use xfeat_store::{BlobStoreContext, S3BlobStore, organization_blob_key};
 use xfeat_xtdb::{
     AuditEventInput, DomainEventInput, RunTransitionRequest, XtdbClient, XtdbError,
     execute_domain_operation, format_xtdb_timestamp, record_run_transition, sql_literal,
     uuid_literal as uuid_sql_literal,
 };
+use zeroize::Zeroizing;
 
 use super::ca::{
     IssuedServerCertificate, NodeCertAuthority, certificate_is_current, parse_node_certificate,
@@ -184,6 +186,7 @@ pub struct WorkerGrpcService {
     pub blob_store: Option<Arc<S3BlobStore>>,
     pub enroll_limiter: Arc<EnrollRateLimiter>,
     pub artifact_uploads: Arc<Mutex<HashMap<(Uuid, String), ArtifactUploadRecord>>>,
+    pub secret_backend: Option<Arc<dyn SecretBackend>>,
 }
 
 impl fmt::Debug for WorkerGrpcService {
@@ -194,6 +197,7 @@ impl fmt::Debug for WorkerGrpcService {
             .field("jwt_keyring", &self.jwt_keyring)
             .field("blob_store", &self.blob_store)
             .field("enroll_limiter", &self.enroll_limiter)
+            .field("secret_backend", &self.secret_backend)
             .finish_non_exhaustive()
     }
 }
@@ -204,6 +208,7 @@ impl WorkerGrpcService {
         ca: NodeCertAuthority,
         jwt_keyring: Arc<RunScopedJwtKeyRing>,
     ) -> Self {
+        let secret_backend = iam.secret_backend.clone();
         Self {
             iam,
             ca,
@@ -211,11 +216,17 @@ impl WorkerGrpcService {
             blob_store: None,
             enroll_limiter: Arc::new(EnrollRateLimiter::default()),
             artifact_uploads: Arc::new(Mutex::new(HashMap::new())),
+            secret_backend,
         }
     }
 
     pub fn with_blob_store(mut self, blob_store: Arc<S3BlobStore>) -> Self {
         self.blob_store = Some(blob_store);
+        self
+    }
+
+    pub fn with_secret_backend(mut self, backend: Arc<dyn SecretBackend>) -> Self {
+        self.secret_backend = Some(backend);
         self
     }
 
@@ -703,6 +714,50 @@ async fn xtdb_client_for(
     )
     .await
     .map_err(map_xtdb_placement_error)
+}
+
+#[derive(sqlx::FromRow)]
+struct RunSecretRow {
+    id: Uuid,
+    project_id: Option<Uuid>,
+    shareable_with_project_ids: Vec<Uuid>,
+    delivery_mode: String,
+    allowed_hosts: Vec<String>,
+    dek_encrypted: Vec<u8>,
+    ciphertext: Vec<u8>,
+    nonce: Vec<u8>,
+    key_version: i32,
+}
+
+impl fmt::Debug for RunSecretRow {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RunSecretRow")
+            .field("id", &self.id)
+            .field("project_id", &self.project_id)
+            .field(
+                "shareable_with_project_ids",
+                &self.shareable_with_project_ids,
+            )
+            .field("delivery_mode", &self.delivery_mode)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("dek_encrypted", &"<redacted>")
+            .field("ciphertext", &"<redacted>")
+            .field("nonce", &"<redacted>")
+            .field("key_version", &self.key_version)
+            .finish()
+    }
+}
+
+struct StagedRunSecret {
+    secret_id: Uuid,
+    delivery_mode: worker_v1::SecretDeliveryMode,
+    plaintext: Zeroizing<Vec<u8>>,
+    allowed_hosts: Vec<String>,
+    local_upstream_env: Option<String>,
+    upstream_url: Option<String>,
+    inject_header: Option<String>,
+    key_version: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -3796,6 +3851,189 @@ impl WorkerGrpcService {
         })
     }
 
+    async fn fetch_run_secrets_impl(
+        &self,
+        node: &NodeIdentity,
+        request: worker_v1::FetchRunSecretsRequest,
+    ) -> Result<worker_v1::FetchRunSecretsResponse, Status> {
+        const SECRET_ACCESS_DENIED_MESSAGE: &str = "requested secret is not available for this run";
+        let secret_denied = || Status::permission_denied(SECRET_ACCESS_DENIED_MESSAGE);
+        let run_id = parse_run_id(&request.run_id)?;
+        let active = authorize_active_run(self, node, run_id, request.fencing_token).await?;
+        if node.scope == "personal_local" {
+            return Err(Status::permission_denied(
+                "corporate secrets are not available on personal_local nodes",
+            ));
+        }
+        if active.status != "leased" && active.status != "running" {
+            return Err(Status::failed_precondition(
+                "FetchRunSecrets requires an active leased or running run",
+            ));
+        }
+        let backend = self
+            .secret_backend
+            .clone()
+            .or_else(|| self.iam.secret_backend.clone())
+            .ok_or_else(|| Status::unavailable("secret backend is not configured"))?;
+        if request.secret_ids.is_empty() {
+            return Ok(worker_v1::FetchRunSecretsResponse {
+                secrets: Vec::new(),
+            });
+        }
+        let mut requested_ids: Vec<Uuid> = Vec::with_capacity(request.secret_ids.len());
+        for text in &request.secret_ids {
+            let secret_id = Uuid::parse_str(text).map_err(|_| secret_denied())?;
+            if !requested_ids.contains(&secret_id) {
+                requested_ids.push(secret_id);
+            }
+        }
+        let organization_id = node_organization_id(node)?;
+        let mut tx = self.begin_run_worker_tx(organization_id).await?;
+        let rows: Vec<RunSecretRow> = sqlx::query_as(
+            "SELECT id, project_id, shareable_with_project_ids, delivery_mode, \
+             allowed_hosts, dek_encrypted, ciphertext, nonce, key_version \
+             FROM secrets WHERE id = ANY($1::UUID[])",
+        )
+        .bind(&requested_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        let grant_rows: Vec<Vec<Uuid>> = sqlx::query_scalar(
+            "SELECT allowed_secret_ids FROM agent_grants \
+             WHERE organization_id = $1::UUID AND agent_id = $2::UUID \
+               AND $3::UUID = ANY(project_ids) \
+               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())",
+        )
+        .bind(organization_id.as_uuid())
+        .bind(active.agent_id)
+        .bind(active.project_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|error| Status::unavailable(error.to_string()))?;
+        tx.rollback()
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        if rows.len() != requested_ids.len() {
+            return Err(secret_denied());
+        }
+        let mut by_id: HashMap<Uuid, RunSecretRow> = HashMap::with_capacity(rows.len());
+        for row in rows {
+            by_id.insert(row.id, row);
+        }
+        let mut grant_union: BTreeSet<Uuid> = BTreeSet::new();
+        for allowed in grant_rows {
+            grant_union.extend(allowed);
+        }
+        for secret_id in &requested_ids {
+            let Some(row) = by_id.get(secret_id) else {
+                return Err(secret_denied());
+            };
+            if row.delivery_mode == "webhook_signing" {
+                return Err(secret_denied());
+            }
+            if !matches!(
+                row.delivery_mode.as_str(),
+                "egress_proxy" | "git_gateway" | "ssh_signing_proxy"
+            ) {
+                return Err(secret_denied());
+            }
+            let project_allowed = row.project_id == Some(active.project_id)
+                || (row.project_id.is_none()
+                    && row.shareable_with_project_ids.contains(&active.project_id));
+            if !project_allowed {
+                return Err(secret_denied());
+            }
+            if !grant_union.is_empty() && !grant_union.contains(secret_id) {
+                return Err(secret_denied());
+            }
+        }
+        let client = xtdb_client_for(self, node.organization_id).await?;
+        let (layers, _agent_snapshot, _project_policy, _agent_policy) = load_policy_layers(
+            self,
+            &client,
+            node.organization_id,
+            active.project_id,
+            active.agent_id,
+        )
+        .await?;
+        let policy = effective_policy(&layers)?;
+        let mut bindings: HashMap<Uuid, (String, String, String)> = HashMap::new();
+        if let Some(network) = policy.network.as_ref()
+            && let Some(secret_bindings) = network.secret_proxy_bindings.as_ref()
+        {
+            for binding in secret_bindings {
+                bindings
+                    .entry(binding.secret_id.as_uuid())
+                    .or_insert_with(|| {
+                        (
+                            binding.local_upstream_env.clone(),
+                            binding.upstream_url.clone(),
+                            binding.inject_header.clone(),
+                        )
+                    });
+            }
+        }
+        let mut staged: Vec<StagedRunSecret> = Vec::with_capacity(requested_ids.len());
+        for secret_id in requested_ids {
+            let row = by_id.get(&secret_id).ok_or_else(secret_denied)?;
+            let key_version = key_version_from_i32(row.key_version)
+                .map_err(|_| Status::failed_precondition("stored secret key_version is invalid"))?;
+            let aad = SecretAad::Secrets {
+                organization_id: node.organization_id,
+                project_id: row.project_id,
+                secret_id,
+                key_version,
+            };
+            let encrypted = EncryptedSecret::new(
+                row.ciphertext.clone(),
+                row.nonce.clone(),
+                row.dek_encrypted.clone(),
+                key_version,
+            );
+            let plaintext = backend.decrypt_secret(&aad, &encrypted).map_err(|_| {
+                Status::failed_precondition("requested secret could not be decrypted")
+            })?;
+            let delivery_mode = match row.delivery_mode.as_str() {
+                "egress_proxy" => worker_v1::SecretDeliveryMode::EgressProxy,
+                "git_gateway" => worker_v1::SecretDeliveryMode::GitGateway,
+                "ssh_signing_proxy" => worker_v1::SecretDeliveryMode::SshSigningProxy,
+                _ => return Err(secret_denied()),
+            };
+            let binding = bindings.get(&secret_id);
+            staged.push(StagedRunSecret {
+                secret_id,
+                delivery_mode,
+                // Zeroizing buffer zeroizes every earlier decryption on any
+                // later error before the response is built.
+                plaintext: plaintext.into_zeroizing(),
+                allowed_hosts: row.allowed_hosts.clone(),
+                local_upstream_env: binding.map(|value| value.0.clone()),
+                upstream_url: binding.map(|value| value.1.clone()),
+                inject_header: binding.map(|value| value.2.clone()),
+                key_version,
+            });
+        }
+        let mut secrets = Vec::with_capacity(staged.len());
+        for mut entry in staged {
+            // Move the buffer into the successful proto response without an
+            // extra copy; tonic/prost serialization copies are the documented
+            // residual response-memory boundary.
+            let secret_value = std::mem::take(&mut *entry.plaintext);
+            secrets.push(worker_v1::RunSecret {
+                secret_id: entry.secret_id.to_string(),
+                delivery_mode: entry.delivery_mode as i32,
+                secret_value,
+                allowed_hosts: entry.allowed_hosts,
+                local_upstream_env: entry.local_upstream_env,
+                upstream_url: entry.upstream_url,
+                inject_header: entry.inject_header,
+                expires_at: None,
+                key_version: entry.key_version,
+            });
+        }
+        Ok(worker_v1::FetchRunSecretsResponse { secrets })
+    }
+
     async fn require_active_skeleton(
         &self,
         node: &NodeIdentity,
@@ -3975,9 +4213,9 @@ impl WorkerService for WorkerGrpcService {
     ) -> Result<Response<worker_v1::FetchRunSecretsResponse>, Status> {
         let node = require_node(&request)?;
         let body = request.into_inner();
-        self.require_active_skeleton(&node, &body.run_id, body.fencing_token, "FetchRunSecrets")
-            .await?;
-        Err(Status::unimplemented("FetchRunSecrets"))
+        Ok(Response::new(
+            self.fetch_run_secrets_impl(&node, body).await?,
+        ))
     }
 
     async fn get_artifact_upload_url(
@@ -4038,11 +4276,7 @@ impl WorkerService for WorkerGrpcService {
         let node_id = node.node_id;
         let (sender, receiver) = tokio::sync::mpsc::channel(8);
         tokio::spawn(async move {
-            loop {
-                let organization_core_id = match OrganizationId::from_uuid(organization_id) {
-                    Ok(value) => value,
-                    Err(_) => break,
-                };
+            while let Ok(organization_core_id) = OrganizationId::from_uuid(organization_id) {
                 let Ok(mut tx) = service.begin_run_worker_tx(organization_core_id).await else {
                     break;
                 };
@@ -4349,6 +4583,26 @@ mod tests {
             assert_eq!(error.code(), tonic::Code::InvalidArgument);
             assert!(error.message().contains("organizations.policy"));
         }
+    }
+
+    #[test]
+    fn run_secret_row_debug_redacts_envelope_fields() {
+        let row = RunSecretRow {
+            id: Uuid::now_v7(),
+            project_id: None,
+            shareable_with_project_ids: Vec::new(),
+            delivery_mode: "egress_proxy".to_string(),
+            allowed_hosts: vec!["api.example.test".to_string()],
+            dek_encrypted: b"CANARY-DEK".to_vec(),
+            ciphertext: b"CANARY-CIPHERTEXT".to_vec(),
+            nonce: b"CANARY-NONCE".to_vec(),
+            key_version: 1,
+        };
+        let rendered = format!("{row:?}");
+        for canary in ["CANARY-DEK", "CANARY-CIPHERTEXT", "CANARY-NONCE"] {
+            assert!(!rendered.contains(canary));
+        }
+        assert!(rendered.contains("<redacted>"));
     }
 
     fn resolve_policy_test_layers(policy: &SandboxPolicy) -> SandboxPolicy {

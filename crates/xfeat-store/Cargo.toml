@@ -25,6 +25,7 @@ tokio-postgres.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 xfeat-core.workspace = true
 xfeat-pg.workspace = true
+xfeat-secrets.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

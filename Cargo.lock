@@ -8783,14 +8783,19 @@ dependencies = [
 name = "xfeat-secrets"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hmac",
  "rcgen",
  "rustls",
  "rustls-pki-types",
  "sha2 0.11.3",
  "tempfile",
+ "uuid",
  "webpki-roots",
  "xfeat-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -8829,9 +8834,11 @@ dependencies = [
  "xfeat-core",
  "xfeat-pg",
  "xfeat-proto",
+ "xfeat-secrets",
  "xfeat-store",
  "xfeat-test-support",
  "xfeat-xtdb",
+ "zeroize",
  "zstd",
 ]
 
@@ -8854,6 +8861,7 @@ dependencies = [
  "uuid",
  "xfeat-core",
  "xfeat-pg",
+ "xfeat-secrets",
  "xfeat-test-support",
  "xfeat-xtdb",
  "zeroize",

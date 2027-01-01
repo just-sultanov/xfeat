@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
+use serde_json::Value;
 use xfeat_core::AppError;
 use xfeat_pg::PgError;
 
@@ -15,6 +16,7 @@ pub struct AuthError {
     retryable: bool,
     retry_after_seconds: Option<u64>,
     reason: Option<String>,
+    details: Box<Value>,
 }
 
 impl AuthError {
@@ -26,6 +28,7 @@ impl AuthError {
             retryable: false,
             retry_after_seconds: None,
             reason: None,
+            details: Box::new(Value::Object(serde_json::Map::new())),
         }
     }
 
@@ -95,6 +98,7 @@ impl AuthError {
             retryable: false,
             retry_after_seconds: None,
             reason: Some(reason.into()),
+            details: Box::new(Value::Object(serde_json::Map::new())),
         }
     }
 
@@ -108,6 +112,15 @@ impl AuthError {
     pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
         self.reason = Some(reason.into());
         self
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Box::new(details);
+        self
+    }
+
+    pub fn details(&self) -> &Value {
+        self.details.as_ref()
     }
 
     pub fn status(&self) -> u16 {
@@ -141,6 +154,7 @@ impl AuthError {
             self.message.clone(),
             self.retryable,
         )
+        .with_details(self.details.as_ref().clone())
     }
 }
 
@@ -317,6 +331,37 @@ mod tests {
         assert!(!is_sqlstate_denied(&database_error(None)));
         let non_database = sqlx::Error::PoolClosed;
         assert!(!is_sqlstate_denied(&non_database));
+    }
+
+    #[test]
+    fn conflict_details_serialize_without_changing_default_envelope() {
+        let default_error = AuthError::conflict("CONFLICT", "conflict");
+        assert_eq!(default_error.details(), &serde_json::json!({}));
+        let serialized = match serde_json::to_value(default_error.to_app_error()) {
+            Ok(value) => value,
+            Err(error) => panic!("default error must serialize: {error}"),
+        };
+        assert_eq!(serialized["error"]["details"], serde_json::json!({}));
+
+        let detailed = AuthError::conflict("SECRET_REFERENCES_EXIST", "secret referenced")
+            .with_details(serde_json::json!({
+                "dependencies": [
+                    {"store": "postgresql", "entity_type": "webhook", "entity_id": "id-1", "field": "signing_secret_id"}
+                ]
+            }));
+        assert_eq!(detailed.status(), 409);
+        assert_eq!(detailed.code(), "SECRET_REFERENCES_EXIST");
+        let serialized = match serde_json::to_value(detailed.to_app_error()) {
+            Ok(value) => value,
+            Err(error) => panic!("detailed error must serialize: {error}"),
+        };
+        assert_eq!(serialized["error"]["code"], "SECRET_REFERENCES_EXIST");
+        assert_eq!(
+            serialized["error"]["details"]["dependencies"][0]["entity_type"],
+            "webhook"
+        );
+        assert_eq!(serialized["error"]["retryable"], false);
+        assert!(serialized["error"]["request_id"].is_null());
     }
 
     #[test]

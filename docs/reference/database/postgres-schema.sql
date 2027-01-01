@@ -612,7 +612,7 @@ CREATE TABLE agent_grants (
 );
 
 CREATE TABLE secrets (
-    id UUID PRIMARY KEY,
+    id UUID NOT NULL,
     organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
     project_id UUID,
     shareable_with_project_ids UUID[] NOT NULL DEFAULT '{}', -- for organization-level secrets: explicit project allowlist (empty by default)
@@ -627,7 +627,7 @@ CREATE TABLE secrets (
     key_version INT NOT NULL DEFAULT 1,
     updated_by_user_id UUID NOT NULL REFERENCES users(id),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (organization_id, id),
+    PRIMARY KEY (organization_id, id),
     UNIQUE (organization_id, id, delivery_mode),
     UNIQUE NULLS NOT DISTINCT (
         organization_id,
@@ -863,17 +863,16 @@ CREATE TABLE webhooks (
     target_url TEXT, -- for outbound (HTTPS port 443 only, non-global IPs and redirects forbidden)
     inbound_token_sha256 TEXT UNIQUE, -- for inbound (SHA-256 of a random 256-bit URL token)
     events TEXT[] NOT NULL DEFAULT '{}',
-    signing_secret_id UUID NOT NULL,
+    signing_secret_id UUID, -- nullable after XF-25 force unlink; active webhooks still require it via trigger
     expected_delivery_mode TEXT GENERATED ALWAYS AS ('webhook_signing') STORED,
     is_active BOOLEAN NOT NULL DEFAULT true,
     created_by_user_id UUID NOT NULL REFERENCES users(id),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (organization_id, id),
-    FOREIGN KEY (organization_id, signing_secret_id, expected_delivery_mode) REFERENCES secrets(
+    FOREIGN KEY (organization_id, signing_secret_id) REFERENCES secrets(
         organization_id,
-        id,
-        delivery_mode
-    ),
+        id
+    ) ON DELETE SET NULL (signing_secret_id),
     -- BEFORE INSERT OR UPDATE trigger additionally checks project_id matching:
     -- secrets.project_id IS NOT DISTINCT FROM webhooks.project_id OR (secrets.project_id IS NULL AND webhooks.project_id = ANY(secrets.shareable_with_project_ids))
     CHECK (
@@ -1548,18 +1547,28 @@ AS $$
 DECLARE
     s_project_id UUID;
     s_shareable UUID[];
+    s_delivery_mode TEXT;
 BEGIN
-    IF NOT NEW.is_active THEN
+    IF NEW.signing_secret_id IS NULL THEN
+        IF NEW.is_active THEN
+            RAISE EXCEPTION 'Active webhook requires signing_secret_id';
+        END IF;
         RETURN NEW;
     END IF;
-    SELECT project_id, shareable_with_project_ids
-    INTO s_project_id, s_shareable
+    SELECT project_id, shareable_with_project_ids, delivery_mode
+    INTO s_project_id, s_shareable, s_delivery_mode
     FROM secrets
     WHERE organization_id = NEW.organization_id AND id = NEW.signing_secret_id
     FOR SHARE;
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Signing secret % not found in organization %', NEW.signing_secret_id, NEW.organization_id;
+    END IF;
+    IF s_delivery_mode IS DISTINCT FROM 'webhook_signing' THEN
+        RAISE EXCEPTION 'Signing secret % must have delivery_mode webhook_signing', NEW.signing_secret_id;
+    END IF;
+    IF NOT NEW.is_active THEN
+        RETURN NEW;
     END IF;
     IF s_project_id IS DISTINCT FROM NEW.project_id
         AND NOT (s_project_id IS NULL AND NEW.project_id = ANY(s_shareable)) THEN
@@ -1576,6 +1585,14 @@ RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = pg_catalog, public
 AS $$
 BEGIN
+    IF NEW.delivery_mode IS DISTINCT FROM OLD.delivery_mode
+        AND EXISTS (
+            SELECT 1
+            FROM webhooks w
+            WHERE w.organization_id = NEW.organization_id AND w.signing_secret_id = NEW.id
+        ) THEN
+        RAISE EXCEPTION 'Cannot change delivery_mode of secret % while webhooks reference it', NEW.id;
+    END IF;
     IF EXISTS (
         SELECT 1
         FROM webhooks w
@@ -1591,7 +1608,7 @@ BEGIN
 END;
 $$;
 
-CREATE TRIGGER trigger_secrets_protect_webhooks BEFORE UPDATE OF project_id, shareable_with_project_ids ON secrets FOR EACH ROW EXECUTE FUNCTION trigger_function_secrets_protect_webhooks();
+CREATE TRIGGER trigger_secrets_protect_webhooks BEFORE UPDATE OF project_id, shareable_with_project_ids, delivery_mode ON secrets FOR EACH ROW EXECUTE FUNCTION trigger_function_secrets_protect_webhooks();
 
 -- 5.7. Auto-update of updated_at
 CREATE FUNCTION trigger_function_touch_updated_at()

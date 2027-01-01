@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use xfeat_pg::{PgPools, TenantSigner};
+use xfeat_secrets::SecretBackend;
 use xfeat_xtdb::XtdbTenantRouter;
 
 use crate::auth::AuthService;
@@ -72,6 +73,7 @@ pub struct IamService {
     pub xtdb: Option<Arc<XtdbTenantRouter>>,
     pub bootstrap: BootstrapPolicy,
     pub audit_ip_hmac_key: [u8; 32],
+    pub secret_backend: Option<Arc<dyn SecretBackend>>,
 }
 
 impl IamService {
@@ -103,6 +105,7 @@ impl IamService {
             xtdb: None,
             bootstrap: BootstrapPolicy::from_env(),
             audit_ip_hmac_key,
+            secret_backend: None,
         }
     }
 
@@ -128,6 +131,11 @@ impl IamService {
 
     pub fn with_audit_ip_hmac_key(mut self, key: [u8; 32]) -> Self {
         self.audit_ip_hmac_key = key;
+        self
+    }
+
+    pub fn with_secret_backend(mut self, backend: Arc<dyn SecretBackend>) -> Self {
+        self.secret_backend = Some(backend);
         self
     }
 }

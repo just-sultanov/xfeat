@@ -6,6 +6,7 @@ pub mod nodes;
 pub mod organizations;
 pub mod projects;
 pub mod runs;
+pub mod secrets;
 
 use std::net::SocketAddr;
 
@@ -14,7 +15,7 @@ use axum::extract::{DefaultBodyLimit, State};
 use axum::http::HeaderMap;
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use chrono::Utc;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::Value;
@@ -150,6 +151,11 @@ pub fn domain_router(service: IamService) -> Router {
         .route(
             "/v1/nodes/{node_id}",
             patch(nodes::update_node).delete(nodes::delete_node),
+        )
+        .route("/v1/secrets", get(secrets::list_secrets))
+        .route(
+            "/v1/secrets/{secret_id}",
+            put(secrets::put_secret).delete(secrets::delete_secret),
         )
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(service.clone())
@@ -407,6 +413,7 @@ pub(super) fn map_app_error(error: xfeat_core::AppError) -> AuthError {
         error.code().to_string(),
         error.message().to_string(),
     )
+    .with_details(error.details().clone())
 }
 
 pub(super) fn idempotency_ttl_duration(

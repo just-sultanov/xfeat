@@ -102,13 +102,21 @@ fn prepare_pg_claim(
     request_body: &[u8],
     ttl: Duration,
 ) -> Result<Option<(String, DateTime<Utc>)>, AuthError> {
+    let hash = request_hash(request_body);
+    prepare_pg_claim_with_hash(idempotency_key, &hash, ttl)
+}
+
+fn prepare_pg_claim_with_hash(
+    idempotency_key: Option<&str>,
+    computed_hash: &str,
+    ttl: Duration,
+) -> Result<Option<(String, DateTime<Utc>)>, AuthError> {
     let Some(key) = idempotency_key else {
         return Ok(None);
     };
     validate_idempotency_key(key)?;
-    let hash = request_hash(request_body);
     let expires_at = expiry(ttl)?;
-    Ok(Some((hash, expires_at)))
+    Ok(Some((computed_hash.to_string(), expires_at)))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,8 +195,66 @@ pub async fn begin_tenant_pg_idempotency(
     request_body: &[u8],
     ttl: Duration,
 ) -> Result<TenantIdempotencyStart, AuthError> {
+    let computed_hash = request_hash(request_body);
+    begin_tenant_pg_idempotency_internal(
+        tx,
+        organization_id,
+        user_id,
+        method,
+        path,
+        idempotency_key,
+        &computed_hash,
+        ttl,
+    )
+    .await
+}
+
+/// Claims or verifies the `Idempotency-Key` record using a caller-supplied
+/// keyed request hash (for example an HMAC that does not expose low-entropy
+/// request bodies to offline verification).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tenant idempotency boundary mirrors the documented request identity tuple"
+)]
+pub async fn begin_tenant_pg_idempotency_with_request_hash(
+    tx: &mut TenantTx,
+    organization_id: OrganizationId,
+    user_id: UserId,
+    method: &str,
+    path: &str,
+    idempotency_key: Option<&str>,
+    request_hash: &str,
+    ttl: Duration,
+) -> Result<TenantIdempotencyStart, AuthError> {
+    begin_tenant_pg_idempotency_internal(
+        tx,
+        organization_id,
+        user_id,
+        method,
+        path,
+        idempotency_key,
+        request_hash,
+        ttl,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared tenant idempotency implementation for plain and keyed request hashes"
+)]
+async fn begin_tenant_pg_idempotency_internal(
+    tx: &mut TenantTx,
+    organization_id: OrganizationId,
+    user_id: UserId,
+    method: &str,
+    path: &str,
+    idempotency_key: Option<&str>,
+    computed_hash: &str,
+    ttl: Duration,
+) -> Result<TenantIdempotencyStart, AuthError> {
     let principal_id = format!("user:{}", user_id.as_uuid());
-    let prepared = prepare_pg_claim(idempotency_key, request_body, ttl)?;
+    let prepared = prepare_pg_claim_with_hash(idempotency_key, computed_hash, ttl)?;
     let (Some(key), Some((hash, expires_at))) = (idempotency_key, prepared) else {
         return Ok(TenantIdempotencyStart::Execute(None));
     };
