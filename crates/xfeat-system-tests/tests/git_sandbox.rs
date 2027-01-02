@@ -13,15 +13,19 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use xfeat_secrets::{
-    BotSigningKey, ChangeSetState, CommitIdentity, PeerIdentity, SigningBinding, SigningPolicy,
-    SshSigningProxy, TransportPeer,
+    BotSigningKey, ChangeSetState, CommitIdentity, NoopGitAuditHook, PeerIdentity, SigningBinding,
+    SigningPolicy, SshSigningProxy, TransportPeer,
 };
 use xfeat_system_tests::lab_container_log_capture_allowed;
 
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-const EXPECTED_BRANCH: &str = "refs/heads/agent/task-xf7/run-xf7/1/repository";
+const EXPECTED_BRANCH: &str = "refs/heads/agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
+const ORGANIZATION_ID: &str = "0190a000-0000-7000-8000-000000000001";
+const REPOSITORY_ID: &str = "0190a000-0000-7000-8000-000000000002";
+const RUN_ID: &str = "0190a000-0000-7000-8000-000000000004";
+const CHANGE_SET_ID: &str = "0190a000-0000-7000-8000-000000000005";
 const UNIX_SOCKET_PATH_MAX_BYTES: usize = 107;
 
 fn test_error(message: impl Into<String>) -> TestError {
@@ -126,29 +130,33 @@ fn start_signing_server(
     let trusted = CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?;
     let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
     let policy = SigningPolicy {
-        run_id: "run-xf7".to_string(),
-        expected_branch: EXPECTED_BRANCH.to_string(),
+        organization_id: ORGANIZATION_ID.to_string(),
+        repository_id: REPOSITORY_ID.to_string(),
+        run_id: RUN_ID.to_string(),
+        attempt: 0,
+        expected_refname: EXPECTED_BRANCH.to_string(),
         expected_parents: Vec::new(),
-        allowed_authors: vec![trusted.clone()],
-        allowed_committers: vec![trusted],
-        change_set_id: "change_set-xf7".to_string(),
+        trusted_author_identity: trusted.clone(),
+        trusted_committer_identity: trusted,
+        change_set_id: CHANGE_SET_ID.to_string(),
         change_set_state: ChangeSetState::Open,
     };
     let binding = SigningBinding {
-        run_id: "run-xf7".to_string(),
-        expected_branch: EXPECTED_BRANCH.to_string(),
-        fencing_token: "fence-7".to_string(),
+        run_id: RUN_ID.to_string(),
+        expected_refname: EXPECTED_BRANCH.to_string(),
+        fencing_token: 7,
         peer_identity: peer_identity.clone(),
         policy,
     };
-    let proxy = Arc::new(SshSigningProxy::new(binding, key)?);
+    let proxy =
+        Arc::new(SshSigningProxy::new(binding, key)?.with_audit_hook(Arc::new(NoopGitAuditHook)));
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let peer = TransportPeer {
             identity: peer_identity,
-            fencing_token: "fence-7".to_string(),
+            fencing_token: "7".to_string(),
         };
         let mut results = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(90);

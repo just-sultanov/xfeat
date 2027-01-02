@@ -10,7 +10,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+chrono.workspace = true
 tar.workspace = true
+uuid.workspace = true
 xfeat-secrets.workspace = true
 
 [dev-dependencies]

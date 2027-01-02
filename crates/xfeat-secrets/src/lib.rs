@@ -13,6 +13,7 @@
 
 pub mod dns;
 pub mod git_audit;
+pub mod git_commit;
 pub mod hooks;
 pub mod listener;
 pub mod mitm;
@@ -34,6 +35,11 @@ pub use git_audit::{
     GitAuditAction, GitAuditAlgorithm, GitAuditDecision, GitAuditDestinationClass, GitAuditError,
     GitAuditEvent, GitAuditHook, GitAuditKeyStatus, GitAuditMetadata, GitAuditReasonCode,
     GitAuditResourceType, MAX_REFNAME_BYTES, NoopGitAuditHook,
+};
+pub use git_commit::{
+    CommitPerson, CommitSignatureHeader, CommitTimestamp, GIT_COMMIT_SHA1_OID_HEX_LEN, GitCommit,
+    GitCommitError, GitCommitSignatureError, MAX_COMMIT_OBJECT_BYTES, UnknownCommitHeader,
+    parse_git_commit, verify_git_commit_signature,
 };
 pub use hooks::{EgressRequestHooks, NoopEgressHooks, RequestMetadata, ResponseMetadata};
 pub use listener::{
@@ -73,7 +79,8 @@ pub use ssh_signing::{
     SIGN_REQUEST_MAGIC, SIGN_RESPONSE_MAGIC, SignedSignature, SigningBinding, SigningPolicy,
     SigningRequest, SshSigningError, SshSigningProxy, armor_sshsig, base64_decode, base64_encode,
     decode_signature_response, decode_sshsig_armor, encode_signing_request,
-    parse_commit_for_signing, verify_ssh_git_signature, verify_ssh_git_signature_with_key_set,
+    parse_commit_for_signing, sshsig_embedded_public_key_blob, verify_ssh_git_signature,
+    verify_ssh_git_signature_with_key_set,
 };
 pub use tls::TlsClient;
 #[cfg(unix)]
