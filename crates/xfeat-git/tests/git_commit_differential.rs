@@ -22,6 +22,7 @@ use xfeat_secrets::{
     encode_signing_request, parse_commit_for_signing, parse_git_commit,
     verify_git_commit_signature,
 };
+use xfeat_test_support::git_fixture::{BranchResolver, FixtureRepositoryMetadata};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -36,7 +37,6 @@ const KEY_ID_TWO: &str = "0190a000-0000-7000-8000-000000000007";
 const KEY_ID_THREE: &str = "0190a000-0000-7000-8000-000000000008";
 const KEY_ID_FOUR: &str = "0190a000-0000-7000-8000-000000000009";
 const KEY_ID_FIVE: &str = "0190a000-0000-7000-8000-00000000000a";
-const EXPECTED_REFNAME: &str = "refs/heads/agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
 const VERIFICATION_TIME_TEXT: &str = "2026-01-01T00:00:00Z";
 const TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const PARENT_OID_ONE: &str = "1111111111111111111111111111111111111111";
@@ -115,17 +115,37 @@ impl GitAuditHook for RecordingHook {
     }
 }
 
+fn fixture_metadata() -> FixtureRepositoryMetadata {
+    FixtureRepositoryMetadata {
+        task_id: TASK_ID.to_string(),
+        run_id: RUN_ID.to_string(),
+        attempt: 0,
+        repository_id: REPOSITORY_ID.to_string(),
+        slug: "repository".to_string(),
+        branch_repository_token: "repository".to_string(),
+        base_oid: PARENT_OID_ONE.to_string(),
+        upstream_url: "/tmp/xf194-differential.git".to_string(),
+    }
+}
+
+fn expected_refname() -> Result<String, TestError> {
+    Ok(BranchResolver::new()
+        .resolve(&fixture_metadata())?
+        .expected_refname)
+}
+
 fn binding(
     change_set_state: ChangeSetState,
     expected_parents: Vec<String>,
 ) -> Result<SigningBinding, TestError> {
     let trusted = identity("XFeat Bot", "bot@xfeat.invalid")?;
+    let expected_refname = expected_refname()?;
     let policy = SigningPolicy {
         organization_id: ORGANIZATION_ID.to_string(),
         repository_id: REPOSITORY_ID.to_string(),
         run_id: RUN_ID.to_string(),
         attempt: 0,
-        expected_refname: EXPECTED_REFNAME.to_string(),
+        expected_refname: expected_refname.clone(),
         expected_parents,
         trusted_author_identity: trusted.clone(),
         trusted_committer_identity: trusted,
@@ -134,7 +154,7 @@ fn binding(
     };
     Ok(SigningBinding {
         run_id: RUN_ID.to_string(),
-        expected_refname: EXPECTED_REFNAME.to_string(),
+        expected_refname,
         fencing_token: 7,
         peer_identity: PeerIdentity::VsockGuestCid(42),
         policy,
@@ -160,11 +180,11 @@ fn peer() -> TransportPeer {
     }
 }
 
-fn request(raw: &[u8]) -> SigningRequest {
-    SigningRequest {
-        target_reference: EXPECTED_REFNAME.to_string(),
+fn request(raw: &[u8]) -> Result<SigningRequest, TestError> {
+    Ok(SigningRequest {
+        target_reference: expected_refname()?,
         raw_commit: raw.to_vec(),
-    }
+    })
 }
 
 fn allowed_set(
@@ -216,12 +236,18 @@ fn gateway_config(
     time: DateTime<Utc>,
 ) -> Result<GatewayConfig, TestError> {
     let trusted = identity("XFeat Bot", "bot@xfeat.invalid")?;
+    let metadata = fixture_metadata();
+    let resolved = BranchResolver::new().resolve(&metadata)?;
     Ok(GatewayConfig {
         organization_id: ORGANIZATION_ID.to_string(),
         repository_id: REPOSITORY_ID.to_string(),
-        run_id: RUN_ID.to_string(),
-        attempt: 0,
-        expected_refname: EXPECTED_REFNAME.to_string(),
+        task_id: metadata.task_id,
+        run_id: metadata.run_id,
+        slug: metadata.slug,
+        branch_repository_token: metadata.branch_repository_token,
+        attempt: metadata.attempt,
+        expected_branch_name: resolved.expected_branch_name,
+        expected_refname: resolved.expected_refname,
         base_oid: PARENT_OID_ONE.to_string(),
         expected_upstream_oid: ZERO_OID.to_string(),
         upstream_path: "/tmp/xf194-differential.git".to_string(),
@@ -316,7 +342,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
     let sign_hook = Arc::new(RecordingHook::default());
     let proxy = signing_proxy(sign_hook.clone(), ChangeSetState::Open, Vec::new())?;
     let gateway_hook = RecordingHook::default();
-    let signed = proxy.sign_commit(&peer(), &request(unsigned.as_bytes()))?;
+    let signed = proxy.sign_commit(&peer(), &request(unsigned.as_bytes())?)?;
     assert!(!signed.binary.is_empty());
     let signed_text = embed_signature(&unsigned, &signed.armor);
     validate_commit_object(&policy_on, OID, signed_text.as_bytes(), &gateway_hook)?;
@@ -358,7 +384,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
         let refusal_hook = Arc::new(RecordingHook::default());
         let refusal_proxy = signing_proxy(refusal_hook.clone(), ChangeSetState::Open, Vec::new())?;
         assert_eq!(
-            refusal_proxy.sign_commit(&peer(), &request(raw.as_bytes())),
+            refusal_proxy.sign_commit(&peer(), &request(raw.as_bytes())?),
             Err(SshSigningError::ExistingSignature),
             "{extra}"
         );
@@ -390,7 +416,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
         Vec::new(),
     )?;
     assert_eq!(
-        folded_proxy.sign_commit(&peer(), &request(folded_valid.as_bytes())),
+        folded_proxy.sign_commit(&peer(), &request(folded_valid.as_bytes())?),
         Err(SshSigningError::ExistingSignature)
     );
     validate_commit_object(&policy_on, OID, folded_valid.as_bytes(), &gateway_hook)?;
@@ -400,7 +426,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
     let with_unknown = format!(
         "tree {TREE_OID}\nx-custom value\n continuation\nencoding UTF-8\nauthor {TRUSTED_LINE}\ncommitter {TRUSTED_LINE}\n\nunknown body\n"
     );
-    let unknown_signed = proxy.sign_commit(&peer(), &request(with_unknown.as_bytes()))?;
+    let unknown_signed = proxy.sign_commit(&peer(), &request(with_unknown.as_bytes())?)?;
     let unknown_signed_text = embed_signature(&with_unknown, &unknown_signed.armor);
     validate_commit_object(
         &policy_on,
@@ -455,7 +481,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
         assert!(parse.is_err(), "{:?}", String::from_utf8_lossy(&raw));
         let hook = Arc::new(RecordingHook::default());
         let row_proxy = signing_proxy(hook.clone(), ChangeSetState::Open, Vec::new())?;
-        assert!(row_proxy.sign_commit(&peer(), &request(&raw)).is_err());
+        assert!(row_proxy.sign_commit(&peer(), &request(&raw)?).is_err());
         let events = hook.events()?;
         assert!(
             events
@@ -477,7 +503,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
     let forged_hook = Arc::new(RecordingHook::default());
     let forged_proxy = signing_proxy(forged_hook.clone(), ChangeSetState::Open, Vec::new())?;
     assert_eq!(
-        forged_proxy.sign_commit(&peer(), &request(forged_author.as_bytes())),
+        forged_proxy.sign_commit(&peer(), &request(forged_author.as_bytes())?),
         Err(SshSigningError::IdentityMismatch("author"))
     );
     let forged_events = forged_hook.events()?;
@@ -520,7 +546,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
         vec![PARENT_OID_ONE.to_string()],
     )?;
     assert_eq!(
-        parent_proxy.sign_commit(&peer(), &request(unsigned.as_bytes())),
+        parent_proxy.sign_commit(&peer(), &request(unsigned.as_bytes())?),
         Err(SshSigningError::ParentMismatch)
     );
     let zero_parent_policy = SigningPolicy {
@@ -554,7 +580,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
         fencing_token: "6".to_string(),
     };
     assert_eq!(
-        proxy.sign_commit(&stale_peer, &request(unsigned.as_bytes())),
+        proxy.sign_commit(&stale_peer, &request(unsigned.as_bytes())?),
         Err(SshSigningError::BindingMismatch("fencing token"))
     );
     let closed_proxy = signing_proxy(
@@ -563,7 +589,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
         Vec::new(),
     )?;
     assert_eq!(
-        closed_proxy.sign_commit(&peer(), &request(unsigned.as_bytes())),
+        closed_proxy.sign_commit(&peer(), &request(unsigned.as_bytes())?),
         Err(SshSigningError::ChangeSetNotOpen)
     );
     assert_eq!(
@@ -579,7 +605,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
     assert_eq!(
         validate_push_update(temp.path(), &policy_on, &wrong_ref_update, &[]),
         Err(GitError::RefMappingMismatch {
-            expected: EXPECTED_REFNAME.to_string(),
+            expected: expected_refname()?,
             actual: "refs/heads/main".to_string(),
         })
     );
@@ -616,7 +642,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
     let orphan_update = RefUpdate {
         old_oid: ZERO_OID.to_string(),
         new_oid: orphan_oid,
-        refname: EXPECTED_REFNAME.to_string(),
+        refname: expected_refname()?,
     };
     assert!(matches!(
         validate_push_update(&repository, &parent_gateway, &orphan_update, &[]),
@@ -674,7 +700,7 @@ fn differential_matrix_signs_and_gateway_validates_identical_raw_commits() -> Te
         Err(GitCommitSignatureError::MissingSignature)
     );
     let _ = SIGN_RESPONSE_MAGIC;
-    let _ = encode_signing_request(&request(unsigned.as_bytes()));
+    let _ = encode_signing_request(&request(unsigned.as_bytes())?);
     Ok(())
 }
 
@@ -684,13 +710,13 @@ fn deterministic_fuzz_corpus_matches_signing_and_gateway_parser_decision() -> Te
     let (set, rejected) = allowed_set(time)?;
     let policy_on = gateway_config(true, set.clone(), rejected.clone(), time)?;
     let policy_off = gateway_config(false, set.clone(), rejected, time)?;
-    assert!(EXPECTED_REFNAME.contains(TASK_ID));
+    assert!(expected_refname()?.contains(TASK_ID));
     let hook = Arc::new(RecordingHook::default());
     let proxy = signing_proxy(hook, ChangeSetState::Open, Vec::new())?;
     let trusted = "XFeat Bot <bot@xfeat.invalid>";
     let base = trusted_commit(None, "base body\n");
     let signed_base = {
-        let signed = proxy.sign_commit(&peer(), &request(base.as_bytes()))?;
+        let signed = proxy.sign_commit(&peer(), &request(base.as_bytes())?)?;
         embed_signature(&base, &signed.armor)
     };
     let mut corpus: Vec<(String, Vec<u8>)> = vec![
@@ -790,7 +816,7 @@ fn deterministic_fuzz_corpus_matches_signing_and_gateway_parser_decision() -> Te
                     let hook = Arc::new(RecordingHook::default());
                     let refusal_proxy = signing_proxy(hook, ChangeSetState::Open, Vec::new())?;
                     assert_eq!(
-                        refusal_proxy.sign_commit(&peer(), &request(&raw)),
+                        refusal_proxy.sign_commit(&peer(), &request(&raw)?),
                         Err(SshSigningError::ExistingSignature),
                         "{label}"
                     );
@@ -809,7 +835,7 @@ fn deterministic_fuzz_corpus_matches_signing_and_gateway_parser_decision() -> Te
                         ChangeSetState::Open,
                         commit.parents.clone(),
                     )?;
-                    let signed = row_proxy.sign_commit(&peer(), &request(&raw))?;
+                    let signed = row_proxy.sign_commit(&peer(), &request(&raw)?)?;
                     let unsigned_text = String::from_utf8(raw.clone())?;
                     let signed_text = embed_signature(&unsigned_text, &signed.armor);
                     validate_commit_object(
@@ -872,7 +898,8 @@ fn differential_cross_path_canary_redaction_holds() -> TestResult {
     let gateway_error = parse_gateway_commit(&raw)
         .err()
         .ok_or_else(|| test_error("canary commit unexpectedly parsed by gateway"))?;
-    let request_debug = format!("{:?}", request(&raw));
+    let request_item = request(&raw)?;
+    let request_debug = format!("{request_item:?}");
     let config = gateway_config(
         true,
         allowed_set(verification_time()?)?.0,
@@ -883,7 +910,7 @@ fn differential_cross_path_canary_redaction_holds() -> TestResult {
     let hook = Arc::new(RecordingHook::default());
     let proxy = signing_proxy(hook.clone(), ChangeSetState::Open, Vec::new())?;
     let refusal = proxy
-        .sign_commit(&peer(), &request(&raw))
+        .sign_commit(&peer(), &request(&raw)?)
         .err()
         .ok_or_else(|| test_error("canary commit was signed"))?;
     let events = hook.events()?;

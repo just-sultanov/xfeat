@@ -24,14 +24,18 @@ use xfeat_secrets::{
     ChangeSetState, CommitIdentity, CommitSignatureHeader, GitAuditAction, GitAuditDecision,
     GitAuditError, GitAuditEvent, GitAuditHook, GitAuditKeyStatus, GitAuditMetadata,
     GitAuditReasonCode, GitAuditResourceType, GitCommitError, GitCommitSignatureError,
-    MAX_REFNAME_BYTES, PeerIdentity, SshBotKeyAlgorithm, SshBotKeyHashAlgorithm, SshBotKeyRecord,
-    SshBotKeyStatus, SshBotKeyVerificationError, SshBotKeyVerificationSet, TransportPeer,
-    base64_decode, base64_encode, decode_sshsig_armor, parse_git_commit,
-    sshsig_embedded_public_key_blob, verify_git_commit_signature,
+    PeerIdentity, SshBotKeyAlgorithm, SshBotKeyHashAlgorithm, SshBotKeyRecord, SshBotKeyStatus,
+    SshBotKeyVerificationError, SshBotKeyVerificationSet, TransportPeer, base64_decode,
+    base64_encode, decode_sshsig_armor, parse_git_commit, sshsig_embedded_public_key_blob,
+    verify_git_commit_signature,
 };
 
 use crate::GitError;
-use crate::branch::{is_forbidden_namespace, is_strict_refname};
+use crate::branch::{
+    BranchMetadataRejection, RepositoryBranchMetadata, is_canonical_uuid_v7,
+    is_forbidden_namespace, is_git_oid, is_strict_refname, is_valid_branch_repository_token_syntax,
+    is_valid_repository_slug, resolve_repository_branch,
+};
 use crate::pkt_line::{AdmittedReceivePack, CapabilitySet, PktLineLimits, ProtocolRejection};
 
 /// The all-zero Git object ID used for branch creation and deletion.
@@ -47,10 +51,15 @@ const PUSH_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct GatewayConfig {
     pub organization_id: String,
     pub repository_id: String,
+    pub task_id: String,
     pub run_id: String,
+    pub slug: String,
+    pub branch_repository_token: String,
     /// Zero-based `run_queue.attempt` (`0` on first attempt).
     pub attempt: u32,
-    /// Full expected refname (`refs/heads/agent/...`).
+    /// Short expected branch name (`agent/...`), derived from metadata.
+    pub expected_branch_name: String,
+    /// Full expected refname (`refs/heads/agent/...`), derived from metadata.
     pub expected_refname: String,
     /// Base commit of the task branch used for ancestry and pushed-commit validation.
     pub base_oid: String,
@@ -77,8 +86,13 @@ impl fmt::Debug for GatewayConfig {
             .debug_struct("GatewayConfig")
             .field("organization_id_present", &true)
             .field("repository_id_present", &true)
+            .field("task_id_present", &true)
             .field("run_id_present", &true)
+            .field("slug_present", &true)
+            .field("branch_repository_token_present", &true)
             .field("attempt_present", &true)
+            .field("expected_branch_name_present", &true)
+            .field("expected_refname_present", &true)
             .field(
                 "verification_key_count",
                 &self.verification_keys.keys().count(),
@@ -93,9 +107,11 @@ enum ConfigKey {
     Version,
     OrganizationId,
     RepositoryId,
+    TaskId,
     RunId,
+    Slug,
+    BranchRepositoryToken,
     Attempt,
-    ExpectedRefname,
     BaseOid,
     ExpectedUpstreamOid,
     UpstreamPath,
@@ -116,9 +132,11 @@ impl ConfigKey {
             "version" => Some(Self::Version),
             "organization_id" => Some(Self::OrganizationId),
             "repository_id" => Some(Self::RepositoryId),
+            "task_id" => Some(Self::TaskId),
             "run_id" => Some(Self::RunId),
+            "slug" => Some(Self::Slug),
+            "branch_repository_token" => Some(Self::BranchRepositoryToken),
             "attempt" => Some(Self::Attempt),
-            "expected_refname" => Some(Self::ExpectedRefname),
             "base_oid" => Some(Self::BaseOid),
             "expected_upstream_oid" => Some(Self::ExpectedUpstreamOid),
             "upstream_path" => Some(Self::UpstreamPath),
@@ -140,9 +158,11 @@ impl ConfigKey {
             Self::Version => "version",
             Self::OrganizationId => "organization_id",
             Self::RepositoryId => "repository_id",
+            Self::TaskId => "task_id",
             Self::RunId => "run_id",
+            Self::Slug => "slug",
+            Self::BranchRepositoryToken => "branch_repository_token",
             Self::Attempt => "attempt",
-            Self::ExpectedRefname => "expected_refname",
             Self::BaseOid => "base_oid",
             Self::ExpectedUpstreamOid => "expected_upstream_oid",
             Self::UpstreamPath => "upstream_path",
@@ -172,9 +192,11 @@ struct ConfigFields {
     version: Option<String>,
     organization_id: Option<String>,
     repository_id: Option<String>,
+    task_id: Option<String>,
     run_id: Option<String>,
+    slug: Option<String>,
+    branch_repository_token: Option<String>,
     attempt: Option<u32>,
-    expected_refname: Option<String>,
     base_oid: Option<String>,
     expected_upstream_oid: Option<String>,
     upstream_path: Option<String>,
@@ -209,22 +231,34 @@ impl ConfigFields {
                 }
                 self.repository_id = Some(value.to_string());
             }
+            ConfigKey::TaskId => {
+                if !is_canonical_uuid_v7(value) {
+                    return Err(invalid_config("invalid task_id"));
+                }
+                self.task_id = Some(value.to_string());
+            }
             ConfigKey::RunId => {
                 if !is_canonical_uuid_v7(value) {
                     return Err(invalid_config("invalid run_id"));
                 }
                 self.run_id = Some(value.to_string());
             }
+            ConfigKey::Slug => {
+                if !is_valid_repository_slug(value) {
+                    return Err(invalid_config("invalid slug"));
+                }
+                self.slug = Some(value.to_string());
+            }
+            ConfigKey::BranchRepositoryToken => {
+                if !is_valid_branch_repository_token_syntax(value) {
+                    return Err(invalid_config("invalid branch_repository_token"));
+                }
+                self.branch_repository_token = Some(value.to_string());
+            }
             ConfigKey::Attempt => {
                 self.attempt = Some(
                     parse_canonical_u32(value).ok_or_else(|| invalid_config("invalid attempt"))?,
                 );
-            }
-            ConfigKey::ExpectedRefname => {
-                if !is_canonical_expected_refname_shape(value) {
-                    return Err(invalid_config("invalid expected_refname"));
-                }
-                self.expected_refname = Some(value.to_string());
             }
             ConfigKey::BaseOid => {
                 if !is_git_oid(value) {
@@ -399,17 +433,25 @@ impl GatewayConfig {
         if self.fencing_token < 0 {
             return Err(invalid_config("invalid fencing token"));
         }
-        if !is_canonical_expected_refname_for(&self.run_id, self.attempt, &self.expected_refname) {
+        let metadata = RepositoryBranchMetadata {
+            task_id: self.task_id.clone(),
+            run_id: self.run_id.clone(),
+            attempt: self.attempt,
+            repository_id: self.repository_id.clone(),
+            slug: self.slug.clone(),
+            branch_repository_token: self.branch_repository_token.clone(),
+            base_oid: self.base_oid.clone(),
+            upstream_url: self.upstream_path.clone(),
+        };
+        let resolved = resolve_repository_branch(&metadata)
+            .map_err(|rejection| map_branch_metadata_rejection(rejection, &self.upstream_path))?;
+        if resolved.expected_branch_name != self.expected_branch_name
+            || resolved.expected_refname != self.expected_refname
+        {
             return Err(invalid_config("invalid expected_refname"));
-        }
-        if !is_git_oid(&self.base_oid) {
-            return Err(invalid_config("invalid base OID"));
         }
         if !is_git_oid(&self.expected_upstream_oid) {
             return Err(invalid_config("invalid expected upstream OID"));
-        }
-        if self.upstream_path.is_empty() {
-            return Err(invalid_config("empty upstream path"));
         }
         if !validate_gateway_identity(&self.trusted_author_identity) {
             return Err(invalid_config("invalid trusted author identity"));
@@ -467,9 +509,14 @@ impl GatewayConfig {
             (ConfigKey::Version, "1".to_string()),
             (ConfigKey::OrganizationId, self.organization_id.clone()),
             (ConfigKey::RepositoryId, self.repository_id.clone()),
+            (ConfigKey::TaskId, self.task_id.clone()),
             (ConfigKey::RunId, self.run_id.clone()),
+            (ConfigKey::Slug, self.slug.clone()),
+            (
+                ConfigKey::BranchRepositoryToken,
+                self.branch_repository_token.clone(),
+            ),
             (ConfigKey::Attempt, self.attempt.to_string()),
-            (ConfigKey::ExpectedRefname, self.expected_refname.clone()),
             (ConfigKey::BaseOid, self.base_oid.clone()),
             (
                 ConfigKey::ExpectedUpstreamOid,
@@ -555,9 +602,12 @@ impl GatewayConfig {
         }
         let organization_id = required(fields.organization_id, "organization_id")?;
         let repository_id = required(fields.repository_id, "repository_id")?;
+        let task_id = required(fields.task_id, "task_id")?;
         let run_id = required(fields.run_id, "run_id")?;
+        let slug = required(fields.slug, "slug")?;
+        let branch_repository_token =
+            required(fields.branch_repository_token, "branch_repository_token")?;
         let attempt = required(fields.attempt, "attempt")?;
-        let expected_refname = required(fields.expected_refname, "expected_refname")?;
         let base_oid = required(fields.base_oid, "base_oid")?;
         let expected_upstream_oid =
             required(fields.expected_upstream_oid, "expected_upstream_oid")?;
@@ -577,6 +627,18 @@ impl GatewayConfig {
         let verification_time = required(fields.verification_time, "verification_time")?;
         let organization_uuid = parse_canonical_uuid_v7(&organization_id)
             .ok_or_else(|| invalid_config("invalid organization_id"))?;
+        let metadata = RepositoryBranchMetadata {
+            task_id: task_id.clone(),
+            run_id: run_id.clone(),
+            attempt,
+            repository_id: repository_id.clone(),
+            slug: slug.clone(),
+            branch_repository_token: branch_repository_token.clone(),
+            base_oid: base_oid.clone(),
+            upstream_url: upstream_path.clone(),
+        };
+        let resolved = resolve_repository_branch(&metadata)
+            .map_err(|rejection| map_branch_metadata_rejection(rejection, &upstream_path))?;
         let mut key_ids = BTreeSet::new();
         let mut public_keys = BTreeSet::new();
         let mut allowed_records = Vec::new();
@@ -621,10 +683,14 @@ impl GatewayConfig {
         let config = Self {
             organization_id,
             repository_id,
+            task_id,
             run_id,
+            slug,
+            branch_repository_token,
             attempt,
-            expected_refname,
-            base_oid,
+            expected_branch_name: resolved.expected_branch_name,
+            expected_refname: resolved.expected_refname,
+            base_oid: resolved.base_oid,
             expected_upstream_oid,
             upstream_path,
             require_signed_commits,
@@ -701,7 +767,26 @@ fn parse_canonical_u32(value: &str) -> Option<u32> {
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
+    if value.len() > 1 && value.starts_with('0') {
+        return None;
+    }
     value.parse::<u32>().ok()
+}
+
+fn map_branch_metadata_rejection(
+    rejection: BranchMetadataRejection,
+    upstream_path: &str,
+) -> GitError {
+    match rejection {
+        BranchMetadataRejection::InvalidUpstreamUrl => {
+            if upstream_path.is_empty() {
+                invalid_config("empty upstream path")
+            } else {
+                invalid_config("invalid upstream URL")
+            }
+        }
+        other => invalid_config(other.reason()),
+    }
 }
 
 fn parse_canonical_nonnegative_i64(value: &str) -> Option<i64> {
@@ -878,84 +963,6 @@ fn parse_canonical_uuid_v7(value: &str) -> Option<Uuid> {
         return None;
     }
     Uuid::parse_str(value).ok()
-}
-
-fn is_canonical_uuid_v7(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 36 {
-        return false;
-    }
-    for (index, byte) in bytes.iter().enumerate() {
-        match index {
-            8 | 13 | 18 | 23 => {
-                if *byte != b'-' {
-                    return false;
-                }
-            }
-            _ => {
-                if !matches!(*byte, b'0'..=b'9' | b'a'..=b'f') {
-                    return false;
-                }
-            }
-        }
-    }
-    if bytes[14] != b'7' || !matches!(bytes[19], b'8' | b'9' | b'a' | b'b') {
-        return false;
-    }
-    Uuid::parse_str(value)
-        .is_ok_and(|uuid| uuid.to_string() == value && uuid.get_version_num() == 7)
-}
-
-fn is_canonical_attempt(value: &str) -> bool {
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    if value.len() > 1 && value.starts_with('0') {
-        return false;
-    }
-    value.parse::<u32>().is_ok()
-}
-
-fn is_valid_refname_component(component: &str) -> bool {
-    !component.is_empty()
-        && !component.starts_with('.')
-        && !component.ends_with('.')
-        && !component.ends_with(".lock")
-        && !component.contains("..")
-        && !component.contains("@{")
-        && component
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-fn is_canonical_expected_refname_shape(value: &str) -> bool {
-    if value.len() > MAX_REFNAME_BYTES || !value.is_ascii() {
-        return false;
-    }
-    let components: Vec<&str> = value.split('/').collect();
-    if components.len() != 7
-        || components[0] != "refs"
-        || components[1] != "heads"
-        || components[2] != "agent"
-    {
-        return false;
-    }
-    if !is_canonical_uuid_v7(components[3]) || !is_canonical_uuid_v7(components[4]) {
-        return false;
-    }
-    is_canonical_attempt(components[5]) && is_valid_refname_component(components[6])
-}
-
-fn is_canonical_expected_refname_for(run_id: &str, attempt: u32, value: &str) -> bool {
-    if !is_canonical_expected_refname_shape(value) {
-        return false;
-    }
-    let components: Vec<&str> = value.split('/').collect();
-    components.get(4) == Some(&run_id)
-        && components
-            .get(5)
-            .and_then(|component| component.parse::<u32>().ok())
-            == Some(attempt)
 }
 
 /// Parses one `pre-receive` line: `old-oid new-oid refname`.
@@ -1623,19 +1630,8 @@ fn run_git_ok(repository: &Path, args: &[&str]) -> Result<bool, GitError> {
     Ok(output.status.success())
 }
 
-fn is_git_oid(value: &str) -> bool {
-    (value.len() == 40 || value == ZERO_OID)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
 fn is_non_zero_commit_oid(value: &str) -> bool {
-    value.len() == 40
-        && value != ZERO_OID
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    value != ZERO_OID && is_git_oid(value)
 }
 
 /// Hook entry point helper reading config from an explicit path or the current repository default.
@@ -1652,11 +1648,14 @@ pub fn resolve_config_path(args: &[String]) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        GATEWAY_CONFIG_FILE, GatewayConfig, RefUpdate, ZERO_OID, is_git_oid, parse_gateway_commit,
+        GATEWAY_CONFIG_FILE, GatewayConfig, RefUpdate, ZERO_OID, parse_gateway_commit,
         parse_push_options, parse_ref_update_line, read_update_lines, run_pre_receive_hook,
         run_pre_receive_hook_for_peer, update_base, validate_commit_object, validate_push_update,
     };
     use crate::GitError;
+    use crate::branch::{
+        RepositoryBranchMetadata, ResolvedExpectedBranch, is_git_oid, resolve_repository_branch,
+    };
     use crate::pkt_line::{CapabilitySet, PktLineLimits, ProtocolViolationKind};
     use chrono::{DateTime, Duration, SecondsFormat, Utc};
     use std::cell::RefCell;
@@ -1672,6 +1671,7 @@ mod tests {
         SshBotKeySigningKey, SshBotKeyStatus, SshBotKeyVerificationSet, TransportPeer,
         base64_encode, parse_git_commit,
     };
+    use xfeat_test_support::git_fixture::GitFixtureError;
 
     type TestError = Box<dyn std::error::Error + Send + Sync>;
     type TestResult = Result<(), TestError>;
@@ -1686,7 +1686,6 @@ mod tests {
     const KEY_ID_THREE: &str = "0190a000-0000-7000-8000-000000000008";
     const KEY_ID_FOUR: &str = "0190a000-0000-7000-8000-000000000009";
     const KEY_ID_FIVE: &str = "0190a000-0000-7000-8000-00000000000a";
-    const EXPECTED_REFNAME: &str = "refs/heads/agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
     const VERIFICATION_TIME_TEXT: &str = "2026-01-01T00:00:00Z";
     const TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
     const PARENT_OID_ONE: &str = "1111111111111111111111111111111111111111";
@@ -1696,6 +1695,33 @@ mod tests {
 
     fn test_error(message: impl Into<String>) -> TestError {
         Box::new(std::io::Error::other(message.into()))
+    }
+
+    fn fixture_metadata() -> RepositoryBranchMetadata {
+        RepositoryBranchMetadata {
+            task_id: TASK_ID.to_string(),
+            run_id: RUN_ID.to_string(),
+            attempt: 0,
+            repository_id: REPOSITORY_ID.to_string(),
+            slug: "repository".to_string(),
+            branch_repository_token: "repository".to_string(),
+            base_oid: PARENT_OID_ONE.to_string(),
+            upstream_url: "/tmp/upstream.git".to_string(),
+        }
+    }
+
+    fn resolved_fixture() -> Result<ResolvedExpectedBranch, TestError> {
+        let metadata = fixture_metadata();
+        let resolved = resolve_repository_branch(&metadata)?;
+        Ok(resolved)
+    }
+
+    fn expected_refname() -> Result<String, TestError> {
+        Ok(resolved_fixture()?.expected_refname)
+    }
+
+    fn expected_branch_name() -> Result<String, TestError> {
+        Ok(resolved_fixture()?.expected_branch_name)
     }
 
     fn verification_time() -> Result<DateTime<Utc>, TestError> {
@@ -1758,12 +1784,18 @@ mod tests {
             None,
             time,
         )?;
+        let metadata = fixture_metadata();
+        let resolved = resolve_repository_branch(&metadata)?;
         Ok(GatewayConfig {
             organization_id: ORGANIZATION_ID.to_string(),
             repository_id: REPOSITORY_ID.to_string(),
-            run_id: RUN_ID.to_string(),
-            attempt: 0,
-            expected_refname: EXPECTED_REFNAME.to_string(),
+            task_id: metadata.task_id,
+            run_id: metadata.run_id,
+            slug: metadata.slug,
+            branch_repository_token: metadata.branch_repository_token,
+            attempt: metadata.attempt,
+            expected_branch_name: resolved.expected_branch_name,
+            expected_refname: resolved.expected_refname,
             base_oid: PARENT_OID_ONE.to_string(),
             expected_upstream_oid: ZERO_OID.to_string(),
             upstream_path: "/tmp/upstream.git".to_string(),
@@ -1793,12 +1825,18 @@ mod tests {
             None,
             time,
         )?;
+        let metadata = fixture_metadata();
+        let resolved = resolve_repository_branch(&metadata)?;
         Ok(GatewayConfig {
             organization_id: ORGANIZATION_ID.to_string(),
             repository_id: REPOSITORY_ID.to_string(),
-            run_id: RUN_ID.to_string(),
-            attempt: 0,
-            expected_refname: EXPECTED_REFNAME.to_string(),
+            task_id: metadata.task_id,
+            run_id: metadata.run_id,
+            slug: metadata.slug,
+            branch_repository_token: metadata.branch_repository_token,
+            attempt: metadata.attempt,
+            expected_branch_name: resolved.expected_branch_name,
+            expected_refname: resolved.expected_refname,
             base_oid: PARENT_OID_ONE.to_string(),
             expected_upstream_oid: ZERO_OID.to_string(),
             upstream_path: "/tmp/upstream.git".to_string(),
@@ -1824,9 +1862,11 @@ mod tests {
             "version=1\n\
              organization_id={ORGANIZATION_ID}\n\
              repository_id={REPOSITORY_ID}\n\
+             task_id={TASK_ID}\n\
              run_id={RUN_ID}\n\
+             slug=repository\n\
+             branch_repository_token=repository\n\
              attempt=0\n\
-             expected_refname={EXPECTED_REFNAME}\n\
              base_oid={PARENT_OID_ONE}\n\
              expected_upstream_oid={ZERO_OID}\n\
              upstream_path=/tmp/upstream.git\n\
@@ -1994,12 +2034,18 @@ mod tests {
         }
         rejected.sort_by_key(|record| record.key_id.to_string());
         let trusted = identity("XFeat Bot", "bot@xfeat.invalid")?;
+        let metadata = fixture_metadata();
+        let resolved = resolve_repository_branch(&metadata)?;
         Ok(GatewayConfig {
             organization_id: organization_id.to_string(),
             repository_id: REPOSITORY_ID.to_string(),
-            run_id: RUN_ID.to_string(),
-            attempt: 0,
-            expected_refname: EXPECTED_REFNAME.to_string(),
+            task_id: metadata.task_id,
+            run_id: metadata.run_id,
+            slug: metadata.slug,
+            branch_repository_token: metadata.branch_repository_token,
+            attempt: metadata.attempt,
+            expected_branch_name: resolved.expected_branch_name,
+            expected_refname: resolved.expected_refname,
             base_oid: PARENT_OID_ONE.to_string(),
             expected_upstream_oid: ZERO_OID.to_string(),
             upstream_path: "/tmp/upstream.git".to_string(),
@@ -2039,7 +2085,7 @@ mod tests {
         assert_eq!(event.metadata.change_set_id.as_deref(), Some(CHANGE_SET_ID));
         assert_eq!(
             event.metadata.expected_refname.as_deref(),
-            Some(EXPECTED_REFNAME)
+            Some(expected_refname()?.as_str())
         );
         assert_eq!(event.metadata.commit_oid.as_deref(), Some(oid));
         assert_eq!(event.metadata.reason_code, Some(reason));
@@ -2104,16 +2150,17 @@ mod tests {
 
     #[test]
     fn ref_update_parser_and_protected_ref_rules() -> TestResult {
+        let expected_refname = expected_refname()?;
         let line =
-            format!("{ZERO_OID} 1111111111111111111111111111111111111111 {EXPECTED_REFNAME}");
+            format!("{ZERO_OID} 1111111111111111111111111111111111111111 {expected_refname}");
         let update = parse_ref_update_line(&line)?;
-        assert_eq!(update.refname, EXPECTED_REFNAME);
+        assert_eq!(update.refname, expected_refname);
         assert!(matches!(
             parse_ref_update_line("bad line"),
             Err(GitError::InvalidRefname(_))
         ));
         let extra = format!(
-            "{ZERO_OID} 1111111111111111111111111111111111111111 {EXPECTED_REFNAME} CANARY_TAIL"
+            "{ZERO_OID} 1111111111111111111111111111111111111111 {expected_refname} CANARY_TAIL"
         );
         assert_eq!(
             parse_ref_update_line(&extra),
@@ -2121,7 +2168,7 @@ mod tests {
                 "malformed receive-pack line".to_string()
             ))
         );
-        let bad_oid = format!("{ZERO_OID} not-an-oid {EXPECTED_REFNAME}");
+        let bad_oid = format!("{ZERO_OID} not-an-oid {expected_refname}");
         assert_eq!(
             parse_ref_update_line(&bad_oid),
             Err(GitError::InvalidRefname(
@@ -2179,7 +2226,7 @@ mod tests {
         let mut config = config()?;
         config.change_set_state = ChangeSetState::Closed;
         let temp = tempfile::tempdir()?;
-        let line = format!("{ZERO_OID} {PARENT_OID_TWO} {EXPECTED_REFNAME}");
+        let line = format!("{ZERO_OID} {PARENT_OID_TWO} {}", config.expected_refname);
         assert!(matches!(
             run_pre_receive_hook(
                 temp.path(),
@@ -2343,8 +2390,23 @@ mod tests {
             ("repository_id=repository-xf7", "invalid repository_id"),
             ("run_id=run-xf7", "invalid run_id"),
             ("change_set_id=change_set-xf7", "invalid change_set_id"),
+            ("task_id=task-1", "invalid task_id"),
+            ("slug=..", "invalid slug"),
+            (
+                "branch_repository_token=bad/token",
+                "invalid branch_repository_token",
+            ),
+            (
+                "branch_repository_token=bad..token",
+                "invalid branch_repository_token",
+            ),
+            (
+                "branch_repository_token=bad.lock",
+                "invalid branch_repository_token",
+            ),
+            ("attempt=01", "invalid attempt"),
+            ("attempt=00", "invalid attempt"),
             ("upstream_path=", "empty upstream path"),
-            ("expected_refname=refs/tags/v1", "invalid expected_refname"),
         ] {
             let text = format!("{line}\n{valid}");
             assert_eq!(
@@ -2457,6 +2519,10 @@ mod tests {
                 "missing '=' in config line".to_string()
             ))
         );
+        assert_eq!(
+            GatewayConfig::from_text(&format!("{valid}\r\n")),
+            Err(GitError::InvalidConfig("invalid config value".to_string()))
+        );
         let invalid_lines = [
             (
                 "require_signed_commits=maybe",
@@ -2474,9 +2540,39 @@ mod tests {
             ("author=NoPipe", "unknown config key"),
             ("committer=NoPipe", "unknown config key"),
             ("bot_public_key_blob=notbase64!!!", "unknown config key"),
+            ("expected_refname=refs/tags/v1", "unknown config key"),
+            (
+                "expected_refname=refs/heads/agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "unknown config key",
+            ),
+            (
+                "expected_branch_name=agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository",
+                "unknown config key",
+            ),
+            ("task_id=task-1", "invalid task_id"),
+            ("slug=..", "invalid slug"),
+            (
+                "branch_repository_token=bad/token",
+                "invalid branch_repository_token",
+            ),
+            (
+                "branch_repository_token=..",
+                "invalid branch_repository_token",
+            ),
+            (
+                "branch_repository_token=bad.lock",
+                "invalid branch_repository_token",
+            ),
             ("attempt=abc", "invalid attempt"),
             ("attempt=+1", "invalid attempt"),
             ("attempt=-1", "invalid attempt"),
+            ("attempt=01", "invalid attempt"),
+            ("attempt=00", "invalid attempt"),
+            ("attempt=", "invalid attempt"),
+            ("attempt= 1", "invalid attempt"),
+            ("attempt=1 ", "invalid attempt"),
+            ("attempt=4294967296", "invalid attempt"),
+            ("attempt=1é", "invalid attempt"),
             ("fencing_token=fence-7", "invalid fencing_token"),
             ("fencing_token=07", "invalid fencing_token"),
             ("fencing_token=-1", "invalid fencing_token"),
@@ -2543,9 +2639,11 @@ mod tests {
         for key in [
             "organization_id",
             "repository_id",
+            "task_id",
             "run_id",
+            "slug",
+            "branch_repository_token",
             "attempt",
-            "expected_refname",
             "base_oid",
             "expected_upstream_oid",
             "upstream_path",
@@ -2577,6 +2675,39 @@ mod tests {
                 "missing config key: organization_id".to_string()
             ))
         );
+        let ordered_keys = [
+            "organization_id",
+            "repository_id",
+            "task_id",
+            "run_id",
+            "slug",
+            "branch_repository_token",
+            "attempt",
+            "base_oid",
+            "expected_upstream_oid",
+            "upstream_path",
+            "require_signed_commits",
+            "change_set_id",
+            "change_set_state",
+            "fencing_token",
+            "peer_identity",
+            "trusted_author_identity",
+            "trusted_committer_identity",
+            "verification_time",
+        ];
+        for pair in ordered_keys.windows(2) {
+            let missing_pair = text_without_line(&text_without_line(&valid, pair[0]), pair[1]);
+            assert_eq!(
+                GatewayConfig::from_text(&missing_pair),
+                Err(GitError::InvalidConfig(format!(
+                    "missing config key: {}",
+                    pair[0]
+                ))),
+                "{} before {}",
+                pair[0],
+                pair[1]
+            );
+        }
         Ok(())
     }
 
@@ -2595,14 +2726,17 @@ mod tests {
                 "invalid organization_id".to_string()
             ))
         );
-        let invalid_refname = format!(
-            "{}expected_refname=refs/tags/v1\n",
-            text_without_line(&valid, "expected_refname")
-        );
+        let legacy_refname = format!("{valid}expected_refname=refs/tags/v1\n");
         assert_eq!(
-            GatewayConfig::from_text(&invalid_refname),
+            GatewayConfig::from_text(&legacy_refname),
+            Err(GitError::InvalidConfig("unknown config key".to_string()))
+        );
+        let token_mismatch =
+            valid.replacen("slug=repository\n", "slug=acme/endpoint-protocol\n", 1);
+        assert_eq!(
+            GatewayConfig::from_text(&token_mismatch),
             Err(GitError::InvalidConfig(
-                "invalid expected_refname".to_string()
+                "invalid branch_repository_token".to_string()
             ))
         );
         let invalid_base = format!(
@@ -2630,6 +2764,40 @@ mod tests {
         assert_eq!(
             GatewayConfig::from_text(&empty_upstream),
             Err(GitError::InvalidConfig("empty upstream path".to_string()))
+        );
+        let edge_whitespace_upstream = valid.replacen(
+            "upstream_path=/tmp/upstream.git\n",
+            "upstream_path= /tmp/upstream.git\n",
+            1,
+        );
+        assert_eq!(
+            GatewayConfig::from_text(&edge_whitespace_upstream),
+            Err(GitError::InvalidConfig("invalid upstream URL".to_string()))
+        );
+        let control_upstream = valid.replacen(
+            "upstream_path=/tmp/upstream.git\n",
+            "upstream_path=/tmp/bad\u{1}path\n",
+            1,
+        );
+        assert_eq!(
+            GatewayConfig::from_text(&control_upstream),
+            Err(GitError::InvalidConfig("invalid config value".to_string()))
+        );
+        let url_upstream = valid.replacen(
+            "upstream_path=/tmp/upstream.git\n",
+            "upstream_path=https://example.invalid/upstream.git\n",
+            1,
+        );
+        let parsed_url_upstream = GatewayConfig::from_text(&url_upstream)?;
+        assert_eq!(
+            parsed_url_upstream.upstream_path,
+            "https://example.invalid/upstream.git"
+        );
+        let mut control_identity = config.clone();
+        control_identity.upstream_path = "/tmp/bad\u{1}path".to_string();
+        assert_eq!(
+            control_identity.validate(),
+            Err(GitError::InvalidConfig("invalid upstream URL".to_string()))
         );
         let no_trusted_author = text_without_line(&valid, "trusted_author_identity");
         assert_eq!(
@@ -2762,6 +2930,94 @@ mod tests {
             Err(GitError::InvalidConfig(
                 "invalid expected_refname".to_string()
             ))
+        );
+        let mut wrong_ref_token = config.clone();
+        wrong_ref_token.expected_refname =
+            format!("refs/heads/agent/{TASK_ID}/{RUN_ID}/0/other-token");
+        assert_eq!(
+            wrong_ref_token.validate(),
+            Err(GitError::InvalidConfig(
+                "invalid expected_refname".to_string()
+            ))
+        );
+        let mut wrong_branch_name = config.clone();
+        wrong_branch_name.expected_branch_name = format!("agent/{TASK_ID}/{RUN_ID}/1/repository");
+        assert_eq!(
+            wrong_branch_name.validate(),
+            Err(GitError::InvalidConfig(
+                "invalid expected_refname".to_string()
+            ))
+        );
+        let mut zero_padded_refname = config.clone();
+        zero_padded_refname.attempt = 1;
+        zero_padded_refname.expected_branch_name = format!("agent/{TASK_ID}/{RUN_ID}/1/repository");
+        zero_padded_refname.expected_refname =
+            format!("refs/heads/agent/{TASK_ID}/{RUN_ID}/01/repository");
+        assert_eq!(
+            zero_padded_refname.validate(),
+            Err(GitError::InvalidConfig(
+                "invalid expected_refname".to_string()
+            ))
+        );
+        let mut zero_padded_branch_name = config.clone();
+        zero_padded_branch_name.attempt = 1;
+        zero_padded_branch_name.expected_refname =
+            format!("refs/heads/agent/{TASK_ID}/{RUN_ID}/1/repository");
+        zero_padded_branch_name.expected_branch_name =
+            format!("agent/{TASK_ID}/{RUN_ID}/01/repository");
+        assert_eq!(
+            zero_padded_branch_name.validate(),
+            Err(GitError::InvalidConfig(
+                "invalid expected_refname".to_string()
+            ))
+        );
+        let mut oversized_refname = config.clone();
+        oversized_refname.expected_refname = wrapper_expected_refname_256();
+        assert_eq!(
+            oversized_refname.validate(),
+            Err(GitError::InvalidConfig(
+                "invalid expected_refname".to_string()
+            ))
+        );
+        let mut wrong_task = config.clone();
+        wrong_task.task_id = "task-1".to_string();
+        assert_eq!(
+            wrong_task.validate(),
+            Err(GitError::InvalidConfig("invalid task_id".to_string()))
+        );
+        let mut wrong_slug = config.clone();
+        wrong_slug.slug = "..".to_string();
+        assert_eq!(
+            wrong_slug.validate(),
+            Err(GitError::InvalidConfig("invalid slug".to_string()))
+        );
+        let mut wrong_token = config.clone();
+        wrong_token.branch_repository_token = "bad/token".to_string();
+        assert_eq!(
+            wrong_token.validate(),
+            Err(GitError::InvalidConfig(
+                "invalid branch_repository_token".to_string()
+            ))
+        );
+        let mut mismatched_token = config.clone();
+        mismatched_token.branch_repository_token = "other-token".to_string();
+        assert_eq!(
+            mismatched_token.validate(),
+            Err(GitError::InvalidConfig(
+                "invalid branch_repository_token".to_string()
+            ))
+        );
+        let mut control_upstream = config.clone();
+        control_upstream.upstream_path = "/tmp/bad\u{1}path".to_string();
+        assert_eq!(
+            control_upstream.validate(),
+            Err(GitError::InvalidConfig("invalid upstream URL".to_string()))
+        );
+        let mut whitespace_upstream = config.clone();
+        whitespace_upstream.upstream_path = " /tmp/upstream.git".to_string();
+        assert_eq!(
+            whitespace_upstream.validate(),
+            Err(GitError::InvalidConfig("invalid upstream URL".to_string()))
         );
         let mut negative_fence = config.clone();
         negative_fence.fencing_token = -1;
@@ -3023,12 +3279,75 @@ mod tests {
             ))
         );
         let attempt_ref_mismatch = format!("{}attempt=1\n", text_without_line(&valid, "attempt"));
+        let parsed_attempt = GatewayConfig::from_text(&attempt_ref_mismatch)?;
+        assert_eq!(parsed_attempt.attempt, 1);
+        assert!(parsed_attempt.expected_refname.ends_with("/1/repository"));
+        assert!(
+            parsed_attempt
+                .expected_branch_name
+                .ends_with("/1/repository")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn config_attempt_zero_one_two_and_max_are_canonical() -> TestResult {
+        let config = codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?;
+        let valid = config.to_text();
+        let without_attempt = text_without_line(&valid, "attempt");
+        let mut refnames = Vec::new();
+        for attempt in ["0", "1", "2", "4294967295"] {
+            let parsed =
+                GatewayConfig::from_text(&format!("{without_attempt}attempt={attempt}\n"))?;
+            assert_eq!(parsed.attempt.to_string(), attempt);
+            assert!(
+                parsed
+                    .expected_refname
+                    .ends_with(&format!("/{attempt}/repository"))
+            );
+            refnames.push(parsed.expected_refname);
+        }
+        assert_ne!(refnames[0], refnames[1]);
+        assert_ne!(refnames[1], refnames[2]);
+        let mut stale = config;
+        stale.attempt = 2;
         assert_eq!(
-            GatewayConfig::from_text(&attempt_ref_mismatch),
+            stale.validate(),
             Err(GitError::InvalidConfig(
                 "invalid expected_refname".to_string()
             ))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn config_text_cannot_supply_derived_branch_or_refname() -> TestResult {
+        let config = codec_config(ChangeSetState::Open, PeerIdentity::VsockGuestCid(42))?;
+        let text = config.to_text();
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("expected_refname="))
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("expected_branch_name="))
+        );
+        for legacy in [
+            format!("expected_refname={}\n", expected_refname()?),
+            format!("expected_branch_name={}\n", expected_branch_name()?),
+            format!("expected_refname={}\n", wrapper_expected_refname_256()),
+        ] {
+            assert_eq!(
+                GatewayConfig::from_text(&format!("{text}{legacy}")),
+                Err(GitError::InvalidConfig("unknown config key".to_string())),
+                "{legacy}"
+            );
+        }
+        let parsed = GatewayConfig::from_text(&text)?;
+        assert_eq!(parsed.expected_branch_name, expected_branch_name()?);
+        assert_eq!(parsed.expected_refname, expected_refname()?);
         Ok(())
     }
 
@@ -3088,9 +3407,11 @@ mod tests {
             "version=1".to_string(),
             format!("organization_id={ORGANIZATION_ID}"),
             format!("repository_id={REPOSITORY_ID}"),
+            format!("task_id={TASK_ID}"),
             format!("run_id={RUN_ID}"),
+            "slug=repository".to_string(),
+            "branch_repository_token=repository".to_string(),
             "attempt=0".to_string(),
-            format!("expected_refname={EXPECTED_REFNAME}"),
             format!("base_oid={PARENT_OID_ONE}"),
             format!("expected_upstream_oid={ZERO_OID}"),
             "upstream_path=/tmp/upstream.git".to_string(),
@@ -3631,17 +3952,18 @@ mod tests {
     #[test]
     fn gateway_expected_refname_exact_and_preconditions_order() -> TestResult {
         let config = config()?;
+        let expected_refname = expected_refname()?;
         let temp = tempfile::tempdir()?;
         let wrong_ref_suffix = RefUpdate {
             old_oid: ZERO_OID.to_string(),
             new_oid: PARENT_OID_TWO.to_string(),
-            refname: format!("{EXPECTED_REFNAME}-extra"),
+            refname: format!("{expected_refname}-extra"),
         };
         assert_eq!(
             validate_push_update(temp.path(), &config, &wrong_ref_suffix, &[]),
             Err(GitError::RefMappingMismatch {
-                expected: EXPECTED_REFNAME.to_string(),
-                actual: format!("{EXPECTED_REFNAME}-extra"),
+                expected: expected_refname.clone(),
+                actual: format!("{expected_refname}-extra"),
             })
         );
         let short_ref = RefUpdate {
@@ -3652,7 +3974,7 @@ mod tests {
         assert_eq!(
             validate_push_update(temp.path(), &config, &short_ref, &[]),
             Err(GitError::RefMappingMismatch {
-                expected: EXPECTED_REFNAME.to_string(),
+                expected: expected_refname.clone(),
                 actual: "refs/heads/main".to_string(),
             })
         );
@@ -3690,7 +4012,7 @@ mod tests {
             identity: PeerIdentity::VsockGuestCid(42),
             fencing_token: "6".to_string(),
         };
-        let line = format!("{ZERO_OID} {PARENT_OID_TWO} {EXPECTED_REFNAME}");
+        let line = format!("{ZERO_OID} {PARENT_OID_TWO} {expected_refname}");
         assert_eq!(
             run_pre_receive_hook_for_peer(
                 temp.path(),
@@ -3718,7 +4040,7 @@ mod tests {
         let zero_ref = RefUpdate {
             old_oid: ZERO_OID.to_string(),
             new_oid: PARENT_OID_ONE.to_string(),
-            refname: EXPECTED_REFNAME.to_string(),
+            refname: expected_refname.clone(),
         };
         assert_eq!(
             super::update_base(&config, &zero_ref),
@@ -3727,7 +4049,7 @@ mod tests {
         let old_ref = RefUpdate {
             old_oid: PARENT_OID_TWO.to_string(),
             new_oid: PARENT_OID_ONE.to_string(),
-            refname: EXPECTED_REFNAME.to_string(),
+            refname: expected_refname,
         };
         assert_eq!(update_base(&config, &old_ref), PARENT_OID_TWO);
         assert!(is_git_oid(ZERO_OID));
@@ -3760,6 +4082,8 @@ mod tests {
         config.peer_identity = PeerIdentity::IsolatedGatewayToken(canary_armor.to_string());
         config.validate()?;
         let config_debug = format!("{config:?}");
+        let expected_refname = expected_refname()?;
+        let expected_branch_name = expected_branch_name()?;
         let seed_hex = "ab".repeat(32);
         let seed_base64 = base64_encode(&[0xAB_u8; 32]);
         for canary in [
@@ -3772,11 +4096,15 @@ mod tests {
             seed_hex.as_str(),
             seed_base64.as_str(),
             KEY_ID_ONE,
-            EXPECTED_REFNAME,
+            expected_refname.as_str(),
+            expected_branch_name.as_str(),
             ORGANIZATION_ID,
             REPOSITORY_ID,
+            TASK_ID,
             RUN_ID,
             CHANGE_SET_ID,
+            "1111111111111111111111111111111111111111",
+            "/tmp/upstream.git",
         ] {
             assert!(!config_debug.contains(canary), "{config_debug}");
         }
@@ -3813,6 +4141,12 @@ mod tests {
             "peer_identity=token:".to_string(),
             format!("peer_identity={canary_body}"),
             format!("verification_time={canary_body}"),
+            format!("task_id={canary_body}"),
+            format!("slug={canary_body}/bad@"),
+            format!("branch_repository_token={canary_body}/bad"),
+            format!("base_oid={canary_body}"),
+            format!("upstream_path= {canary_body}"),
+            format!("upstream_path=bad\u{1}{canary_body}"),
         ];
         for line in malicious_lines {
             let text = format!("{valid_text}{line}\n");
@@ -3828,9 +4162,52 @@ mod tests {
                 canary_armor,
                 seed_hex.as_str(),
                 seed_base64.as_str(),
+                expected_refname.as_str(),
+                expected_branch_name.as_str(),
+                ORGANIZATION_ID,
+                REPOSITORY_ID,
+                TASK_ID,
+                RUN_ID,
+                CHANGE_SET_ID,
             ] {
                 assert!(!rendered.contains(canary), "{rendered}");
             }
+        }
+        for (field, bad_value) in [
+            ("task_id", canary_body),
+            ("slug", canary_body),
+            ("branch_repository_token", canary_body),
+            ("base_oid", canary_body),
+            ("upstream_path", canary_body),
+        ] {
+            let mut invalid = config.clone();
+            match field {
+                "task_id" => invalid.task_id = bad_value.to_string(),
+                "slug" => invalid.slug = bad_value.to_string(),
+                "branch_repository_token" => {
+                    invalid.branch_repository_token = bad_value.to_string()
+                }
+                "base_oid" => invalid.base_oid = bad_value.to_string(),
+                "upstream_path" => invalid.upstream_path = format!(" {bad_value}"),
+                _ => return Err(test_error("unexpected canary field")),
+            }
+            let error = match invalid.validate() {
+                Err(error) => error,
+                Ok(()) => return Err(test_error(format!("invalid {field} accepted"))),
+            };
+            let rendered = format!("{error:?} {error} {invalid:?}");
+            assert!(!rendered.contains(canary_body), "{rendered}");
+            assert!(!rendered.contains(expected_refname.as_str()), "{rendered}");
+            assert!(
+                !rendered.contains(expected_branch_name.as_str()),
+                "{rendered}"
+            );
+            let fixture_error = GitFixtureError::GitCommandFailed("static detail");
+            let rendered_fixture = format!("{fixture_error} {fixture_error:?}");
+            assert!(!rendered_fixture.contains(canary_body));
+            let rejection = crate::branch::BranchMetadataRejection::InvalidUpstreamUrl;
+            let rendered_rejection = format!("{rejection} {rejection:?} {}", rejection.reason());
+            assert!(!rendered_rejection.contains(canary_body));
         }
         let hook = RecordingHook::default();
         let tampered = raw_signed.replacen(canary_body, "CANARY_BODY_changed", 1);
@@ -4653,16 +5030,15 @@ mod tests {
         bytes: Vec<u8>,
         limits: PktLineLimits,
         expected_reason: &'static str,
-        expected_submitted_refname: Option<&'static str>,
-        expected_refname_256: bool,
+        expected_submitted_refname: Option<String>,
         failing_reader: bool,
     }
 
-    fn wrapper_rejection_cases() -> Vec<WrapperRejectionCase> {
+    fn wrapper_rejection_cases(expected_refname: &str) -> Vec<WrapperRejectionCase> {
         let valid_command = wrapper_frame(&wrapper_command_payload(
             PARENT_OID_ONE,
             HOOK_OID,
-            EXPECTED_REFNAME,
+            expected_refname,
         ));
         let mut multiple = valid_command.clone();
         multiple.extend_from_slice(&wrapper_frame(&wrapper_command_payload(
@@ -4676,7 +5052,6 @@ mod tests {
             limits: PktLineLimits::default(),
             expected_reason: "protocol_violation",
             expected_submitted_refname: None,
-            expected_refname_256: false,
             failing_reader: true,
         };
         vec![
@@ -4686,7 +5061,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4695,7 +5069,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4704,7 +5077,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4713,7 +5085,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4722,7 +5093,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4731,30 +5101,27 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             read_failure,
             WrapperRejectionCase {
                 kind: ProtocolViolationKind::InvalidControlByte,
                 bytes: wrapper_frame(
-                    format!("{PARENT_OID_ONE}\t{HOOK_OID} {EXPECTED_REFNAME}\n").as_bytes(),
+                    format!("{PARENT_OID_ONE}\t{HOOK_OID} {expected_refname}\n").as_bytes(),
                 ),
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
                 kind: ProtocolViolationKind::UnexpectedNul,
                 bytes: wrapper_frame(
-                    format!("{PARENT_OID_ONE} {HOOK_OID} {EXPECTED_REFNAME}\0x\0y\n").as_bytes(),
+                    format!("{PARENT_OID_ONE} {HOOK_OID} {expected_refname}\0x\0y\n").as_bytes(),
                 ),
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4763,18 +5130,16 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
                 kind: ProtocolViolationKind::UnsupportedObjectFormat,
                 bytes: wrapper_frame(
-                    format!("{} {HOOK_OID} {EXPECTED_REFNAME}\n", "a".repeat(64)).as_bytes(),
+                    format!("{} {HOOK_OID} {expected_refname}\n", "a".repeat(64)).as_bytes(),
                 ),
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
-                expected_submitted_refname: Some(EXPECTED_REFNAME),
-                expected_refname_256: false,
+                expected_submitted_refname: Some(expected_refname.to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4783,7 +5148,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4792,7 +5156,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4804,7 +5167,6 @@ mod tests {
                 },
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4816,7 +5178,6 @@ mod tests {
                 },
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4825,7 +5186,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4834,16 +5194,14 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
             WrapperRejectionCase {
                 kind: ProtocolViolationKind::InvalidOid,
-                bytes: wrapper_frame(format!("bad-old {HOOK_OID} {EXPECTED_REFNAME}\n").as_bytes()),
+                bytes: wrapper_frame(format!("bad-old {HOOK_OID} {expected_refname}\n").as_bytes()),
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
-                expected_submitted_refname: Some(EXPECTED_REFNAME),
-                expected_refname_256: false,
+                expected_submitted_refname: Some(expected_refname.to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4853,8 +5211,7 @@ mod tests {
                 ),
                 limits: PktLineLimits::default(),
                 expected_reason: "refname_rejected",
-                expected_submitted_refname: Some("refs/tags/v1"),
-                expected_refname_256: false,
+                expected_submitted_refname: Some("refs/tags/v1".to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4864,8 +5221,7 @@ mod tests {
                 ),
                 limits: PktLineLimits::default(),
                 expected_reason: "refname_rejected",
-                expected_submitted_refname: Some("refs/foo/bar"),
-                expected_refname_256: false,
+                expected_submitted_refname: Some("refs/foo/bar".to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4875,19 +5231,17 @@ mod tests {
                 ),
                 limits: PktLineLimits::default(),
                 expected_reason: "refname_rejected",
-                expected_submitted_refname: Some("refs/heads/main"),
-                expected_refname_256: false,
+                expected_submitted_refname: Some("refs/heads/main".to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
                 kind: ProtocolViolationKind::DeletionRejected,
                 bytes: wrapper_frame(
-                    format!("{PARENT_OID_ONE} {ZERO_OID} {EXPECTED_REFNAME}\n").as_bytes(),
+                    format!("{PARENT_OID_ONE} {ZERO_OID} {expected_refname}\n").as_bytes(),
                 ),
                 limits: PktLineLimits::default(),
                 expected_reason: "refname_rejected",
-                expected_submitted_refname: Some(EXPECTED_REFNAME),
-                expected_refname_256: false,
+                expected_submitted_refname: Some(expected_refname.to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4895,8 +5249,7 @@ mod tests {
                 bytes: multiple,
                 limits: PktLineLimits::default(),
                 expected_reason: "multiple_references_rejected",
-                expected_submitted_refname: Some(EXPECTED_REFNAME),
-                expected_refname_256: false,
+                expected_submitted_refname: Some(expected_refname.to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4904,13 +5257,12 @@ mod tests {
                 bytes: wrapper_frame(&wrapper_command_with_capabilities(
                     PARENT_OID_ONE,
                     HOOK_OID,
-                    EXPECTED_REFNAME,
+                    expected_refname,
                     " push-option",
                 )),
                 limits: PktLineLimits::default(),
                 expected_reason: "push_options_rejected",
-                expected_submitted_refname: Some(EXPECTED_REFNAME),
-                expected_refname_256: false,
+                expected_submitted_refname: Some(expected_refname.to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4918,22 +5270,12 @@ mod tests {
                 bytes: wrapper_frame(&wrapper_command_with_capabilities(
                     PARENT_OID_ONE,
                     HOOK_OID,
-                    EXPECTED_REFNAME,
+                    expected_refname,
                     " unknown",
                 )),
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
-                expected_submitted_refname: Some(EXPECTED_REFNAME),
-                expected_refname_256: false,
-                failing_reader: false,
-            },
-            WrapperRejectionCase {
-                kind: ProtocolViolationKind::InvalidExpectedRefname,
-                bytes: b"0000".to_vec(),
-                limits: PktLineLimits::default(),
-                expected_reason: "protocol_violation",
-                expected_submitted_refname: None,
-                expected_refname_256: true,
+                expected_submitted_refname: Some(expected_refname.to_string()),
                 failing_reader: false,
             },
             WrapperRejectionCase {
@@ -4942,7 +5284,6 @@ mod tests {
                 limits: PktLineLimits::default(),
                 expected_reason: "protocol_violation",
                 expected_submitted_refname: None,
-                expected_refname_256: false,
                 failing_reader: false,
             },
         ]
@@ -4952,8 +5293,8 @@ mod tests {
     fn gateway_admit_receive_pack_emits_validated_push_reject_events() -> TestResult {
         let advertised = CapabilitySet::gateway_default();
         let base_config = config()?;
-        let cases = wrapper_rejection_cases();
-        assert_eq!(cases.len(), 27);
+        let cases = wrapper_rejection_cases(&base_config.expected_refname);
+        assert_eq!(cases.len(), 26);
         let advertisement_only = [
             ProtocolViolationKind::PushOptionsAdvertised,
             ProtocolViolationKind::EmptyAdvertisement,
@@ -4967,10 +5308,7 @@ mod tests {
             assert!(!advertisement_only.contains(&case.kind));
         }
         for case in cases {
-            let mut configured = base_config.clone();
-            if case.expected_refname_256 {
-                configured.expected_refname = wrapper_expected_refname_256();
-            }
+            let configured = base_config.clone();
             let hook = RecordingHook::default();
             let reader = if case.failing_reader {
                 WrapperTestReader::Failing
@@ -4997,7 +5335,7 @@ mod tests {
             assert_eq!(rejection.reason_code().as_str(), case.expected_reason);
             assert_eq!(
                 rejection.audit_submitted_refname(),
-                case.expected_submitted_refname
+                case.expected_submitted_refname.as_deref()
             );
             let events = hook.events()?;
             assert_eq!(events.len(), 1, "{:?}: exactly one event", case.kind);
@@ -5021,7 +5359,7 @@ mod tests {
             );
             assert_eq!(
                 event.metadata.submitted_refname.as_deref(),
-                case.expected_submitted_refname
+                case.expected_submitted_refname.as_deref()
             );
             assert_eq!(
                 event.metadata.reason_code.map(GitAuditReasonCode::as_str),
@@ -5035,13 +5373,10 @@ mod tests {
             assert!(event.metadata.destination_class.is_none());
         }
 
-        let invalid_config = {
-            let mut invalid = base_config.clone();
-            invalid.expected_refname = "refs/tags/v1".to_string();
-            invalid
-        };
+        let mut invalid_config = base_config.clone();
+        invalid_config.expected_refname = "refs/tags/v1".to_string();
         let (reader, bytes_read) = WrapperTestReader::bytes(wrapper_frame(
-            &wrapper_command_payload(PARENT_OID_ONE, HOOK_OID, EXPECTED_REFNAME),
+            &wrapper_command_payload(PARENT_OID_ONE, HOOK_OID, &base_config.expected_refname),
         ));
         let hook = RecordingHook::default();
         let result = invalid_config.admit_receive_pack(
@@ -5050,22 +5385,42 @@ mod tests {
             &PktLineLimits::default(),
             &hook,
         );
-        match result {
-            Err(GitError::InvalidConfig(_)) => {}
-            Err(other) => {
-                return Err(test_error(format!(
-                    "invalid config expected InvalidConfig, got {other}"
-                )));
-            }
+        let message = match result {
+            Err(GitError::InvalidConfig(message)) => message,
+            Err(other) => return Err(test_error(format!("expected InvalidConfig, got {other}"))),
             Ok(_) => return Err(test_error("invalid config unexpectedly accepted")),
-        }
+        };
+        assert_eq!(message, "invalid expected_refname");
         assert_eq!(bytes_read.load(Ordering::SeqCst), 0);
         assert!(hook.events()?.is_empty());
+
+        let mut invalid_256 = base_config.clone();
+        invalid_256.expected_refname = wrapper_expected_refname_256();
+        let (reader, bytes_read) = WrapperTestReader::bytes(wrapper_frame(
+            &wrapper_command_payload(PARENT_OID_ONE, HOOK_OID, &base_config.expected_refname),
+        ));
+        let hook = RecordingHook::default();
+        let result =
+            invalid_256.admit_receive_pack(reader, &advertised, &PktLineLimits::default(), &hook);
+        let message = match result {
+            Err(GitError::InvalidConfig(message)) => message,
+            Err(other) => return Err(test_error(format!("expected InvalidConfig, got {other}"))),
+            Ok(_) => return Err(test_error("invalid config unexpectedly accepted")),
+        };
+        assert_eq!(message, "invalid expected_refname");
+        assert_eq!(bytes_read.load(Ordering::SeqCst), 0);
+        assert!(hook.events()?.is_empty());
+        assert_eq!(
+            invalid_256.validate(),
+            Err(GitError::InvalidConfig(
+                "invalid expected_refname".to_string()
+            ))
+        );
 
         let command_line = wrapper_command_with_capabilities(
             ZERO_OID,
             HOOK_OID,
-            EXPECTED_REFNAME,
+            &base_config.expected_refname,
             " report-status side-band-64k object-format=sha1 agent=git/2.98.0-Darwin",
         );
         let command_frame = wrapper_frame(&command_line);
@@ -5082,7 +5437,7 @@ mod tests {
         assert_eq!(admitted.header_bytes(), command_frame.len() + 4);
         assert_eq!(bytes_read.load(Ordering::SeqCst), command_frame.len() + 4);
         assert!(hook.events()?.is_empty());
-        assert_eq!(admitted.command().refname, EXPECTED_REFNAME);
+        assert_eq!(admitted.command().refname, base_config.expected_refname);
         Ok(())
     }
 
@@ -5222,7 +5577,7 @@ mod tests {
         let accepted_payload = wrapper_command_with_capabilities(
             ZERO_OID,
             HOOK_OID,
-            EXPECTED_REFNAME,
+            &configured.expected_refname,
             " report-status",
         );
         let mut accepted_stream = wrapper_frame(&accepted_payload);
@@ -5234,7 +5589,7 @@ mod tests {
             &PktLineLimits::default(),
             &failing_hook,
         )?;
-        assert_eq!(admitted.command().refname, EXPECTED_REFNAME);
+        assert_eq!(admitted.command().refname, configured.expected_refname);
         assert_eq!(failing_hook.attempts()?.len(), 1);
         Ok(())
     }

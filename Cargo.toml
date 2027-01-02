@@ -91,6 +91,7 @@ zeroize = { version = "1.9.2", default-features = false }
 zstd = "0.13.3"
 tonic-prost-build = "0.14.11"
 xfeat-core = { path = "crates/xfeat-core" }
+xfeat-git = { path = "crates/xfeat-git" }
 xfeat-pg = { path = "crates/xfeat-pg" }
 xfeat-proto = { path = "crates/xfeat-proto" }
 xfeat-runtime = { path = "crates/xfeat-runtime" }

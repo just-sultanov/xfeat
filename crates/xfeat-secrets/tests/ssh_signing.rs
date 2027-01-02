@@ -17,9 +17,11 @@ use xfeat_secrets::{
 };
 use xfeat_secrets::{
     BotSigningKey, ChangeSetState, CommitIdentity, PeerIdentity, SIGN_ERROR_MAGIC,
-    SIGN_RESPONSE_MAGIC, SigningBinding, SigningPolicy, SshSigningProxy, TransportPeer,
-    decode_signature_response, encode_signing_request, verify_ssh_git_signature,
+    SIGN_RESPONSE_MAGIC, SigningBinding, SigningPolicy, SigningRequest, SshSigningError,
+    SshSigningProxy, TransportPeer, decode_signature_response, encode_signing_request,
+    verify_ssh_git_signature,
 };
+use xfeat_test_support::git_fixture::{BranchResolver, FixtureRepositoryMetadata};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -29,9 +31,6 @@ const REPOSITORY_ID: &str = "0190a000-0000-7000-8000-000000000002";
 const TASK_ID: &str = "0190a000-0000-7000-8000-000000000003";
 const RUN_ID: &str = "0190a000-0000-7000-8000-000000000004";
 const CHANGE_SET_ID: &str = "0190a000-0000-7000-8000-000000000005";
-const EXPECTED_REFNAME: &str = "refs/heads/agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
-const EXPECTED_BRANCH: &str =
-    "agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
@@ -41,14 +40,65 @@ fn identity() -> Result<CommitIdentity, TestError> {
     Ok(CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?)
 }
 
-fn binding(organization_id: &str) -> Result<SigningBinding, TestError> {
+fn fixture_metadata(
+    attempt: u32,
+    slug: &str,
+    branch_repository_token: &str,
+) -> FixtureRepositoryMetadata {
+    FixtureRepositoryMetadata {
+        task_id: TASK_ID.to_string(),
+        run_id: RUN_ID.to_string(),
+        attempt,
+        repository_id: REPOSITORY_ID.to_string(),
+        slug: slug.to_string(),
+        branch_repository_token: branch_repository_token.to_string(),
+        base_oid: "1111111111111111111111111111111111111111".to_string(),
+        upstream_url: "/tmp/upstream.git".to_string(),
+    }
+}
+
+fn expected_refname_for(
+    attempt: u32,
+    slug: &str,
+    branch_repository_token: &str,
+) -> Result<String, TestError> {
+    let resolved =
+        BranchResolver::new().resolve(&fixture_metadata(attempt, slug, branch_repository_token))?;
+    Ok(resolved.expected_refname)
+}
+
+fn expected_branch_name_for(
+    attempt: u32,
+    slug: &str,
+    branch_repository_token: &str,
+) -> Result<String, TestError> {
+    let resolved =
+        BranchResolver::new().resolve(&fixture_metadata(attempt, slug, branch_repository_token))?;
+    Ok(resolved.expected_branch_name)
+}
+
+fn expected_refname() -> Result<String, TestError> {
+    expected_refname_for(0, "repository", "repository")
+}
+
+fn expected_branch_name() -> Result<String, TestError> {
+    expected_branch_name_for(0, "repository", "repository")
+}
+
+fn binding_for(
+    organization_id: &str,
+    attempt: u32,
+    slug: &str,
+    branch_repository_token: &str,
+) -> Result<SigningBinding, TestError> {
     let trusted = identity()?;
+    let expected_refname = expected_refname_for(attempt, slug, branch_repository_token)?;
     let policy = SigningPolicy {
         organization_id: organization_id.to_string(),
         repository_id: REPOSITORY_ID.to_string(),
         run_id: RUN_ID.to_string(),
-        attempt: 0,
-        expected_refname: EXPECTED_REFNAME.to_string(),
+        attempt,
+        expected_refname: expected_refname.clone(),
         expected_parents: Vec::new(),
         trusted_author_identity: trusted.clone(),
         trusted_committer_identity: trusted,
@@ -57,15 +107,19 @@ fn binding(organization_id: &str) -> Result<SigningBinding, TestError> {
     };
     Ok(SigningBinding {
         run_id: RUN_ID.to_string(),
-        expected_refname: EXPECTED_REFNAME.to_string(),
+        expected_refname,
         fencing_token: 7,
         peer_identity: PeerIdentity::UnixGatewayUid(1000),
         policy,
     })
 }
 
+fn binding(organization_id: &str) -> Result<SigningBinding, TestError> {
+    binding_for(organization_id, 0, "repository", "repository")
+}
+
 fn build_proxy() -> Result<SshSigningProxy, TestError> {
-    assert!(EXPECTED_REFNAME.contains(TASK_ID));
+    assert!(expected_refname()?.contains(TASK_ID));
     let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
     Ok(SshSigningProxy::new(binding(ORGANIZATION_ID)?, key)?
         .with_audit_hook(Arc::new(NoopGitAuditHook)))
@@ -220,7 +274,8 @@ fn git_commit_uses_gpg_ssh_program_stub_over_host_unix_gateway() -> TestResult {
     let temp = tempfile::tempdir()?;
     let repository = temp.path().join("repository");
     fs::create_dir_all(&repository)?;
-    run_git(&repository, &["init", "-q", "-b", EXPECTED_BRANCH], &[])?;
+    let branch = expected_branch_name()?;
+    run_git(&repository, &["init", "-q", "-b", &branch], &[])?;
     run_git(&repository, &["config", "user.name", "XFeat Bot"], &[])?;
     run_git(
         &repository,
@@ -255,7 +310,8 @@ fn git_commit_uses_gpg_ssh_program_stub_over_host_unix_gateway() -> TestResult {
     let socket_path = temp.path().join("ssh.sock");
     let server = start_unix_server_with(&socket_path, Arc::new(proxy))?;
     let socket_text = socket_path.to_string_lossy().into_owned();
-    let envs = git_commit_env(&socket_text, stub, EXPECTED_REFNAME);
+    let target_reference = expected_refname()?;
+    let envs = git_commit_env(&socket_text, stub, &target_reference);
     let output = Command::new("git")
         .arg("-C")
         .arg(&repository)
@@ -323,7 +379,7 @@ fn host_proxy_stream_rejects_gpgsig_value_and_writes_secret_free_error_frame() -
     )
     .into_bytes();
     let request = encode_signing_request(&xfeat_secrets::SigningRequest {
-        target_reference: EXPECTED_REFNAME.to_string(),
+        target_reference: expected_refname()?,
         raw_commit: raw,
     });
     let peer = TransportPeer {
@@ -392,7 +448,8 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     // Forged author/committer: commit must fail and produce no HEAD.
     let repository = temp.path().join("repository-forged");
     fs::create_dir_all(&repository)?;
-    run_git(&repository, &["init", "-q", "-b", EXPECTED_BRANCH], &[])?;
+    let branch = expected_branch_name()?;
+    run_git(&repository, &["init", "-q", "-b", &branch], &[])?;
     run_git(&repository, &["config", "user.name", "XFeat Bot"], &[])?;
     run_git(
         &repository,
@@ -416,8 +473,8 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     let socket_path = temp.path().join("ssh-forged.sock");
     let server = start_unix_server(&socket_path)?;
     let socket_text = socket_path.to_string_lossy().into_owned();
-    let target_reference = EXPECTED_REFNAME;
-    let envs = git_commit_env(&socket_text, stub, target_reference);
+    let target_reference = expected_refname()?;
+    let envs = git_commit_env(&socket_text, stub, &target_reference);
     let output = Command::new("git")
         .arg("-C")
         .arg(&repository)
@@ -452,7 +509,7 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     // Tag signing: same stub namespace, but object is not a commit.
     let tag_repository = temp.path().join("repository-tag");
     fs::create_dir_all(&tag_repository)?;
-    run_git(&tag_repository, &["init", "-q", "-b", EXPECTED_BRANCH], &[])?;
+    run_git(&tag_repository, &["init", "-q", "-b", &branch], &[])?;
     run_git(&tag_repository, &["config", "user.name", "XFeat Bot"], &[])?;
     run_git(
         &tag_repository,
@@ -481,7 +538,7 @@ fn forged_identity_and_tag_signing_are_rejected_by_host_proxy() -> TestResult {
     let socket_path = temp.path().join("ssh-tag.sock");
     let server = start_unix_server(&socket_path)?;
     let socket_text = socket_path.to_string_lossy().into_owned();
-    let envs = git_commit_env(&socket_text, stub, target_reference);
+    let envs = git_commit_env(&socket_text, stub, &target_reference);
     let output = Command::new("git")
         .arg("-C")
         .arg(&tag_repository)
@@ -528,7 +585,7 @@ author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
 committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\n\
 message\n";
     let request = encode_signing_request(&xfeat_secrets::SigningRequest {
-        target_reference: EXPECTED_REFNAME.to_string(),
+        target_reference: expected_refname()?,
         raw_commit: raw_commit.to_vec(),
     });
     let peer = TransportPeer {
@@ -938,5 +995,116 @@ fn ring_rotation_overlap_openssh_and_fresh_ring_rechecks_retire_revoke_expiry() 
                 .any(|window| window == key_id_text.as_bytes())
         );
     }
+    Ok(())
+}
+
+#[test]
+fn signing_proxy_attempt_sensitivity_rejects_old_attempt_and_wrong_token() -> TestResult {
+    let peer = TransportPeer {
+        identity: PeerIdentity::UnixGatewayUid(1000),
+        fencing_token: "7".to_string(),
+    };
+    let raw = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+author XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\
+committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\n\
+attempt one commit\n"
+        .to_vec();
+    let valid_ref = expected_refname_for(1, "repository", "repository")?;
+    let old_ref = expected_refname_for(0, "repository", "repository")?;
+    let wrong_token_ref = valid_ref
+        .strip_suffix("/repository")
+        .map(|prefix| format!("{prefix}/other-token"))
+        .ok_or_else(|| test_error("valid ref is missing token suffix"))?;
+    let attempt_two_ref = expected_refname_for(2, "repository", "repository")?;
+    assert_ne!(old_ref, valid_ref);
+    assert_ne!(valid_ref, attempt_two_ref);
+    assert_ne!(valid_ref, wrong_token_ref);
+    assert!(valid_ref.ends_with("/1/repository"));
+
+    let hook = Arc::new(RecordingHook::default());
+    let proxy = SshSigningProxy::new(
+        binding_for(ORGANIZATION_ID, 1, "repository", "repository")?,
+        BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?,
+    )?
+    .with_audit_hook(hook.clone());
+
+    for target in [
+        old_ref,
+        wrong_token_ref,
+        "refs/heads/main".to_string(),
+        "refs/tags/v1".to_string(),
+        "refs/notes/commits".to_string(),
+    ] {
+        let encoded = encode_signing_request(&SigningRequest {
+            target_reference: target.clone(),
+            raw_commit: raw.clone(),
+        });
+        let mut input = std::io::Cursor::new(encoded);
+        let mut output = Vec::new();
+        struct Duplex<'a> {
+            input: &'a mut std::io::Cursor<Vec<u8>>,
+            output: &'a mut Vec<u8>,
+        }
+        impl std::io::Read for Duplex<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                std::io::Read::read(self.input, buffer)
+            }
+        }
+        impl std::io::Write for Duplex<'_> {
+            fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+                std::io::Write::write(self.output, buffer)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut duplex = Duplex {
+            input: &mut input,
+            output: &mut output,
+        };
+        assert_eq!(
+            proxy.handle_stream(&mut duplex, &peer),
+            Err(SshSigningError::TargetReferenceMismatch),
+            "{target}"
+        );
+        assert!(output.starts_with(SIGN_ERROR_MAGIC));
+        assert!(
+            !output
+                .windows(SIGN_RESPONSE_MAGIC.len())
+                .any(|window| window == SIGN_RESPONSE_MAGIC),
+            "{target}"
+        );
+    }
+    let refusal_events = hook.events()?;
+    assert!(
+        refusal_events
+            .iter()
+            .all(|event| event.action != GitAuditAction::SshSigningSign)
+    );
+    for event in refusal_events {
+        event.validate()?;
+    }
+
+    let signed = proxy.sign_commit(
+        &peer,
+        &SigningRequest {
+            target_reference: valid_ref.clone(),
+            raw_commit: raw.clone(),
+        },
+    )?;
+    verify_ssh_git_signature(&proxy.public_key_blob(), &raw, &signed.binary)?;
+
+    let attempt_zero_proxy = SshSigningProxy::new(
+        binding_for(ORGANIZATION_ID, 0, "repository", "repository")?,
+        BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?,
+    )?
+    .with_audit_hook(Arc::new(NoopGitAuditHook));
+    attempt_zero_proxy.sign_commit(
+        &peer,
+        &SigningRequest {
+            target_reference: expected_refname_for(0, "repository", "repository")?,
+            raw_commit: raw,
+        },
+    )?;
     Ok(())
 }

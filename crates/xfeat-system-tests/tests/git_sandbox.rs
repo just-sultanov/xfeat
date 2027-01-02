@@ -17,19 +17,40 @@ use xfeat_secrets::{
     SigningPolicy, SshSigningProxy, TransportPeer,
 };
 use xfeat_system_tests::lab_container_log_capture_allowed;
+use xfeat_test_support::git_fixture::{BranchResolver, FixtureRepositoryMetadata};
 
 type TestError = Box<dyn Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
 
-const EXPECTED_BRANCH: &str = "refs/heads/agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
 const ORGANIZATION_ID: &str = "0190a000-0000-7000-8000-000000000001";
 const REPOSITORY_ID: &str = "0190a000-0000-7000-8000-000000000002";
+const TASK_ID: &str = "0190a000-0000-7000-8000-000000000003";
 const RUN_ID: &str = "0190a000-0000-7000-8000-000000000004";
 const CHANGE_SET_ID: &str = "0190a000-0000-7000-8000-000000000005";
+const FIXTURE_BASE_OID: &str = "1111111111111111111111111111111111111111";
 const UNIX_SOCKET_PATH_MAX_BYTES: usize = 107;
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
+}
+
+fn fixture_metadata() -> FixtureRepositoryMetadata {
+    FixtureRepositoryMetadata {
+        task_id: TASK_ID.to_string(),
+        run_id: RUN_ID.to_string(),
+        attempt: 0,
+        repository_id: REPOSITORY_ID.to_string(),
+        slug: "repository".to_string(),
+        branch_repository_token: "repository".to_string(),
+        base_oid: FIXTURE_BASE_OID.to_string(),
+        upstream_url: "https://fixture.invalid/upstream.git".to_string(),
+    }
+}
+
+fn expected_refname() -> Result<String, TestError> {
+    Ok(BranchResolver::new()
+        .resolve(&fixture_metadata())?
+        .expected_refname)
 }
 
 fn ensure_unix_socket_path_fits(path: &Path) -> TestResult {
@@ -129,12 +150,13 @@ fn start_signing_server(
     listener.set_nonblocking(true)?;
     let trusted = CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?;
     let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
+    let expected_refname = expected_refname()?;
     let policy = SigningPolicy {
         organization_id: ORGANIZATION_ID.to_string(),
         repository_id: REPOSITORY_ID.to_string(),
         run_id: RUN_ID.to_string(),
         attempt: 0,
-        expected_refname: EXPECTED_BRANCH.to_string(),
+        expected_refname: expected_refname.clone(),
         expected_parents: Vec::new(),
         trusted_author_identity: trusted.clone(),
         trusted_committer_identity: trusted,
@@ -143,7 +165,7 @@ fn start_signing_server(
     };
     let binding = SigningBinding {
         run_id: RUN_ID.to_string(),
-        expected_refname: EXPECTED_BRANCH.to_string(),
+        expected_refname,
         fencing_token: 7,
         peer_identity: peer_identity.clone(),
         policy,
@@ -224,6 +246,7 @@ fn gvisor_config(
     let host_directory = host_directory
         .to_str()
         .ok_or_else(|| test_error("non-UTF-8 host directory"))?;
+    let expected_refname = expected_refname()?;
     Ok(format!(
         r#"{{
   "ociVersion": "1.0.0",
@@ -235,7 +258,7 @@ fn gvisor_config(
       "TERM=xterm",
       "HOME=/tmp",
       "TMPDIR=/tmp",
-      "XFEAT_TARGET_REFERENCE={EXPECTED_BRANCH}",
+      "XFEAT_TARGET_REFERENCE={expected_refname}",
       "XFEAT_SSH_PROXY_SOCKET=/run/xf7-host/ssh.sock"
     ],
     "cwd": "/workspace",
@@ -614,6 +637,7 @@ fn kata_sandbox_runs_git_signing_over_vsock_and_cargo_tests() -> TestResult {
     let container_id = format!("git-sandbox-kata-{suffix}");
     let namespace = format!("git-sandbox-{suffix}");
     let port = dynamic_vsock_port(suffix)?;
+    let expected_refname = expected_refname()?;
     let mut command = Command::new("timeout");
     command
         .arg("120s")
@@ -641,7 +665,7 @@ fn kata_sandbox_runs_git_signing_over_vsock_and_cargo_tests() -> TestResult {
             "--env",
             "PATH=/usr/bin:/bin",
             "--env",
-            &format!("XFEAT_TARGET_REFERENCE={EXPECTED_BRANCH}"),
+            &format!("XFEAT_TARGET_REFERENCE={expected_refname}"),
             "--env",
             &format!("XFEAT_SSH_PROXY_VSOCK_PORT={port}"),
             "--env",

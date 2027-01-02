@@ -8730,6 +8730,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "xfeat-secrets",
+ "xfeat-test-support",
 ]
 
 [[package]]
@@ -8808,6 +8809,7 @@ dependencies = [
  "webpki-roots",
  "x509-parser",
  "xfeat-core",
+ "xfeat-test-support",
  "zeroize",
 ]
 
@@ -8914,9 +8916,11 @@ dependencies = [
  "reqwest 0.12.28",
  "sha2 0.11.3",
  "sqlx",
+ "tempfile",
  "testcontainers",
  "tokio",
  "tokio-postgres",
+ "xfeat-git",
 ]
 
 [[package]]

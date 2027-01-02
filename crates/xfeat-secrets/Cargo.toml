@@ -37,3 +37,4 @@ rustix = { workspace = true, features = ["fs", "process"] }
 serde_json.workspace = true
 tempfile.workspace = true
 x509-parser.workspace = true
+xfeat-test-support.workspace = true

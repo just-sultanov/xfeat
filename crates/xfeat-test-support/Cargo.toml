@@ -11,8 +11,10 @@ workspace = true
 
 [dependencies]
 getrandom.workspace = true
+tempfile.workspace = true
 testcontainers.workspace = true
 tokio = { workspace = true, features = ["time", "net", "sync"] }
+xfeat-git.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true

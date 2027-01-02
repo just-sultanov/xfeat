@@ -13,12 +13,14 @@ use uuid::Uuid;
 use xfeat_git::gateway::{
     GatewayConfig, ZERO_OID, run_pre_receive_hook_for_peer, validate_commit_object,
 };
+use xfeat_git::pkt_line::{CapabilitySet, PktLineLimits, ProtocolViolationKind};
 use xfeat_secrets::{
     BotKeyRing, BotSigningKey, ChangeSetState, CommitIdentity, InMemoryBotKeyStore,
     NoopGitAuditHook, PeerIdentity, SshBotKeyAlgorithm, SshBotKeyHashAlgorithm, SshBotKeyRecord,
     SshBotKeySigningHandle, SshBotKeySigningKey, SshBotKeyStatus, SshBotKeyVerificationSet,
     TransportPeer,
 };
+use xfeat_test_support::git_fixture::{BranchResolver, FixtureRepositoryMetadata};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -29,10 +31,79 @@ const TASK_ID: &str = "0190a000-0000-7000-8000-000000000003";
 const RUN_ID: &str = "0190a000-0000-7000-8000-000000000004";
 const CHANGE_SET_ID: &str = "0190a000-0000-7000-8000-000000000005";
 const KEY_ID_ONE: &str = "0190a000-0000-7000-8000-000000000006";
-const EXPECTED_REFNAME: &str = "refs/heads/agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
-const BRANCH: &str =
-    "agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
 const VERIFICATION_TIME_TEXT: &str = "2026-01-01T00:00:00Z";
+
+fn fixture_metadata(
+    upstream_path: &str,
+    base_oid: &str,
+    attempt: u32,
+    slug: &str,
+    branch_repository_token: &str,
+) -> FixtureRepositoryMetadata {
+    FixtureRepositoryMetadata {
+        task_id: TASK_ID.to_string(),
+        run_id: RUN_ID.to_string(),
+        attempt,
+        repository_id: REPOSITORY_ID.to_string(),
+        slug: slug.to_string(),
+        branch_repository_token: branch_repository_token.to_string(),
+        base_oid: base_oid.to_string(),
+        upstream_url: upstream_path.to_string(),
+    }
+}
+
+fn derive_branch(
+    upstream_path: &str,
+    base_oid: &str,
+    attempt: u32,
+    slug: &str,
+    branch_repository_token: &str,
+) -> Result<xfeat_git::branch::ResolvedExpectedBranch, TestError> {
+    Ok(BranchResolver::new().resolve(&fixture_metadata(
+        upstream_path,
+        base_oid,
+        attempt,
+        slug,
+        branch_repository_token,
+    ))?)
+}
+
+fn config_fixture_metadata(
+    config: &GatewayConfig,
+    upstream_path: &str,
+    base_oid: &str,
+) -> FixtureRepositoryMetadata {
+    FixtureRepositoryMetadata {
+        task_id: config.task_id.clone(),
+        run_id: config.run_id.clone(),
+        attempt: config.attempt,
+        repository_id: config.repository_id.clone(),
+        slug: config.slug.clone(),
+        branch_repository_token: config.branch_repository_token.clone(),
+        base_oid: base_oid.to_string(),
+        upstream_url: upstream_path.to_string(),
+    }
+}
+
+fn apply_resolved_metadata(
+    config: &GatewayConfig,
+    upstream_path: &str,
+    base_oid: &str,
+) -> Result<GatewayConfig, TestError> {
+    let metadata = config_fixture_metadata(config, upstream_path, base_oid);
+    let resolved = BranchResolver::new().resolve(&metadata)?;
+    let mut adjusted = config.clone();
+    adjusted.upstream_path = upstream_path.to_string();
+    adjusted.base_oid = base_oid.to_string();
+    adjusted.expected_branch_name = resolved.expected_branch_name;
+    adjusted.expected_refname = resolved.expected_refname;
+    Ok(adjusted)
+}
+
+fn expected_refname_for_config(config: &GatewayConfig) -> Result<String, TestError> {
+    let metadata = config_fixture_metadata(config, &config.upstream_path, &config.base_oid);
+    Ok(BranchResolver::new().resolve(&metadata)?.expected_refname)
+}
 
 fn test_error(message: impl Into<String>) -> TestError {
     Box::new(std::io::Error::other(message.into()))
@@ -81,12 +152,18 @@ fn gateway_config(
     rejected_verification_keys: Vec<SshBotKeyRecord>,
 ) -> Result<GatewayConfig, TestError> {
     let trusted = identity("XFeat Bot", "bot@xfeat.invalid")?;
+    let metadata = fixture_metadata(upstream_path, base_oid, 0, "repository", "repository");
+    let resolved = BranchResolver::new().resolve(&metadata)?;
     Ok(GatewayConfig {
         organization_id: ORGANIZATION_ID.to_string(),
         repository_id: REPOSITORY_ID.to_string(),
-        run_id: RUN_ID.to_string(),
-        attempt: 0,
-        expected_refname: EXPECTED_REFNAME.to_string(),
+        task_id: metadata.task_id,
+        run_id: metadata.run_id,
+        slug: metadata.slug,
+        branch_repository_token: metadata.branch_repository_token,
+        attempt: metadata.attempt,
+        expected_branch_name: resolved.expected_branch_name,
+        expected_refname: resolved.expected_refname,
         base_oid: base_oid.to_string(),
         expected_upstream_oid: ZERO_OID.to_string(),
         upstream_path: upstream_path.to_string(),
@@ -358,6 +435,9 @@ struct PushFixture {
     tree: String,
     config_path: PathBuf,
     upstream_path: String,
+    metadata: FixtureRepositoryMetadata,
+    expected_branch_name: String,
+    expected_refname: String,
 }
 
 impl PushFixture {
@@ -403,9 +483,8 @@ impl PushFixture {
             &gateway_bare,
             &["config", "receive.advertisePushOptions", "true"],
         )?;
-        let mut initial = config.clone();
-        initial.upstream_path = upstream_bare.to_string_lossy().into_owned();
-        initial.base_oid = base_oid.clone();
+        let metadata = config_fixture_metadata(config, &upstream_bare.to_string_lossy(), &base_oid);
+        let initial = apply_resolved_metadata(config, &upstream_bare.to_string_lossy(), &base_oid)?;
         let config_path = gateway_bare.join("xf7-gateway.conf");
         fs::write(&config_path, initial.to_text())?;
         let hook_bin = gateway_hook_binary()?;
@@ -433,7 +512,16 @@ impl PushFixture {
         run_git(&guest, &["config", "user.name", "XFeat Bot"])?;
         run_git(&guest, &["config", "user.email", "bot@xfeat.invalid"])?;
         run_git(&guest, &["config", "maintenance.auto", "false"])?;
-        run_git(&guest, &["checkout", "-q", "-b", BRANCH, &base_oid])?;
+        run_git(
+            &guest,
+            &[
+                "checkout",
+                "-q",
+                "-b",
+                &initial.expected_branch_name,
+                &base_oid,
+            ],
+        )?;
         let tree = run_git(&guest, &["rev-parse", &format!("{base_oid}^{{tree}}")])?;
         Ok(Self {
             _temp: temp,
@@ -444,13 +532,14 @@ impl PushFixture {
             tree,
             config_path,
             upstream_path: initial.upstream_path,
+            metadata,
+            expected_branch_name: initial.expected_branch_name,
+            expected_refname: initial.expected_refname,
         })
     }
 
     fn write_config(&self, config: &GatewayConfig) -> Result<(), TestError> {
-        let mut adjusted = config.clone();
-        adjusted.upstream_path = self.upstream_path.clone();
-        adjusted.base_oid = self.base_oid.clone();
+        let mut adjusted = apply_resolved_metadata(config, &self.upstream_path, &self.base_oid)?;
         adjusted.expected_upstream_oid =
             self.upstream_oid()?.unwrap_or_else(|| ZERO_OID.to_string());
         fs::write(&self.config_path, adjusted.to_text())?;
@@ -458,18 +547,28 @@ impl PushFixture {
     }
 
     fn push_raw(&self, raw_commit: &str) -> Result<(bool, String, String), TestError> {
+        self.push_raw_to_ref(raw_commit, &self.expected_refname)
+    }
+
+    fn push_raw_to_ref(
+        &self,
+        raw_commit: &str,
+        refname: &str,
+    ) -> Result<(bool, String, String), TestError> {
         let oid = create_object(&self.guest, raw_commit)?;
-        run_git(&self.guest, &["update-ref", EXPECTED_REFNAME, &oid])?;
-        let refspec = format!("{oid}:{EXPECTED_REFNAME}");
+        run_git(&self.guest, &["update-ref", refname, &oid])?;
+        let refspec = format!("{oid}:{refname}");
         let (ok, output) = push_attempt(&self.guest, &self.gateway_bare, &[&refspec], &[])?;
         Ok((ok, output, oid))
     }
 
     fn upstream_oid(&self) -> Result<Option<String>, TestError> {
-        let (ok, output) = run_git_status(
-            &self.upstream_bare,
-            &["rev-parse", "--verify", EXPECTED_REFNAME],
-        )?;
+        self.upstream_oid_for_ref(&self.expected_refname)
+    }
+
+    fn upstream_oid_for_ref(&self, refname: &str) -> Result<Option<String>, TestError> {
+        let (ok, output) =
+            run_git_status(&self.upstream_bare, &["rev-parse", "--verify", refname])?;
         if !ok {
             return Ok(None);
         }
@@ -489,7 +588,6 @@ impl PushFixture {
 
 #[test]
 fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks() -> TestResult {
-    assert!(EXPECTED_REFNAME.contains(TASK_ID));
     let temp = tempfile::tempdir()?;
     let upstream_bare = temp.path().join("upstream.git");
     let upstream_work = temp.path().join("upstream-work");
@@ -536,7 +634,12 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
 
     let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
     let config = default_config(&upstream_bare.to_string_lossy(), &base_oid, true)?;
-    let expected_reference = EXPECTED_REFNAME.to_string();
+    assert!(config.expected_refname.contains(TASK_ID));
+    assert_eq!(
+        config.expected_refname,
+        expected_refname_for_config(&config)?
+    );
+    let expected_reference = config.expected_refname.clone();
     let config_path = gateway_bare.join("xf7-gateway.conf");
     fs::write(&config_path, config.to_text())?;
     let hook_bin = gateway_hook_binary()?;
@@ -565,7 +668,16 @@ fn gateway_accepts_signed_fast_forward_and_blocks_bypass_and_publication_attacks
     run_git(&guest, &["config", "user.name", "XFeat Bot"])?;
     run_git(&guest, &["config", "user.email", "bot@xfeat.invalid"])?;
     run_git(&guest, &["config", "maintenance.auto", "false"])?;
-    run_git(&guest, &["checkout", "-q", "-b", BRANCH, &base_oid])?;
+    run_git(
+        &guest,
+        &[
+            "checkout",
+            "-q",
+            "-b",
+            &config.expected_branch_name,
+            &base_oid,
+        ],
+    )?;
     fs::write(guest.join("base.txt"), "changed by signed commit\n")?;
     run_git(&guest, &["add", "base.txt"])?;
     let tree = run_git(&guest, &["write-tree"])?;
@@ -1247,6 +1359,192 @@ fn gateway_rejects_malformed_commit_gpgsig_variant_and_sha256_oid() -> TestResul
     );
     if zero_oid_error.is_ok() {
         return Err(test_error("zero commit oid unexpectedly accepted"));
+    }
+    Ok(())
+}
+
+#[test]
+fn gateway_attempt_sensitivity_rejects_old_attempt_and_accepts_current_attempt() -> TestResult {
+    let trusted = "XFeat Bot <bot@xfeat.invalid>";
+    let key = BotSigningKey::from_seed("bot@xfeat", [7_u8; 32])?;
+    let base_config = default_config("/tmp/unused-upstream.git", PARENT_OID_PLACEHOLDER, true)?;
+    let zero = derive_branch(
+        "/tmp/unused-upstream.git",
+        PARENT_OID_PLACEHOLDER,
+        0,
+        "repository",
+        "repository",
+    )?;
+    let one = derive_branch(
+        "/tmp/unused-upstream.git",
+        PARENT_OID_PLACEHOLDER,
+        1,
+        "repository",
+        "repository",
+    )?;
+    let two = derive_branch(
+        "/tmp/unused-upstream.git",
+        PARENT_OID_PLACEHOLDER,
+        2,
+        "repository",
+        "repository",
+    )?;
+    assert_ne!(zero.expected_refname, one.expected_refname);
+    assert_ne!(one.expected_refname, two.expected_refname);
+    assert!(one.expected_refname.ends_with("/1/repository"));
+
+    let mut attempt_one = base_config;
+    attempt_one.attempt = 1;
+    let attempt_one = apply_resolved_metadata(
+        &attempt_one,
+        "/tmp/unused-upstream.git",
+        PARENT_OID_PLACEHOLDER,
+    )?;
+    let fixture = PushFixture::new(&attempt_one)?;
+    assert_eq!(fixture.expected_refname, one.expected_refname);
+    assert_eq!(fixture.expected_branch_name, one.expected_branch_name);
+    let old_ref = derive_branch(
+        &fixture.upstream_path,
+        &fixture.base_oid,
+        0,
+        &fixture.metadata.slug,
+        &fixture.metadata.branch_repository_token,
+    )?
+    .expected_refname;
+    assert!(old_ref.ends_with("/0/repository"));
+
+    let old_attempt_payload = format!(
+        "{ZERO_OID} {} {old_ref}\n",
+        "0123456789abcdef0123456789abcdef01234567"
+    );
+    let mut old_attempt_frame = format!("{:04x}", old_attempt_payload.len() + 4).into_bytes();
+    old_attempt_frame.extend_from_slice(old_attempt_payload.as_bytes());
+    let admission = attempt_one.admit_receive_pack(
+        std::io::Cursor::new(old_attempt_frame),
+        &CapabilitySet::gateway_default(),
+        &PktLineLimits::default(),
+        &NoopGitAuditHook,
+    );
+    match admission {
+        Err(xfeat_git::GitError::ProtocolViolation(rejection)) => {
+            assert_eq!(rejection.kind(), ProtocolViolationKind::UnexpectedRefname);
+            assert_eq!(rejection.audit_submitted_refname(), Some(old_ref.as_str()));
+        }
+        Err(other) => {
+            return Err(test_error(format!(
+                "old attempt admission expected UnexpectedRefname, got {other:?}"
+            )));
+        }
+        Ok(_) => return Err(test_error("old attempt admission unexpectedly accepted")),
+    }
+
+    let old_unsigned = unsigned_commit(
+        &fixture.tree,
+        Some(&fixture.base_oid),
+        trusted,
+        trusted,
+        "old attempt",
+    );
+    let old_signed = signed_commit(&old_unsigned, &key)?;
+    let (ok, output, _) = fixture.push_raw_to_ref(&old_signed, &old_ref)?;
+    if ok {
+        return Err(test_error("old attempt push unexpectedly succeeded"));
+    }
+    if !output.contains("ref mapping mismatch") {
+        return Err(test_error(format!(
+            "unexpected old attempt rejection: {output}"
+        )));
+    }
+    if fixture.upstream_oid_for_ref(&old_ref)?.is_some() {
+        return Err(test_error("old attempt push changed upstream"));
+    }
+    if fixture.upstream_oid()?.is_some() {
+        return Err(test_error("old attempt push changed current branch"));
+    }
+
+    let current_unsigned = unsigned_commit(
+        &fixture.tree,
+        Some(&fixture.base_oid),
+        trusted,
+        trusted,
+        "attempt one",
+    );
+    let current_signed = signed_commit(&current_unsigned, &key)?;
+    let (ok, output, oid) = fixture.push_raw(&current_signed)?;
+    if !ok {
+        return Err(test_error(format!("current attempt push failed: {output}")));
+    }
+    if fixture.upstream_oid()?.as_deref() != Some(oid.as_str()) {
+        return Err(test_error("current attempt push did not publish"));
+    }
+    if fixture.upstream_oid_for_ref(&old_ref)?.is_some() {
+        return Err(test_error("current attempt push created old attempt ref"));
+    }
+    Ok(())
+}
+
+#[test]
+fn gateway_config_fails_closed_on_wrong_token_slug_and_missing_metadata() -> TestResult {
+    let config = default_config("/tmp/unused-upstream.git", PARENT_OID_PLACEHOLDER, true)?;
+    let mut wrong_slug = config.clone();
+    wrong_slug.slug = "..".to_string();
+    assert_eq!(
+        wrong_slug.validate(),
+        Err(xfeat_git::GitError::InvalidConfig(
+            "invalid slug".to_string()
+        ))
+    );
+    assert_eq!(
+        GatewayConfig::from_text(&wrong_slug.to_text()),
+        Err(xfeat_git::GitError::InvalidConfig(
+            "invalid slug".to_string()
+        ))
+    );
+
+    let mut wrong_token = config.clone();
+    wrong_token.branch_repository_token = "wrong-token".to_string();
+    assert_eq!(
+        wrong_token.validate(),
+        Err(xfeat_git::GitError::InvalidConfig(
+            "invalid branch_repository_token".to_string()
+        ))
+    );
+    assert_eq!(
+        GatewayConfig::from_text(&wrong_token.to_text()),
+        Err(xfeat_git::GitError::InvalidConfig(
+            "invalid branch_repository_token".to_string()
+        ))
+    );
+
+    let mut empty_task = config.clone();
+    empty_task.task_id = String::new();
+    assert_eq!(
+        empty_task.validate(),
+        Err(xfeat_git::GitError::InvalidConfig(
+            "invalid task_id".to_string()
+        ))
+    );
+    assert_eq!(
+        GatewayConfig::from_text(&empty_task.to_text()),
+        Err(xfeat_git::GitError::InvalidConfig(
+            "invalid task_id".to_string()
+        ))
+    );
+
+    let text = config.to_text();
+    for key in ["task_id", "slug", "branch_repository_token", "attempt"] {
+        let missing: String = text
+            .lines()
+            .filter(|line| !line.starts_with(&format!("{key}=")))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(
+            GatewayConfig::from_text(&missing),
+            Err(xfeat_git::GitError::InvalidConfig(format!(
+                "missing config key: {key}"
+            ))),
+            "{key}"
+        );
     }
     Ok(())
 }
