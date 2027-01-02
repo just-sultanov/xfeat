@@ -36,6 +36,7 @@ use crate::branch::{
     is_forbidden_namespace, is_git_oid, is_strict_refname, is_valid_branch_repository_token_syntax,
     is_valid_repository_slug, resolve_repository_branch,
 };
+use crate::pack_staging::{PackStager, StagingCancellation, ValidatedPackStaging};
 use crate::pkt_line::{AdmittedReceivePack, CapabilitySet, PktLineLimits, ProtocolRejection};
 
 /// The all-zero Git object ID used for branch creation and deletion.
@@ -483,6 +484,33 @@ impl GatewayConfig {
             Err(rejection) => {
                 emit_protocol_push_reject(self, &rejection, audit_hook);
                 Err(GitError::ProtocolViolation(rejection))
+            }
+        }
+    }
+
+    /// Consumes one #195 admitted command list and stages/validates its raw pack
+    /// stream in an isolated organization-scoped temporary object store.
+    ///
+    /// Emits one best-effort `git_gateway.push_reject` with
+    /// `reason_code = pack_rejected` for every `PackRejected` staging failure;
+    /// returns `GitError::PackStaging(error)`. Configuration, host-Git,
+    /// staging-I/O and pack-reader I/O errors emit no event.
+    pub fn stage_admitted_pack<R: Read>(
+        &self,
+        admitted: AdmittedReceivePack<R>,
+        stager: &PackStager,
+        cancellation: &StagingCancellation,
+        audit_hook: &dyn GitAuditHook,
+    ) -> Result<ValidatedPackStaging, GitError> {
+        self.validate()?;
+        let pack_stream = admitted.into_pack_stream();
+        match stager.stage_pack_stream(&self.organization_id, pack_stream, cancellation) {
+            Ok(staged) => Ok(staged),
+            Err(error) => {
+                if error.is_push_rejection() {
+                    emit_pack_push_reject(self, audit_hook);
+                }
+                Err(GitError::PackStaging(error))
             }
         }
     }
@@ -1231,6 +1259,30 @@ fn emit_protocol_push_reject(
         expected_refname: Some(config.expected_refname.clone()),
         submitted_refname: rejection.audit_submitted_refname().map(str::to_owned),
         reason_code: Some(rejection.reason_code()),
+        ..GitAuditMetadata::default()
+    };
+    let event = GitAuditEvent {
+        organization_id: config.organization_id.clone(),
+        action: GitAuditAction::GitGatewayPushReject,
+        decision: GitAuditDecision::Deny,
+        resource_type: GitAuditResourceType::Repository,
+        resource_id: config.repository_id.clone(),
+        metadata,
+    };
+    if event.validate().is_ok() {
+        let _ = audit_hook.emit(&event);
+    }
+}
+
+fn emit_pack_push_reject(config: &GatewayConfig, audit_hook: &dyn GitAuditHook) {
+    let metadata = GitAuditMetadata {
+        repository_id: Some(config.repository_id.clone()),
+        run_id: Some(config.run_id.clone()),
+        attempt: Some(config.attempt),
+        fencing_token: Some(config.fencing_token),
+        change_set_id: Some(config.change_set_id.clone()),
+        expected_refname: Some(config.expected_refname.clone()),
+        reason_code: Some(GitAuditReasonCode::PackRejected),
         ..GitAuditMetadata::default()
     };
     let event = GitAuditEvent {

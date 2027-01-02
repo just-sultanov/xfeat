@@ -11,6 +11,9 @@
 //!   third-party hosts.
 //! - [`pkt_line`] parses the bounded `git-receive-pack` advertisement and
 //!   command list and rejects protocol-phase violations before pack reading.
+//! - [`pack_staging`] stages admitted pack streams in an isolated
+//!   organization-scoped temporary object store with streaming limits, host
+//!   `git index-pack --strict` validation and cleanup.
 
 use std::fmt;
 
@@ -20,6 +23,7 @@ pub mod branch;
 pub mod gateway;
 pub mod lfs;
 pub mod materialize;
+pub mod pack_staging;
 pub mod pkt_line;
 
 /// Unified error category for the `xfeat-git` spike.
@@ -51,6 +55,7 @@ pub enum GitError {
     LfsRedirectBlocked(u16),
     InvalidConfig(String),
     ProtocolViolation(ProtocolRejection),
+    PackStaging(crate::pack_staging::PackStagingError),
 }
 
 impl fmt::Display for GitError {
@@ -109,6 +114,7 @@ impl fmt::Display for GitError {
                 "receive-pack protocol violation: {}",
                 rejection.kind().as_str()
             ),
+            Self::PackStaging(error) => write!(formatter, "pack staging failed: {error}"),
         }
     }
 }
@@ -124,5 +130,11 @@ impl From<std::io::Error> for GitError {
 impl From<ProtocolRejection> for GitError {
     fn from(rejection: ProtocolRejection) -> Self {
         Self::ProtocolViolation(rejection)
+    }
+}
+
+impl From<crate::pack_staging::PackStagingError> for GitError {
+    fn from(error: crate::pack_staging::PackStagingError) -> Self {
+        Self::PackStaging(error)
     }
 }
