@@ -803,7 +803,7 @@ paths:
         organization secret is shared with the new project via
         `shareable_with_project_ids`; inherited organization/floor bindings are
         validated at their own save points and re-checked fail-closed by
-        `FetchRunSecrets`.
+        `FetchRunSecrets`. `require_signed_commits` is an optional nullable boolean (default `false`) on the XTDB `projects` document; only the server-side project API sets it (gateway configuration, environment and guest input cannot override it). Runtime enforcement and contract tests are owned by #202.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -866,7 +866,7 @@ paths:
         unauthorized or outside the referenced secret's `allowed_hosts`
         returns `422 SECRET_PROXY_TARGET_NOT_ALLOWED`; inherited
         organization/floor bindings are re-checked fail-closed by
-        `FetchRunSecrets`.
+        `FetchRunSecrets`. `require_signed_commits` is a nullable boolean on the XTDB `projects` document (initial default `false`); `project_admin+` on the project or `organization_admin+` may change it, omitted or `null` leaves the value unchanged, and gateway configuration, environment or guest input cannot override it. Runtime enforcement and contract tests are owned by #202.
       parameters:
         - $ref: "#/components/parameters/idempotency_key"
       requestBody:
@@ -3427,6 +3427,7 @@ components:
         - display_name
         - status
         - require_attested_sandbox
+        - require_signed_commits
         - sandbox_policy
         - created_by_organization_member_id
       properties:
@@ -3448,6 +3449,15 @@ components:
           enum: [active, archived]
         require_attested_sandbox:
           type: boolean
+        require_signed_commits:
+          type: boolean
+          default: false
+          description: |
+            Project policy stored on the XTDB `projects` document. Defaults to
+            `false`; set by the server-side project API only and copied into the
+            run-scoped `RunGitPolicySnapshot`. Gateway configuration, environment
+            and guest input cannot override it. Runtime enforcement and contract
+            tests are owned by #202.
         sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
         created_by_organization_member_id:
@@ -3482,6 +3492,12 @@ components:
           format: uuid
         require_attested_sandbox:
           type: [boolean, "null"]
+        require_signed_commits:
+          type: [boolean, "null"]
+          description: |
+            Optional; omitted or `null` creates the project with the default
+            `false`. Writable by `organization_admin+`; server-side only. Runtime
+            enforcement and contract tests are owned by #202.
         sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
     UpdateProjectRequest:
@@ -3498,6 +3514,14 @@ components:
           enum: [active, archived, null]
         require_attested_sandbox:
           type: [boolean, "null"]
+        require_signed_commits:
+          type: [boolean, "null"]
+          description: |
+            Optional nullable update: `true`/`false` sets the XTDB `projects`
+            policy (initial default `false`); omitted or `null` leaves the current
+            value unchanged. Requires `project_admin+` on the project or
+            `organization_admin+`. Runtime enforcement and contract tests are
+            owned by #202.
         sandbox_policy:
           $ref: "#/components/schemas/SandboxPolicy"
     Team:

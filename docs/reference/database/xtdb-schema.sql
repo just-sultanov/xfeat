@@ -80,6 +80,7 @@ INSERT INTO projects RECORDS {
     display_name: 'Endpoint Agent Core',
     status: 'active',
     require_attested_sandbox: true, -- true forbids routing project tasks to unattested personal_local nodes
+    require_signed_commits: false, -- XTDB projects is the server-side authority; default false; create requires organization_admin+; update requires project_admin+ on the project or organization_admin+ through the project API; copied into RunGitPolicySnapshot; runtime enforcement #202
     sandbox_policy: '{"isolation":{"required_isolation_tier":"microvm","allow_nested_docker":false},"network":{"default":"deny","egress_allowlist":["api.anthropic.com:443","git.internal:443"]},"resources":{"cpu_cores":4,"memory_mb":8192,"pids_limit":256}}',
     created_by_organization_member_id: UUID '0193f1a0-4100-7000-8000-000000000001'
 };
@@ -401,6 +402,37 @@ INSERT INTO audit_events RECORDS {
 -- metadata = the same non-secret payload) in the same XTDB transaction that unlinks XTDB policy
 -- bindings/repository references, before the PostgreSQL transaction unlinks PG references and
 -- deletes the secret row. No secret value ever appears in these events or metadata.
+-- XF-27 Git gateway, SSH signing and bot-key audit metadata (ADR-0026; emitted host-side via GitAuditHook,
+-- never by direct DB write from host proxies; persistence #30, OTel/log sinks #57, retention/WORM/erasure review #43):
+-- actions (fixed decision): git_gateway.push_accept (allow), git_gateway.push_reject (deny),
+-- git_gateway.lease_refuse (deny), git_gateway.signature_refuse (deny), ssh_signing.sign (allow),
+-- ssh_signing.refuse (deny), ssh_bot_key.generate (allow), ssh_bot_key.rotate (allow),
+-- ssh_bot_key.retire (allow), ssh_bot_key.revoke (allow), git_lfs.block (deny);
+-- metadata allowlist (14 fields): repository_id, run_id, attempt, fencing_token, change_set_id,
+-- expected_refname, submitted_refname, reason_code, key_id, algorithm, key_status, verify_until,
+-- commit_oid, destination_class;
+-- validator: rejects malformed canonical lowercase UUIDv7 IDs, fencing_token < 0; attempt is zero-based
+-- (>= 0; attempt = 0 is accepted and a negative value is unrepresentable in Option<u32>),
+-- non-40-lowercase-hex commit_oid, invalid RFC 3339 Z verify_until, non-canonical expected_refname,
+-- and submitted_refname outside the bounded legal Git refname grammar or over max_refname_bytes = 256;
+-- invalid or oversized guest refnames are omitted before emit; ssh_bot_key.rotate carries key_status
+-- active with required verify_until (previous-key deadline) as the explicit verify_only pair-rule exception;
+-- closed reason_code sets: git_gateway.push_reject (binding_mismatch, refname_rejected,
+-- non_fast_forward, multiple_references_rejected, push_options_rejected, protocol_violation,
+-- pack_rejected, identity_mismatch, commit_rejected, upstream_push_failed),
+-- git_gateway.lease_refuse (lease_expired, fencing_token_changed, attempt_changed,
+-- change_set_closed, repository_access_revoked, bot_key_revoked, policy_changed, snapshot_stale),
+-- git_gateway.signature_refuse (signature_missing, signature_invalid, key_expired, key_retired,
+-- key_revoked, key_unknown), ssh_signing.refuse (binding_mismatch, policy_mismatch,
+-- identity_mismatch, commit_already_signed, malformed_commit, commit_too_large, key_unavailable,
+-- signing_failed), git_lfs.block (non_https_destination, ssrf_blocked, redirect_blocked,
+-- destination_not_allowed, credential_policy_violation); push_accept, ssh_signing.sign,
+-- ssh_bot_key.generate, ssh_bot_key.rotate, ssh_bot_key.retire and ssh_bot_key.revoke have no reason_code;
+-- destination_class: repository_origin, same_origin_lfs, third_party_lfs,
+-- internal_egress_allowlist, fixture_local, prohibited; algorithm: ed25519-sha512;
+-- boundary: no secrets, key blobs, commit bodies/messages, author/committer names or emails,
+-- credentials, headers or full URLs; pseudonymous identifiers remain potentially personal data
+-- and no 0 PII claim is permitted; audit_events is not subject to ERASE by default.
 -- NOTE: audit_events are written to XTDB strictly append-only WITHOUT a synchronous serialization point (audit_chain_heads
 -- was removed from the hot path of domain transactions to exclude write contention and a flood of ASSERT rollbacks).
 -- Sequential chaining of the hash chain (prev_hash -> event_hash) and the Ed25519 signature are performed in WormAuditExporter
