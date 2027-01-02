@@ -8725,7 +8725,9 @@ name = "xfeat-git"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "flate2",
  "proptest",
+ "sha1",
  "tar",
  "tempfile",
  "uuid",

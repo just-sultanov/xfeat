@@ -37,6 +37,7 @@ chrono = { version = "0.4.46", default-features = false, features = ["clock", "s
 ciborium = "0.2.2"
 deadpool-postgres = "0.15.0"
 ed25519-dalek = "2.2.0"
+flate2 = "=1.2.0"
 getrandom = "0.4.4"
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
@@ -58,6 +59,7 @@ prost-types = "0.14.6"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_bytes = "0.11.19"
 serde_json = "1.0.157"
+sha1 = "=0.11.0"
 sha2 = "0.11.3"
 socket2 = { version = "0.6.7", features = ["all"] }
 sqlx = { version = "0.9.1", default-features = false, features = [
