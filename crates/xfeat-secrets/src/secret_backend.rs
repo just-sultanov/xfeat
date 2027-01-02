@@ -29,6 +29,7 @@ pub const WRAPPED_DEK_BYTES: usize = GCM_NONCE_BYTES + AES_256_KEY_BYTES + GCM_T
 const DOMAIN_SECRETS: &[u8] = b"xfeat.secret.aad.v1.secrets";
 const DOMAIN_USER_PROVIDER_CREDENTIALS: &[u8] = b"xfeat.secret.aad.v1.user_provider_credentials";
 const DOMAIN_SUBJECT_S3_KEYS: &[u8] = b"xfeat.secret.aad.v1.subject_s3_keys";
+const DOMAIN_SSH_BOT_KEY: &[u8] = b"xfeat.secret.aad.v1.ssh_bot_key";
 
 /// Domain-separated AAD for encrypted rows.
 ///
@@ -56,6 +57,11 @@ pub enum SecretAad {
         organization_member_id: Uuid,
         key_version: u32,
     },
+    SshBotKey {
+        organization_id: Uuid,
+        key_id: Uuid,
+        key_version: u32,
+    },
 }
 
 impl SecretAad {
@@ -63,7 +69,8 @@ impl SecretAad {
         match self {
             Self::Secrets { key_version, .. }
             | Self::UserProviderCredentials { key_version, .. }
-            | Self::SubjectS3Keys { key_version, .. } => *key_version,
+            | Self::SubjectS3Keys { key_version, .. }
+            | Self::SshBotKey { key_version, .. } => *key_version,
         }
     }
 
@@ -102,6 +109,15 @@ impl SecretAad {
                 organization_member_id: *organization_member_id,
                 key_version,
             },
+            Self::SshBotKey {
+                organization_id,
+                key_id,
+                ..
+            } => Self::SshBotKey {
+                organization_id: *organization_id,
+                key_id: *key_id,
+                key_version,
+            },
         }
     }
 
@@ -111,6 +127,7 @@ impl SecretAad {
             Self::Secrets { .. } => DOMAIN_SECRETS,
             Self::UserProviderCredentials { .. } => DOMAIN_USER_PROVIDER_CREDENTIALS,
             Self::SubjectS3Keys { .. } => DOMAIN_SUBJECT_S3_KEYS,
+            Self::SshBotKey { .. } => DOMAIN_SSH_BOT_KEY,
         }
     }
 
@@ -150,6 +167,15 @@ impl SecretAad {
             } => {
                 output.extend_from_slice(organization_id.as_bytes());
                 output.extend_from_slice(organization_member_id.as_bytes());
+                output.extend_from_slice(&key_version.to_be_bytes());
+            }
+            Self::SshBotKey {
+                organization_id,
+                key_id,
+                key_version,
+            } => {
+                output.extend_from_slice(organization_id.as_bytes());
+                output.extend_from_slice(key_id.as_bytes());
                 output.extend_from_slice(&key_version.to_be_bytes());
             }
         }
@@ -709,6 +735,14 @@ mod tests {
         }
     }
 
+    fn ssh_bot_key_aad(version: u32) -> SecretAad {
+        SecretAad::SshBotKey {
+            organization_id: Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0001),
+            key_id: Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0007),
+            key_version: version,
+        }
+    }
+
     fn decrypt_fails(backend: &PgEnvelopeSecretBackend, record: &EncryptedSecret, aad: &SecretAad) {
         assert!(
             backend.decrypt_secret(aad, record).is_err(),
@@ -721,20 +755,67 @@ mod tests {
         let secrets = secrets_aad(1);
         let credentials = credentials_aad(1);
         let subject = subject_aad(1);
+        let ssh_bot_key = ssh_bot_key_aad(1);
         assert_eq!(secrets.encode(), secrets_aad(1).encode());
         assert_eq!(secrets.domain_tag(), DOMAIN_SECRETS);
         assert_eq!(credentials.domain_tag(), DOMAIN_USER_PROVIDER_CREDENTIALS);
         assert_eq!(subject.domain_tag(), DOMAIN_SUBJECT_S3_KEYS);
-        assert_ne!(secrets.domain_tag(), credentials.domain_tag());
-        assert_ne!(secrets.domain_tag(), subject.domain_tag());
-        assert_ne!(credentials.domain_tag(), subject.domain_tag());
-        assert_ne!(secrets.encode(), credentials.encode());
-        assert_ne!(secrets.encode(), subject.encode());
-        assert_ne!(credentials.encode(), subject.encode());
+        assert_eq!(ssh_bot_key.domain_tag(), DOMAIN_SSH_BOT_KEY);
+        assert_eq!(ssh_bot_key.encode(), ssh_bot_key_aad(1).encode());
+        assert_eq!(ssh_bot_key.key_version(), 1);
+        assert_eq!(ssh_bot_key.with_key_version(2).key_version(), 2);
+        assert_ne!(
+            ssh_bot_key.encode(),
+            ssh_bot_key.with_key_version(2).encode()
+        );
+        assert_eq!(ssh_bot_key.encode(), {
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&(DOMAIN_SSH_BOT_KEY.len() as u32).to_be_bytes());
+            expected.extend_from_slice(DOMAIN_SSH_BOT_KEY);
+            expected.extend_from_slice(
+                Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0001).as_bytes(),
+            );
+            expected.extend_from_slice(
+                Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0007).as_bytes(),
+            );
+            expected.extend_from_slice(&1_u32.to_be_bytes());
+            expected
+        });
+
+        match ssh_bot_key.with_key_version(2) {
+            SecretAad::SshBotKey {
+                organization_id,
+                key_id,
+                key_version,
+            } => {
+                assert_eq!(
+                    organization_id,
+                    Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0001)
+                );
+                assert_eq!(
+                    key_id,
+                    Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0007)
+                );
+                assert_eq!(key_version, 2);
+            }
+            _ => {
+                return Err(SecretBackendError::Configuration(
+                    "unexpected variant".into(),
+                ));
+            }
+        }
+        let all = [secrets, credentials, subject, ssh_bot_key];
+        for (index, source) in all.iter().enumerate() {
+            for (other_index, target) in all.iter().enumerate() {
+                if index != other_index {
+                    assert_ne!(source.domain_tag(), target.domain_tag());
+                    assert_ne!(source.encode(), target.encode());
+                }
+            }
+        }
 
         let backend = backend(&[(1, 0x11)], 1)?;
         let plaintext = b"same plaintext across domains";
-        let all = [secrets, credentials, subject];
         for source in &all {
             let record = backend.encrypt_secret(source, plaintext)?;
             for target in &all {
@@ -748,6 +829,24 @@ mod tests {
                 }
             }
         }
+        let ssh_record = backend.encrypt_secret(&ssh_bot_key_aad(1), plaintext)?;
+        assert_eq!(
+            backend.decrypt_secret(&secrets_aad(1), &ssh_record),
+            Err(SecretBackendError::AuthenticationFailed)
+        );
+        assert_eq!(
+            backend.decrypt_secret(&credentials_aad(1), &ssh_record),
+            Err(SecretBackendError::AuthenticationFailed)
+        );
+        assert_eq!(
+            backend.decrypt_secret(&subject_aad(1), &ssh_record),
+            Err(SecretBackendError::AuthenticationFailed)
+        );
+        let secrets_record = backend.encrypt_secret(&secrets_aad(1), plaintext)?;
+        assert_eq!(
+            backend.decrypt_secret(&ssh_bot_key_aad(1), &secrets_record),
+            Err(SecretBackendError::AuthenticationFailed)
+        );
         Ok(())
     }
 
@@ -886,13 +985,41 @@ mod tests {
         for mutated in &subject_mutations {
             decrypt_fails(&backend, &record, mutated);
         }
+
+        let ssh_bot_key = ssh_bot_key_aad(1);
+        let record = backend.encrypt_secret(&ssh_bot_key, plaintext)?;
+        let ssh_bot_key_mutations = [
+            SecretAad::SshBotKey {
+                organization_id: Uuid::from_u128(9),
+                key_id: Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0007),
+                key_version: 1,
+            },
+            SecretAad::SshBotKey {
+                organization_id: Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0001),
+                key_id: Uuid::from_u128(9),
+                key_version: 1,
+            },
+            SecretAad::SshBotKey {
+                organization_id: Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0001),
+                key_id: Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0007),
+                key_version: 2,
+            },
+        ];
+        for mutated in &ssh_bot_key_mutations {
+            decrypt_fails(&backend, &record, mutated);
+        }
         Ok(())
     }
 
     #[test]
     fn envelope_encrypt_decrypt_roundtrip_and_tamper() -> Result<(), SecretBackendError> {
         let backend = backend(&[(1, 0x33)], 1)?;
-        for aad in [secrets_aad(1), credentials_aad(1), subject_aad(1)] {
+        for aad in [
+            secrets_aad(1),
+            credentials_aad(1),
+            subject_aad(1),
+            ssh_bot_key_aad(1),
+        ] {
             let plaintext = b"roundtrip secret value";
             let record = backend.encrypt_secret(&aad, plaintext)?;
             assert_eq!(backend.decrypt_secret(&aad, &record)?.as_bytes(), plaintext);
@@ -981,6 +1108,22 @@ mod tests {
                 .as_bytes(),
             b"rotate-me"
         );
+
+        let ssh_bot_key_v1 = ssh_bot_key_aad(1);
+        let ssh_bot_key_old = old_backend.encrypt_secret(&ssh_bot_key_v1, b"ssh-key-canary")?;
+        let ssh_bot_key_rotated =
+            rotated_backend.rotate_secret(&ssh_bot_key_v1, &ssh_bot_key_old)?;
+        assert_eq!(ssh_bot_key_rotated.key_version, 2);
+        assert_eq!(
+            rotated_backend
+                .decrypt_secret(&ssh_bot_key_aad(2), &ssh_bot_key_rotated)?
+                .as_bytes(),
+            b"ssh-key-canary"
+        );
+        assert!(matches!(
+            rotated_backend.decrypt_secret(&secrets_aad(2), &ssh_bot_key_rotated),
+            Err(SecretBackendError::AuthenticationFailed)
+        ));
 
         let unknown_aad = secrets_aad(9);
         let mut unknown_record = old_record.clone();

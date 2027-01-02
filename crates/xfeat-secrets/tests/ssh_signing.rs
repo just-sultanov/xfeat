@@ -6,6 +6,14 @@ use std::os::unix::net::UnixListener;
 use std::process::{Command, Stdio};
 use std::thread;
 
+use chrono::{DateTime, Duration, Utc};
+use std::path::Path;
+use std::sync::Arc;
+use xfeat_secrets::{
+    BotKeyRing, BotKeyRotationRequest, GitAuditHook, InMemoryBotKeyStore, NoopGitAuditHook,
+    SshBotKeyError, SshBotKeyRejection, SshBotKeySigningKey, SshBotKeyStatus,
+    SshBotKeyVerificationError, base64_decode, base64_encode,
+};
 use xfeat_secrets::{
     BotSigningKey, ChangeSetState, CommitIdentity, PeerIdentity, SigningBinding, SigningPolicy,
     SshSigningProxy, TransportPeer, decode_signature_response, encode_signing_request,
@@ -411,5 +419,379 @@ message\n";
         return Err(test_error("decoded signature response differs"));
     }
     verify_ssh_git_signature(&proxy.key().public_key_blob(), raw_commit, &response)?;
+    Ok(())
+}
+
+fn ring_test_uuid(value: u128) -> uuid::Uuid {
+    uuid::Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0000 | value)
+}
+
+fn ring_test_now() -> Result<DateTime<Utc>, TestError> {
+    Ok(
+        DateTime::parse_from_rfc3339("2027-01-02T03:04:05.123456789Z")
+            .map_err(|error| test_error(error.to_string()))?
+            .with_timezone(&Utc),
+    )
+}
+
+fn ring_test_fixture(
+    organization_value: u128,
+) -> Result<(Arc<BotKeyRing>, CommitIdentity, DateTime<Utc>, uuid::Uuid), TestError> {
+    let store = Arc::new(InMemoryBotKeyStore::new());
+    let hook: Arc<dyn GitAuditHook> = Arc::new(NoopGitAuditHook);
+    let identity = CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?;
+    let organization_id = ring_test_uuid(organization_value);
+    Ok((
+        Arc::new(BotKeyRing::new(store, hook)),
+        identity,
+        ring_test_now()?,
+        organization_id,
+    ))
+}
+
+fn ssh_keygen_verify_output(
+    allowed_signers: &Path,
+    signature: &Path,
+    identity: &str,
+    namespace: &str,
+    payload: &[u8],
+) -> Result<std::process::Output, TestError> {
+    let mut child = Command::new("ssh-keygen")
+        .args(["-Y", "verify", "-f"])
+        .arg(allowed_signers)
+        .args(["-I", identity, "-n", namespace, "-s"])
+        .arg(signature)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        stdin.write_all(payload)?;
+    }
+    Ok(child.wait_with_output()?)
+}
+
+fn require_ssh_keygen_ok(
+    allowed_signers: &Path,
+    signature: &Path,
+    identity: &str,
+    namespace: &str,
+    payload: &[u8],
+) -> TestResult {
+    let output =
+        ssh_keygen_verify_output(allowed_signers, signature, identity, namespace, payload)?;
+    if !output.status.success() {
+        return Err(test_error(format!(
+            "ssh-keygen verify failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn ring_allowed_signers_passes_openssh_verify_and_wire_keeps_no_key_id() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let (ring, identity, now, organization_id) = ring_test_fixture(1)?;
+    let record = ring.generate(organization_id, identity, now)?;
+    assert_eq!(record.status, SshBotKeyStatus::Active);
+    let handle = ring.active_signing_key(organization_id)?;
+    let payload = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nring signing payload\n";
+    let signed = handle.sign_git_payload(payload);
+    verify_ssh_git_signature(&record.public_key_blob, payload, &signed.binary)?;
+    let verification = ring.verification_key_set(organization_id, now)?;
+    let verified = verification.verify_ssh_git_signature(payload, &signed.binary)?;
+    assert_eq!(verified.key_id, record.key_id);
+    assert_eq!(verified.status, SshBotKeyStatus::Active);
+    assert_eq!(
+        verification
+            .verify_ssh_git_signature(payload, &signed.binary)?
+            .key_id,
+        record.key_id
+    );
+
+    let allowed = ring.allowed_signers(organization_id, now)?;
+    let expected_prefix = "bot@xfeat.invalid namespaces=\"git\" ssh-ed25519 ";
+    let line = allowed
+        .strip_prefix(expected_prefix)
+        .and_then(|value| value.strip_suffix('\n'))
+        .ok_or_else(|| test_error(format!("unexpected allowed_signers line: {allowed:?}")))?;
+    assert_eq!(allowed.lines().count(), 1);
+    assert_eq!(base64_decode(line)?, record.public_key_blob);
+    let key_id_text = record.key_id.to_string();
+    assert!(!allowed.contains(&key_id_text));
+    assert!(
+        !signed
+            .binary
+            .windows(key_id_text.len())
+            .any(|window| window == key_id_text.as_bytes())
+    );
+    assert!(signed.binary.starts_with(b"SSHSIG"));
+
+    let payload_path = temp.path().join("payload");
+    let signature_path = temp.path().join("payload.sig");
+    let allowed_path = temp.path().join("allowed_signers");
+    fs::write(&payload_path, payload)?;
+    fs::write(&signature_path, &signed.armor)?;
+    fs::write(&allowed_path, &allowed)?;
+    require_ssh_keygen_ok(
+        &allowed_path,
+        &signature_path,
+        "bot@xfeat.invalid",
+        "git",
+        payload,
+    )?;
+    let wrong_namespace = ssh_keygen_verify_output(
+        &allowed_path,
+        &signature_path,
+        "bot@xfeat.invalid",
+        "ssh",
+        payload,
+    )?;
+    if wrong_namespace.status.success() {
+        return Err(test_error("ssh-keygen accepted a non-git namespace"));
+    }
+    let wrong_identity =
+        ssh_keygen_verify_output(&allowed_path, &signature_path, "XFeat Bot", "git", payload)?;
+    if wrong_identity.status.success() {
+        return Err(test_error(
+            "ssh-keygen accepted the identity name as principal",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn ring_rotation_overlap_openssh_and_fresh_ring_rechecks_retire_revoke_expiry() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let (ring, identity, now, organization_id) = ring_test_fixture(1)?;
+    let payload_a = b"payload signed by key A";
+    let payload_b = b"payload signed by key B";
+    let payload_c = b"payload signed by key C";
+    let payload_d = b"payload signed by key D";
+
+    let key_a = ring.generate(organization_id, identity.clone(), now)?;
+    let handle_a = ring.active_signing_key(organization_id)?;
+    let signed_a = handle_a.sign_git_payload(payload_a);
+
+    let rotate_default_at = now + Duration::days(1);
+    let outcome_a = ring.rotate(
+        BotKeyRotationRequest::new(organization_id, ring_test_uuid(0x100)),
+        rotate_default_at,
+    )?;
+    let deadline_a = outcome_a.previous_verify_until;
+    assert_eq!(deadline_a, rotate_default_at + Duration::days(30));
+    let key_b = outcome_a.new_active_key.clone();
+    let handle_b = ring.active_signing_key(organization_id)?;
+    let signed_b = handle_b.sign_git_payload(payload_b);
+
+    let rotate_custom_at = rotate_default_at + Duration::hours(1);
+    let outcome_b = ring.rotate(
+        BotKeyRotationRequest::new(organization_id, ring_test_uuid(0x101)).with_overlap_days(7),
+        rotate_custom_at,
+    )?;
+    let deadline_b = outcome_b.previous_verify_until;
+    assert_eq!(deadline_b, rotate_custom_at + Duration::days(7));
+    let key_c = outcome_b.new_active_key.clone();
+    let handle_c = ring.active_signing_key(organization_id)?;
+    let signed_c = handle_c.sign_git_payload(payload_c);
+
+    let records = ring.records(organization_id)?;
+    assert_eq!(records.len(), 3);
+    let record_a = records
+        .iter()
+        .find(|record| record.key_id == key_a.key_id)
+        .ok_or("missing key A")?;
+    assert_eq!(record_a.status, SshBotKeyStatus::VerifyOnly);
+    assert_eq!(record_a.verify_until, Some(deadline_a));
+    let record_b = records
+        .iter()
+        .find(|record| record.key_id == key_b.key_id)
+        .ok_or("missing key B")?;
+    assert_eq!(record_b.status, SshBotKeyStatus::VerifyOnly);
+    assert_eq!(record_b.verify_until, Some(deadline_b));
+
+    let combined_allowed = ring.allowed_signers(organization_id, rotate_custom_at)?;
+    assert_eq!(combined_allowed.lines().count(), 3);
+    assert!(!combined_allowed.contains(&key_a.key_id.to_string()));
+    assert!(!combined_allowed.contains(&key_b.key_id.to_string()));
+    assert!(!combined_allowed.contains(&key_c.key_id.to_string()));
+    let combined_path = temp.path().join("allowed-all");
+    fs::write(&combined_path, &combined_allowed)?;
+    let sig_a_path = temp.path().join("a.sig");
+    let sig_b_path = temp.path().join("b.sig");
+    let sig_c_path = temp.path().join("c.sig");
+    fs::write(&sig_a_path, &signed_a.armor)?;
+    fs::write(&sig_b_path, &signed_b.armor)?;
+    fs::write(&sig_c_path, &signed_c.armor)?;
+    require_ssh_keygen_ok(
+        &combined_path,
+        &sig_a_path,
+        "bot@xfeat.invalid",
+        "git",
+        payload_a,
+    )?;
+    require_ssh_keygen_ok(
+        &combined_path,
+        &sig_b_path,
+        "bot@xfeat.invalid",
+        "git",
+        payload_b,
+    )?;
+    require_ssh_keygen_ok(
+        &combined_path,
+        &sig_c_path,
+        "bot@xfeat.invalid",
+        "git",
+        payload_c,
+    )?;
+
+    let set_at_deadline_b = ring.verification_key_set(organization_id, deadline_b)?;
+    assert_eq!(set_at_deadline_b.keys().count(), 3);
+    assert_eq!(
+        set_at_deadline_b
+            .verify_ssh_git_signature(payload_b, &signed_b.binary)?
+            .key_id,
+        key_b.key_id
+    );
+    require_ssh_keygen_ok(
+        &combined_path,
+        &sig_b_path,
+        "bot@xfeat.invalid",
+        "git",
+        payload_b,
+    )?;
+
+    let after_deadline_b = deadline_b + Duration::nanoseconds(1);
+    let allowed_after_b = ring.allowed_signers(organization_id, after_deadline_b)?;
+    assert_eq!(allowed_after_b.lines().count(), 2);
+    let allowed_after_b_path = temp.path().join("allowed-after-b");
+    fs::write(&allowed_after_b_path, &allowed_after_b)?;
+    require_ssh_keygen_ok(
+        &allowed_after_b_path,
+        &sig_a_path,
+        "bot@xfeat.invalid",
+        "git",
+        payload_a,
+    )?;
+    require_ssh_keygen_ok(
+        &allowed_after_b_path,
+        &sig_c_path,
+        "bot@xfeat.invalid",
+        "git",
+        payload_c,
+    )?;
+    let set_after_b = ring.verification_key_set(organization_id, after_deadline_b)?;
+    assert_eq!(
+        set_after_b.verify_ssh_git_signature(payload_b, &signed_b.binary),
+        Err(SshBotKeyVerificationError::KeyNotAllowed)
+    );
+    assert_eq!(
+        ring.resolve_verification_key(organization_id, &key_b.public_key_blob, after_deadline_b),
+        Err(SshBotKeyError::KeyRejected(SshBotKeyRejection::Expired))
+    );
+    // The earlier generated allowed_signers file is a static artifact and
+    // still lists A/B/C; host trust must call the fresh ring methods above.
+    assert_eq!(combined_allowed.lines().count(), 3);
+
+    let retire_at = rotate_custom_at + Duration::hours(1);
+    let retired = ring.retire(organization_id, key_c.key_id, retire_at)?;
+    assert_eq!(retired.status, SshBotKeyStatus::Retired);
+    let allowed_after_retire = ring.allowed_signers(organization_id, retire_at)?;
+    assert_eq!(allowed_after_retire.lines().count(), 2);
+    let allowed_after_retire_path = temp.path().join("allowed-after-retire");
+    fs::write(&allowed_after_retire_path, &allowed_after_retire)?;
+    let retired_verify = ssh_keygen_verify_output(
+        &allowed_after_retire_path,
+        &sig_c_path,
+        "bot@xfeat.invalid",
+        "git",
+        payload_c,
+    )?;
+    if retired_verify.status.success() {
+        return Err(test_error("allowed_signers accepted a retired key"));
+    }
+    assert_eq!(
+        ring.verification_key_set(organization_id, retire_at)?
+            .verify_ssh_git_signature(payload_c, &signed_c.binary),
+        Err(SshBotKeyVerificationError::KeyNotAllowed)
+    );
+    assert_eq!(
+        ring.resolve_verification_key_by_id(organization_id, key_c.key_id, retire_at),
+        Err(SshBotKeyError::KeyRejected(SshBotKeyRejection::Retired))
+    );
+
+    let key_d = ring.generate(organization_id, identity.clone(), retire_at)?;
+    let handle_d = ring.active_signing_key(organization_id)?;
+    let signed_d = handle_d.sign_git_payload(payload_d);
+    let revoked_d = ring.revoke(organization_id, key_d.key_id, retire_at)?;
+    assert_eq!(revoked_d.status, SshBotKeyStatus::Revoked);
+    let allowed_after_revoke = ring.allowed_signers(organization_id, retire_at)?;
+    assert_eq!(allowed_after_revoke.lines().count(), 2);
+    assert_eq!(
+        ring.verification_key_set(organization_id, retire_at)?
+            .verify_ssh_git_signature(payload_d, &signed_d.binary),
+        Err(SshBotKeyVerificationError::KeyNotAllowed)
+    );
+    assert_eq!(
+        ring.resolve_verification_key_by_id(organization_id, key_d.key_id, retire_at),
+        Err(SshBotKeyError::KeyRejected(SshBotKeyRejection::Revoked))
+    );
+
+    let after_deadline_a = deadline_a + Duration::nanoseconds(1);
+    let allowed_empty = ring.allowed_signers(organization_id, after_deadline_a)?;
+    assert_eq!(allowed_empty, "");
+    let set_empty = ring.verification_key_set(organization_id, after_deadline_a)?;
+    assert_eq!(set_empty.keys().count(), 0);
+    assert_eq!(
+        set_empty.verify_ssh_git_signature(payload_a, &signed_a.binary),
+        Err(SshBotKeyVerificationError::KeyNotAllowed)
+    );
+    assert_eq!(
+        ring.resolve_verification_key(organization_id, &key_a.public_key_blob, after_deadline_a),
+        Err(SshBotKeyError::KeyRejected(SshBotKeyRejection::Expired))
+    );
+
+    let unknown_key = SshBotKeySigningKey::from_seed([9_u8; 32])?;
+    let unknown_signed = unknown_key.sign_git_payload(payload_a);
+    assert_eq!(
+        ring.verification_key_set(organization_id, rotate_custom_at)?
+            .verify_ssh_git_signature(payload_a, &unknown_signed.binary),
+        Err(SshBotKeyVerificationError::KeyNotAllowed)
+    );
+
+    let (other_ring, other_identity, other_now, other_organization) = ring_test_fixture(2)?;
+    let other_record = other_ring.generate(other_organization, other_identity, other_now)?;
+    let other_signed = other_ring
+        .active_signing_key(other_organization)?
+        .sign_git_payload(payload_a);
+    let main_set = ring.verification_key_set(organization_id, rotate_custom_at)?;
+    assert_eq!(
+        main_set.verify_ssh_git_signature(payload_a, &other_signed.binary),
+        Err(SshBotKeyVerificationError::KeyNotAllowed)
+    );
+    assert!(
+        !ring
+            .allowed_signers(organization_id, rotate_custom_at)?
+            .contains(&base64_encode(&other_record.public_key_blob))
+    );
+    assert_eq!(
+        ring.resolve_verification_key(
+            organization_id,
+            &other_record.public_key_blob,
+            rotate_custom_at
+        ),
+        Err(SshBotKeyError::KeyRejected(SshBotKeyRejection::UnknownKey))
+    );
+    for record in [&key_a, &key_b, &key_c] {
+        let key_id_text = record.key_id.to_string();
+        assert!(
+            !signed_a
+                .binary
+                .windows(key_id_text.len())
+                .any(|window| window == key_id_text.as_bytes())
+        );
+    }
     Ok(())
 }

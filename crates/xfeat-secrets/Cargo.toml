@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 aes-gcm.workspace = true
 aho-corasick.workspace = true
+chrono.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hmac.workspace = true

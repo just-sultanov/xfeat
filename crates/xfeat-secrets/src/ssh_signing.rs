@@ -12,8 +12,12 @@ use std::io::{Read, Write};
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha512};
+use zeroize::Zeroizing;
 
 use crate::proxy::{PeerIdentity, TransportPeer};
+use crate::ssh_bot_keys::{
+    SshBotKeyRecord, SshBotKeySigningKey, SshBotKeyVerificationError, SshBotKeyVerificationSet,
+};
 
 /// Only the `git` `SSHSIG` namespace is supported.
 pub const SSH_SIGNATURE_NAMESPACE_GIT: &str = "git";
@@ -48,6 +52,7 @@ pub enum SshSigningError {
     IdentityMismatch(&'static str),
     ChangeSetNotOpen,
     SignatureInvalid,
+    RandomSourceFailed,
     Io(String),
 }
 
@@ -73,6 +78,7 @@ impl fmt::Display for SshSigningError {
             }
             Self::ChangeSetNotOpen => formatter.write_str("ChangeSet is not open for signing"),
             Self::SignatureInvalid => formatter.write_str("SSHSIG signature verification failed"),
+            Self::RandomSourceFailed => formatter.write_str("OS CSPRNG failed"),
             Self::Io(reason) => write!(formatter, "io error: {reason}"),
         }
     }
@@ -195,32 +201,58 @@ impl SigningBinding {
     }
 }
 
+/// Bounded safe `allowed_signers` principal matching the key-ring email rule.
+pub(crate) fn is_safe_allowed_signers_principal(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.bytes().all(|byte| {
+            matches!(
+                byte,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'@' | b'+' | b'-'
+            )
+        })
+}
+
 /// Host-side Ed25519 bot key. It is used only for `SSHSIG` signatures in the `git` namespace.
-#[derive(Clone)]
 pub struct BotSigningKey {
     identity: String,
-    signing: SigningKey,
+    signing: SshBotKeySigningKey,
+}
+
+impl fmt::Debug for BotSigningKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BotSigningKey")
+            .field("identity", &"<redacted>")
+            .field("signing_key", &self.signing)
+            .finish()
+    }
 }
 
 impl BotSigningKey {
     /// Loads a bot key from a 32-byte Ed25519 seed that stays on the host.
     pub fn from_seed(identity: impl Into<String>, seed: [u8; 32]) -> Result<Self, SshSigningError> {
+        // Keep the local seed copy inside `Zeroizing` so every return path
+        // (including an invalid signer identity) wipes it before the frame exits.
+        let seed = Zeroizing::new(seed);
         let identity = identity.into();
-        if identity.is_empty() || identity.contains(char::is_whitespace) {
+        if !is_safe_allowed_signers_principal(&identity) {
             return Err(SshSigningError::InvalidPolicy("invalid signer identity"));
         }
-        Ok(Self {
-            identity,
-            signing: SigningKey::from_bytes(&seed),
-        })
+        let signing = SshBotKeySigningKey::from_seed(*seed)
+            .map_err(|_| SshSigningError::InvalidPolicy("invalid signer key material"))?;
+        Ok(Self { identity, signing })
     }
 
-    /// Generates a fresh random key on the host from `/dev/urandom`.
+    /// Generates a fresh random key on the host from the OS CSPRNG.
     pub fn generate(identity: impl Into<String>) -> Result<Self, SshSigningError> {
-        let mut seed = [0_u8; 32];
-        let mut file = std::fs::File::open("/dev/urandom")?;
-        file.read_exact(&mut seed)?;
-        Self::from_seed(identity, seed)
+        let identity = identity.into();
+        if !is_safe_allowed_signers_principal(&identity) {
+            return Err(SshSigningError::InvalidPolicy("invalid signer identity"));
+        }
+        let signing =
+            SshBotKeySigningKey::generate().map_err(|_| SshSigningError::RandomSourceFailed)?;
+        Ok(Self { identity, signing })
     }
 
     pub fn identity(&self) -> &str {
@@ -228,11 +260,7 @@ impl BotSigningKey {
     }
 
     pub fn public_key_blob(&self) -> Vec<u8> {
-        let verifying = self.signing.verifying_key().to_bytes();
-        let mut blob = Vec::new();
-        ssh_string(&mut blob, b"ssh-ed25519");
-        ssh_string(&mut blob, &verifying);
-        blob
+        self.signing.public_key_blob()
     }
 
     pub fn public_key_base64(&self) -> String {
@@ -251,28 +279,11 @@ impl BotSigningKey {
 
     /// Signs an `SSHSIG` payload in the `git` namespace.
     pub fn sign_sshsig(&self, payload: &[u8]) -> Vec<u8> {
-        let signed_data = sshsig_signed_data(payload);
-        let signature: Signature = self.signing.sign(&signed_data);
-        let mut signature_blob = Vec::new();
-        ssh_string(&mut signature_blob, b"ssh-ed25519");
-        ssh_string(&mut signature_blob, &signature.to_bytes());
-
-        let public_key_blob = self.public_key_blob();
-        let mut output = Vec::new();
-        output.extend_from_slice(SSHSIG_MAGIC);
-        output.extend_from_slice(&1_u32.to_be_bytes());
-        ssh_string(&mut output, &public_key_blob);
-        ssh_string(&mut output, SSH_SIGNATURE_NAMESPACE_GIT.as_bytes());
-        ssh_string(&mut output, b"");
-        ssh_string(&mut output, b"sha512");
-        ssh_string(&mut output, &signature_blob);
-        output
+        self.signing.sign_sshsig(payload)
     }
 
     pub fn sign_git_payload(&self, payload: &[u8]) -> SignedSignature {
-        let binary = self.sign_sshsig(payload);
-        let armor = armor_sshsig(&binary);
-        SignedSignature { binary, armor }
+        self.signing.sign_git_payload(payload)
     }
 }
 
@@ -294,15 +305,40 @@ fn sshsig_signed_data(payload: &[u8]) -> Vec<u8> {
     signed_data
 }
 
-/// Verifies an `SSHSIG` blob in the `git` namespace against a host bot public key blob.
-pub fn verify_ssh_git_signature(
-    public_key_blob: &[u8],
+pub(crate) fn ed25519_public_key_blob(verifying_key: &VerifyingKey) -> Vec<u8> {
+    let verifying = verifying_key.to_bytes();
+    let mut blob = Vec::new();
+    ssh_string(&mut blob, b"ssh-ed25519");
+    ssh_string(&mut blob, &verifying);
+    blob
+}
+
+pub(crate) fn sign_sshsig_blob(signing_key: &SigningKey, payload: &[u8]) -> Vec<u8> {
+    let signed_data = sshsig_signed_data(payload);
+    let signature: Signature = signing_key.sign(&signed_data);
+    let mut signature_blob = Vec::new();
+    ssh_string(&mut signature_blob, b"ssh-ed25519");
+    ssh_string(&mut signature_blob, &signature.to_bytes());
+
+    let public_key_blob = ed25519_public_key_blob(&signing_key.verifying_key());
+    let mut output = Vec::new();
+    output.extend_from_slice(SSHSIG_MAGIC);
+    output.extend_from_slice(&1_u32.to_be_bytes());
+    ssh_string(&mut output, &public_key_blob);
+    ssh_string(&mut output, SSH_SIGNATURE_NAMESPACE_GIT.as_bytes());
+    ssh_string(&mut output, b"");
+    ssh_string(&mut output, b"sha512");
+    ssh_string(&mut output, &signature_blob);
+    output
+}
+
+fn verify_sshsig_parts(
+    embedded_public_key: &[u8],
+    signature_wrapper: &[u8],
     payload: &[u8],
-    signature_blob: &[u8],
 ) -> Result<(), SshSigningError> {
-    let signature_wrapper = decode_sshsig_envelope(public_key_blob, signature_blob)?;
     let signature_bytes = decode_ed25519_signature(signature_wrapper)?;
-    let verifying_bytes = decode_ed25519_public_key(public_key_blob)?;
+    let verifying_bytes = decode_ed25519_public_key(embedded_public_key)?;
     let verifying = VerifyingKey::from_bytes(&verifying_bytes)
         .map_err(|_| SshSigningError::SignatureInvalid)?;
     let signature = Signature::from_bytes(&signature_bytes);
@@ -312,10 +348,37 @@ pub fn verify_ssh_git_signature(
         .map_err(|_| SshSigningError::SignatureInvalid)
 }
 
-fn decode_sshsig_envelope<'a>(
+/// Verifies an `SSHSIG` blob in the `git` namespace against a host bot public key blob.
+pub fn verify_ssh_git_signature(
     public_key_blob: &[u8],
-    signature_blob: &'a [u8],
-) -> Result<&'a [u8], SshSigningError> {
+    payload: &[u8],
+    signature_blob: &[u8],
+) -> Result<(), SshSigningError> {
+    let (embedded_public_key, signature_wrapper) = decode_sshsig_envelope_parts(signature_blob)?;
+    if embedded_public_key != public_key_blob {
+        return Err(SshSigningError::SignatureInvalid);
+    }
+    verify_sshsig_parts(embedded_public_key, signature_wrapper, payload)
+}
+
+/// Verifies an `SSHSIG` blob against the allowed keys in a verification set,
+/// selecting the key by public key blob and returning its record.
+pub fn verify_ssh_git_signature_with_key_set(
+    verification_keys: &SshBotKeyVerificationSet,
+    payload: &[u8],
+    signature_blob: &[u8],
+) -> Result<SshBotKeyRecord, SshBotKeyVerificationError> {
+    let (embedded_public_key, signature_wrapper) = decode_sshsig_envelope_parts(signature_blob)
+        .map_err(|_| SshBotKeyVerificationError::SignatureInvalid)?;
+    let record = verification_keys
+        .get_by_public_key_blob(embedded_public_key)
+        .ok_or(SshBotKeyVerificationError::KeyNotAllowed)?;
+    verify_sshsig_parts(embedded_public_key, signature_wrapper, payload)
+        .map_err(|_| SshBotKeyVerificationError::SignatureInvalid)?;
+    Ok(record.clone())
+}
+
+fn decode_sshsig_envelope_parts(signature_blob: &[u8]) -> Result<(&[u8], &[u8]), SshSigningError> {
     let Some(mut cursor) = signature_blob.strip_prefix(SSHSIG_MAGIC) else {
         return Err(SshSigningError::SignatureInvalid);
     };
@@ -325,17 +388,17 @@ fn decode_sshsig_envelope<'a>(
     }
     let embedded_pubkey = read_ssh_string(&mut cursor)?;
     let namespace = read_ssh_string(&mut cursor)?;
-    let _reserved = read_ssh_string(&mut cursor)?;
+    let reserved = read_ssh_string(&mut cursor)?;
     let hash_algorithm = read_ssh_string(&mut cursor)?;
     let signature_wrapper = read_ssh_string(&mut cursor)?;
     if !cursor.is_empty()
-        || embedded_pubkey != public_key_blob
+        || !reserved.is_empty()
         || namespace != SSH_SIGNATURE_NAMESPACE_GIT.as_bytes()
         || hash_algorithm != b"sha512"
     {
         return Err(SshSigningError::SignatureInvalid);
     }
-    Ok(signature_wrapper)
+    Ok((embedded_pubkey, signature_wrapper))
 }
 
 fn decode_ed25519_signature(signature_wrapper: &[u8]) -> Result<[u8; 64], SshSigningError> {
@@ -353,7 +416,9 @@ fn decode_ed25519_signature(signature_wrapper: &[u8]) -> Result<[u8; 64], SshSig
     Ok(decoded)
 }
 
-fn decode_ed25519_public_key(public_key_blob: &[u8]) -> Result<[u8; 32], SshSigningError> {
+pub(crate) fn decode_ed25519_public_key(
+    public_key_blob: &[u8],
+) -> Result<[u8; 32], SshSigningError> {
     let mut public_key_cursor = public_key_blob;
     let public_key_algorithm = read_ssh_string(&mut public_key_cursor)?;
     let public_key_bytes = read_ssh_string(&mut public_key_cursor)?;
@@ -513,10 +578,19 @@ fn authorize_identity(
 }
 
 /// Host-side signing-only SSH proxy for one `(run_id, binding_id)` listener.
-#[derive(Clone)]
 pub struct SshSigningProxy {
     binding: SigningBinding,
     key: BotSigningKey,
+}
+
+impl fmt::Debug for SshSigningProxy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SshSigningProxy")
+            .field("binding", &"<redacted>")
+            .field("key", &self.key)
+            .finish()
+    }
 }
 
 impl SshSigningProxy {
@@ -796,10 +870,22 @@ mod tests {
     use super::{
         BotSigningKey, ChangeSetState, CommitIdentity, ParsedCommit, SIGN_ERROR_MAGIC,
         SIGN_REQUEST_MAGIC, SSHSIG_MAGIC, SigningBinding, SigningPolicy, SigningRequest,
-        SshSigningError, SshSigningProxy, parse_commit_for_signing, read_ssh_string, read_u32,
-        ssh_string, verify_ssh_git_signature,
+        SshSigningError, SshSigningProxy, decode_ed25519_public_key, parse_commit_for_signing,
+        read_ssh_string, read_u32, ssh_string, verify_ssh_git_signature,
     };
     use crate::proxy::{PeerIdentity, TransportPeer};
+
+    use chrono::{DateTime, Duration, Utc};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    use crate::git_audit::NoopGitAuditHook;
+    use crate::ssh_bot_keys::{
+        BotKeyRing, BotKeyRotationRequest, InMemoryBotKeyStore, SshBotKeyRejection,
+        SshBotKeyStatus, SshBotKeyVerificationError,
+    };
+
+    type KeyTestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     fn identity() -> Result<CommitIdentity, SshSigningError> {
         CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")
@@ -1074,12 +1160,28 @@ mod tests {
         hash_algorithm: &[u8],
         signature_wrapper: &[u8],
     ) -> Vec<u8> {
+        sshsig_envelope_with_reserved(
+            embedded_public_key,
+            namespace,
+            b"",
+            hash_algorithm,
+            signature_wrapper,
+        )
+    }
+
+    fn sshsig_envelope_with_reserved(
+        embedded_public_key: &[u8],
+        namespace: &[u8],
+        reserved: &[u8],
+        hash_algorithm: &[u8],
+        signature_wrapper: &[u8],
+    ) -> Vec<u8> {
         let mut blob = Vec::new();
         blob.extend_from_slice(SSHSIG_MAGIC);
         blob.extend_from_slice(&1_u32.to_be_bytes());
         ssh_string(&mut blob, embedded_public_key);
         ssh_string(&mut blob, namespace);
-        ssh_string(&mut blob, b"");
+        ssh_string(&mut blob, reserved);
         ssh_string(&mut blob, hash_algorithm);
         ssh_string(&mut blob, signature_wrapper);
         blob
@@ -1162,7 +1264,7 @@ mod tests {
             Err(SshSigningError::SignatureInvalid)
         );
 
-        let key_bytes = key.signing.verifying_key().to_bytes();
+        let key_bytes = decode_ed25519_public_key(&key.public_key_blob())?;
         let wrong_algorithm_public_key = ed25519_public_key_blob(b"ssh-rsa", &key_bytes);
         let wrong_algorithm_envelope = sshsig_envelope(
             &wrong_algorithm_public_key,
@@ -1213,6 +1315,18 @@ mod tests {
             Err(SshSigningError::SignatureInvalid)
         );
 
+        let non_empty_reserved_envelope = sshsig_envelope_with_reserved(
+            &public_key_blob,
+            b"git",
+            b"reserved",
+            b"sha512",
+            &signature_wrapper,
+        );
+        assert_eq!(
+            verify_ssh_git_signature(&public_key_blob, payload, &non_empty_reserved_envelope),
+            Err(SshSigningError::SignatureInvalid)
+        );
+
         let mut trailing_byte = signed.binary.clone();
         trailing_byte.push(0);
         assert_eq!(
@@ -1231,6 +1345,59 @@ mod tests {
             verify_ssh_git_signature(&public_key_blob, payload, b"SSHSIG"),
             Err(SshSigningError::SignatureInvalid)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_bot_signing_key_rejects_unsafe_principals() {
+        for invalid in [
+            "",
+            "bot @xfeat",
+            "bot@xfeat\nattacker",
+            "bot@xfeat,attacker@evil",
+            "bot@xfeat;attacker",
+            "bot@xfeat\"attacker",
+            "bot@xfeat'attacker",
+            "bot@xfeat*",
+            "bot@xfeat?",
+            "ünicode@xfeat",
+            &format!("{}@xfeat", "a".repeat(251)),
+        ] {
+            assert_eq!(
+                BotSigningKey::from_seed(invalid, [9_u8; 32]).err(),
+                Some(SshSigningError::InvalidPolicy("invalid signer identity")),
+                "{invalid:?}"
+            );
+            assert_eq!(
+                BotSigningKey::generate(invalid).err(),
+                Some(SshSigningError::InvalidPolicy("invalid signer identity")),
+                "{invalid:?}"
+            );
+        }
+        let valid = BotSigningKey::from_seed("bot+ci_1@xfeat.invalid", [9_u8; 32]);
+        assert!(valid.is_ok());
+    }
+
+    #[test]
+    fn legacy_bot_signing_key_and_proxy_debug_are_redacted() -> Result<(), SshSigningError> {
+        let canary = [0xAB_u8; 32];
+        let key = BotSigningKey::from_seed("bot@xfeat", canary)?;
+        let key_debug = format!("{key:?}");
+        assert!(key_debug.contains("<redacted>"));
+        assert!(key_debug.contains("SshBotKeySigningKey(<redacted>)"));
+        let proxy = SshSigningProxy::new(binding()?, key)?;
+        let proxy_debug = format!("{proxy:?}");
+        assert!(proxy_debug.contains("<redacted>"));
+        assert!(proxy_debug.contains("SshBotKeySigningKey(<redacted>)"));
+        let canary_hex = "ab".repeat(32);
+        let canary_base64 = "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=";
+        for rendered in [&key_debug, &proxy_debug] {
+            assert!(!rendered.contains("171"));
+            assert!(!rendered.contains(&canary_hex));
+            assert!(!rendered.contains("ABABAB"));
+            assert!(!rendered.contains(canary_base64));
+            assert!(!rendered.contains("bot@xfeat"));
+        }
         Ok(())
     }
 
@@ -1320,6 +1487,278 @@ mod tests {
                   committer XFeat Bot <bot@xfeat.invalid> 1700000000 +0000\n\nmessage\n"
             ),
             Err(SshSigningError::InvalidCommit("author"))
+        );
+        Ok(())
+    }
+
+    fn ring_uuid(value: u128) -> Uuid {
+        Uuid::from_u128(0x0193_f1a0_0000_7000_8000_0000_0000_0000 | value)
+    }
+
+    fn ring_now() -> Result<DateTime<Utc>, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(DateTime::parse_from_rfc3339("2027-01-02T03:04:05.123456789Z")?.with_timezone(&Utc))
+    }
+
+    type RingFixture = (Arc<BotKeyRing>, CommitIdentity, DateTime<Utc>, Uuid);
+
+    fn ring_fixture() -> Result<RingFixture, Box<dyn std::error::Error + Send + Sync>> {
+        let store = Arc::new(InMemoryBotKeyStore::new());
+        let hook: Arc<dyn crate::git_audit::GitAuditHook> = Arc::new(NoopGitAuditHook);
+        Ok((
+            Arc::new(BotKeyRing::new(store, hook)),
+            CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?,
+            ring_now()?,
+            ring_uuid(1),
+        ))
+    }
+
+    #[test]
+    fn verify_ssh_git_signature_with_key_set_accepts_allowed_and_rejects_others() -> KeyTestResult {
+        let (ring, identity, now, organization_id) = ring_fixture()?;
+        let payload = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\nkey-set payload\n";
+        let first = ring.generate(organization_id, identity.clone(), now)?;
+        let handle_a = ring.active_signing_key(organization_id)?;
+        let signed_a = handle_a.sign_git_payload(payload);
+        let set_now = ring.verification_key_set(organization_id, now)?;
+        assert_eq!(set_now.organization_id(), organization_id);
+        assert_eq!(set_now.evaluated_at(), now);
+        assert_eq!(set_now.keys().count(), 1);
+        let record = set_now.verify_ssh_git_signature(payload, &signed_a.binary)?;
+        assert_eq!(record.key_id, first.key_id);
+        assert_eq!(record.status, SshBotKeyStatus::Active);
+        assert_eq!(record.organization_id, organization_id);
+        verify_ssh_git_signature(&first.public_key_blob, payload, &signed_a.binary)?;
+        assert_eq!(set_now.get(&first.key_id), Some(&first));
+        assert_eq!(
+            set_now.get_by_public_key_blob(&first.public_key_blob),
+            Some(&first)
+        );
+        assert_eq!(
+            set_now
+                .verify_ssh_git_signature(payload, &signed_a.binary)?
+                .key_id,
+            first.key_id
+        );
+
+        let outcome = ring.rotate(
+            BotKeyRotationRequest::new(organization_id, ring_uuid(0x100)).with_overlap_days(30),
+            now,
+        )?;
+        let second = outcome.new_active_key.clone();
+        let deadline = outcome.previous_verify_until;
+        let handle_b = ring.active_signing_key(organization_id)?;
+        let signed_b = handle_b.sign_git_payload(payload);
+        let set_both = ring.verification_key_set(organization_id, now)?;
+        assert_eq!(set_both.keys().count(), 2);
+        let key_ids: Vec<Uuid> = set_both.keys().map(|record| record.key_id).collect();
+        let mut sorted = key_ids.clone();
+        sorted.sort();
+        assert_eq!(key_ids, sorted);
+        let verified_a = set_both.verify_ssh_git_signature(payload, &signed_a.binary)?;
+        assert_eq!(verified_a.key_id, first.key_id);
+        assert_eq!(verified_a.status, SshBotKeyStatus::VerifyOnly);
+        assert_eq!(verified_a.verify_until, Some(deadline));
+        let verified_b = set_both.verify_ssh_git_signature(payload, &signed_b.binary)?;
+        assert_eq!(verified_b.key_id, second.key_id);
+        assert_eq!(verified_b.status, SshBotKeyStatus::Active);
+        assert_eq!(set_both.get(&second.key_id), Some(&second));
+        assert_eq!(
+            set_both.get_by_public_key_blob(&second.public_key_blob),
+            Some(&second)
+        );
+
+        let set_at_deadline = ring.verification_key_set(organization_id, deadline)?;
+        assert_eq!(
+            set_at_deadline
+                .verify_ssh_git_signature(payload, &signed_a.binary)?
+                .key_id,
+            first.key_id
+        );
+        let set_after =
+            ring.verification_key_set(organization_id, deadline + Duration::nanoseconds(1))?;
+        assert_eq!(
+            set_after.verify_ssh_git_signature(payload, &signed_a.binary),
+            Err(SshBotKeyVerificationError::KeyNotAllowed)
+        );
+        assert_eq!(
+            ring.resolve_verification_key(
+                organization_id,
+                &first.public_key_blob,
+                deadline + Duration::nanoseconds(1)
+            ),
+            Err(crate::ssh_bot_keys::SshBotKeyError::KeyRejected(
+                SshBotKeyRejection::Expired
+            ))
+        );
+
+        let empty_set = ring.verification_key_set(ring_uuid(99), now)?;
+        assert_eq!(
+            empty_set.verify_ssh_git_signature(payload, &signed_a.binary),
+            Err(SshBotKeyVerificationError::KeyNotAllowed)
+        );
+
+        let other_key = crate::ssh_bot_keys::SshBotKeySigningKey::from_seed([9_u8; 32])?;
+        let unknown_signed = other_key.sign_git_payload(payload);
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &unknown_signed.binary),
+            Err(SshBotKeyVerificationError::KeyNotAllowed)
+        );
+
+        let mut tampered = signed_b.binary.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 1;
+        }
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &tampered),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        assert_eq!(
+            set_both.verify_ssh_git_signature(b"different payload", &signed_b.binary),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+
+        let wrapper_b = signature_wrapper_from_signed(&signed_b.binary)?;
+        let wrong_namespace =
+            sshsig_envelope(&second.public_key_blob, b"ssh", b"sha512", &wrapper_b);
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &wrong_namespace),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        let wrong_hash = sshsig_envelope(&second.public_key_blob, b"git", b"sha256", &wrapper_b);
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &wrong_hash),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        let non_empty_reserved = sshsig_envelope_with_reserved(
+            &second.public_key_blob,
+            b"git",
+            b"reserved",
+            b"sha512",
+            &wrapper_b,
+        );
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &non_empty_reserved),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        let wrong_embedded = sshsig_envelope(&first.public_key_blob, b"git", b"sha512", &wrapper_b);
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &wrong_embedded),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        let wrapper_a = signature_wrapper_from_signed(&signed_a.binary)?;
+        let mixed = sshsig_envelope(&second.public_key_blob, b"git", b"sha512", &wrapper_a);
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &mixed),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+
+        let mut cursor = wrapper_b.as_slice();
+        let _algorithm = read_ssh_string(&mut cursor)?;
+        let signature_bytes = read_ssh_string(&mut cursor)?;
+        let mut wrong_algorithm_wrapper = Vec::new();
+        ssh_string(&mut wrong_algorithm_wrapper, b"ssh-rsa");
+        ssh_string(&mut wrong_algorithm_wrapper, signature_bytes);
+        let wrong_algorithm_envelope = sshsig_envelope(
+            &second.public_key_blob,
+            b"git",
+            b"sha512",
+            &wrong_algorithm_wrapper,
+        );
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &wrong_algorithm_envelope),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        if signature_bytes.len() != 64 {
+            return Err("expected 64-byte ed25519 signature".into());
+        }
+        let mut short_wrapper = Vec::new();
+        ssh_string(&mut short_wrapper, b"ssh-ed25519");
+        ssh_string(&mut short_wrapper, &signature_bytes[..63]);
+        let short_envelope =
+            sshsig_envelope(&second.public_key_blob, b"git", b"sha512", &short_wrapper);
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &short_envelope),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+
+        let mut trailing = signed_b.binary.clone();
+        trailing.push(0);
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &trailing),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        let mut truncated = signed_b.binary.clone();
+        let _ = truncated.pop();
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &truncated),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        let mut wrong_version = signed_b.binary.clone();
+        if let Some(version_byte) = wrong_version.get_mut(9) {
+            *version_byte = 2;
+        }
+        assert_eq!(
+            set_both.verify_ssh_git_signature(payload, &wrong_version),
+            Err(SshBotKeyVerificationError::SignatureInvalid)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_ssh_git_signature_with_key_set_rejects_retired_and_revoked() -> KeyTestResult {
+        let (ring, identity, now, organization_id) = ring_fixture()?;
+        let payload = b"retired-revoked payload";
+        let generated = ring.generate(organization_id, identity, now)?;
+        let signed = ring
+            .active_signing_key(organization_id)?
+            .sign_git_payload(payload);
+        let set = ring.verification_key_set(organization_id, now)?;
+        assert!(
+            set.verify_ssh_git_signature(payload, &signed.binary)
+                .is_ok()
+        );
+        ring.retire(organization_id, generated.key_id, now)?;
+        let retired_set = ring.verification_key_set(organization_id, now)?;
+        assert_eq!(retired_set.keys().count(), 0);
+        assert_eq!(
+            retired_set.verify_ssh_git_signature(payload, &signed.binary),
+            Err(SshBotKeyVerificationError::KeyNotAllowed)
+        );
+        assert_eq!(
+            ring.resolve_verification_key_by_id(organization_id, generated.key_id, now),
+            Err(crate::ssh_bot_keys::SshBotKeyError::KeyRejected(
+                SshBotKeyRejection::Retired
+            ))
+        );
+
+        let (ring_revoked, identity_revoked, now_revoked, organization_revoked) = ring_fixture()?;
+        let generated_revoked =
+            ring_revoked.generate(organization_revoked, identity_revoked, now_revoked)?;
+        let signed_revoked = ring_revoked
+            .active_signing_key(organization_revoked)?
+            .sign_git_payload(payload);
+        assert!(
+            ring_revoked
+                .verification_key_set(organization_revoked, now_revoked)?
+                .verify_ssh_git_signature(payload, &signed_revoked.binary)
+                .is_ok()
+        );
+        ring_revoked.revoke(organization_revoked, generated_revoked.key_id, now_revoked)?;
+        let revoked_set = ring_revoked.verification_key_set(organization_revoked, now_revoked)?;
+        assert_eq!(revoked_set.keys().count(), 0);
+        assert_eq!(
+            revoked_set.verify_ssh_git_signature(payload, &signed_revoked.binary),
+            Err(SshBotKeyVerificationError::KeyNotAllowed)
+        );
+        assert_eq!(
+            ring_revoked.resolve_verification_key_by_id(
+                organization_revoked,
+                generated_revoked.key_id,
+                now_revoked
+            ),
+            Err(crate::ssh_bot_keys::SshBotKeyError::KeyRejected(
+                SshBotKeyRejection::Revoked
+            ))
         );
         Ok(())
     }
