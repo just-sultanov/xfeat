@@ -8,6 +8,7 @@
 
 use std::error::Error;
 
+pub mod git_fixture;
 pub mod images;
 pub mod kafka;
 pub mod postgres;

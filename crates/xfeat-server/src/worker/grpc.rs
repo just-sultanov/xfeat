@@ -4691,4 +4691,109 @@ mod tests {
             vec!["microvm".to_string(), "userspace_kernel".to_string()]
         );
     }
+
+    #[test]
+    fn manifest_branches_derives_short_attempt_sensitive_placeholder_branches() {
+        // Existing placeholder formula: real `run_queue.attempt` and
+        // `workspace_repositories` wiring remains [REQUIRES VERIFICATION] for
+        // XF-34/#32.
+        let time = DateTime::from_timestamp(0, 0).unwrap_or_default();
+        let task_id = Uuid::from_u128(3);
+        let manifest = ManifestRecord {
+            organization_id: Uuid::from_u128(1),
+            run_id: Uuid::from_u128(4),
+            assigned_node_id: None,
+            snapshot_system_time: time,
+            snapshot_tx_id: 0,
+            snapshot_valid_time: time,
+            task_version: 1,
+            agent_profile_version: 1,
+            skill_bundles_pinned: json!([]),
+            skills_lock_sha256: String::new(),
+            agent_config_snapshot_s3_key: String::new(),
+            agent_config_sha256: String::new(),
+            required_isolation_tier: "userspace_kernel".to_string(),
+            selected_sandbox_runtime: "docker_sandbox".to_string(),
+            sandbox_attestation_status: "operator_managed".to_string(),
+            effective_sandbox_policy_s3_key: String::new(),
+            sandbox_policy_sha256: String::new(),
+            workspace_repositories: json!([
+                {
+                    "repository_id": "0190a000-0000-7000-8000-000000000002",
+                    "slug": "repository",
+                    "mode": "rw",
+                    "base_commit_sha": "1111111111111111111111111111111111111111",
+                    "branch_repository_token": "repository"
+                },
+                {
+                    "repository_id": "0190a000-0000-7000-8000-00000000000a",
+                    "slug": "read-only",
+                    "mode": "ro",
+                    "branch_repository_token": "read-only"
+                },
+                {
+                    "repository_id": "0190a000-0000-7000-8000-00000000000b",
+                    "slug": "empty-token",
+                    "mode": "rw",
+                    "branch_repository_token": ""
+                },
+                "malformed-entry",
+                {"mode": "rw"},
+                {"repository_id": "missing-mode-and-token"},
+                {
+                    "repository_id": "0190a000-0000-7000-8000-00000000000c",
+                    "slug": "missing-mode",
+                    "branch_repository_token": "missing-mode"
+                },
+                {
+                    "repository_id": "0190a000-0000-7000-8000-00000000000d",
+                    "slug": "non-string-mode",
+                    "mode": 1,
+                    "branch_repository_token": "non-string-mode"
+                }
+            ]),
+            sandbox_image_digest: String::new(),
+            memory_references: json!([]),
+            secret_ids_bound: json!([]),
+            secret_names_bound: Vec::new(),
+            prompt_bundle_s3_key: String::new(),
+            prompt_bundle_sha256: String::new(),
+            prompt_bundle_size_bytes: 0,
+        };
+
+        let attempt_zero = manifest_branches(&manifest, task_id, 0);
+        assert_eq!(attempt_zero.len(), 1);
+        let branch = &attempt_zero[0];
+        assert_eq!(branch.repository_id, "0190a000-0000-7000-8000-000000000002");
+        assert_eq!(branch.slug, "repository");
+        assert_eq!(branch.mode, worker_v1::WorkspaceRepositoryMode::Rw as i32);
+        assert_eq!(
+            branch.branch_name,
+            format!("agent/{task_id}/{}/0/repository", manifest.run_id)
+        );
+        assert!(!branch.branch_name.starts_with("refs/heads/"));
+        assert_ne!(
+            branch.branch_name,
+            format!("agent/{task_id}/{task_id}/0/repository")
+        );
+
+        let attempt_one = manifest_branches(&manifest, task_id, 1);
+        let attempt_two = manifest_branches(&manifest, task_id, 2);
+        assert_eq!(
+            attempt_one[0].branch_name,
+            format!("agent/{task_id}/{}/1/repository", manifest.run_id)
+        );
+        assert_eq!(
+            attempt_two[0].branch_name,
+            format!("agent/{task_id}/{}/2/repository", manifest.run_id)
+        );
+        assert_ne!(attempt_zero[0].branch_name, attempt_one[0].branch_name);
+        assert_ne!(attempt_one[0].branch_name, attempt_two[0].branch_name);
+
+        let non_array = ManifestRecord {
+            workspace_repositories: json!({"not": "an array"}),
+            ..manifest
+        };
+        assert!(manifest_branches(&non_array, task_id, 0).is_empty());
+    }
 }

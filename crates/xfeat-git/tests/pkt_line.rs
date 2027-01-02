@@ -35,6 +35,8 @@ use xfeat_secrets::{
 use xfeat_secrets::{
     GitAuditAction, GitAuditDecision, GitAuditEvent, GitAuditMetadata, GitAuditResourceType,
 };
+#[cfg(unix)]
+use xfeat_test_support::git_fixture::{BranchResolver, FixtureRepositoryMetadata};
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), TestError>;
@@ -67,6 +69,7 @@ const ORGANIZATION_ID: &str = "0190a000-0000-7000-8000-000000000001";
 const REPOSITORY_ID: &str = "0190a000-0000-7000-8000-000000000002";
 const RUN_ID: &str = "0190a000-0000-7000-8000-000000000004";
 const CHANGE_SET_ID: &str = "0190a000-0000-7000-8000-000000000005";
+// Documented parser grammar fixture; GatewayConfig configs derive it from metadata.
 const EXPECTED_REFNAME: &str = "refs/heads/agent/0190a000-0000-7000-8000-000000000003/0190a000-0000-7000-8000-000000000004/0/repository";
 const OID_ONE: &str = "1111111111111111111111111111111111111111";
 const OID_TWO: &str = "2222222222222222222222222222222222222222";
@@ -365,18 +368,33 @@ impl GitAuditHook for FailingHook {
 }
 
 #[cfg(unix)]
-fn gateway_config(expected_refname: &str) -> Result<GatewayConfig, TestError> {
+fn gateway_config() -> Result<GatewayConfig, TestError> {
     let time = DateTime::parse_from_rfc3339(VERIFICATION_TIME_TEXT)?.with_timezone(&Utc);
     let identity = CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")?;
     let organization_uuid = Uuid::parse_str(ORGANIZATION_ID)?;
     let verification_keys =
         SshBotKeyVerificationSet::from_records(organization_uuid, time, Vec::new())?;
+    let metadata = FixtureRepositoryMetadata {
+        task_id: "0190a000-0000-7000-8000-000000000003".to_string(),
+        run_id: RUN_ID.to_string(),
+        attempt: 0,
+        repository_id: REPOSITORY_ID.to_string(),
+        slug: "repository".to_string(),
+        branch_repository_token: "repository".to_string(),
+        base_oid: OID_ONE.to_string(),
+        upstream_url: "/tmp/upstream.git".to_string(),
+    };
+    let resolved = BranchResolver::new().resolve(&metadata)?;
     Ok(GatewayConfig {
         organization_id: ORGANIZATION_ID.to_string(),
         repository_id: REPOSITORY_ID.to_string(),
-        run_id: RUN_ID.to_string(),
-        attempt: 0,
-        expected_refname: expected_refname.to_string(),
+        task_id: metadata.task_id,
+        run_id: metadata.run_id,
+        slug: metadata.slug,
+        branch_repository_token: metadata.branch_repository_token,
+        attempt: metadata.attempt,
+        expected_branch_name: resolved.expected_branch_name,
+        expected_refname: resolved.expected_refname,
         base_oid: OID_ONE.to_string(),
         expected_upstream_oid: ZERO_OID.to_string(),
         upstream_path: "/tmp/upstream.git".to_string(),
@@ -3047,7 +3065,8 @@ mod real_git_push {
         let fixture = RealGitFixture::new()?;
         let advertised = CapabilitySet::gateway_default();
         let limits = PktLineLimits::default();
-        let config = gateway_config(EXPECTED_REFNAME)?;
+        let config = gateway_config()?;
+        assert_eq!(config.expected_refname, EXPECTED_REFNAME);
         let probe = StagingCacheProbe::new()?;
 
         fixture.commit_change("gateway normal")?;
