@@ -243,6 +243,52 @@ impl SshBotKeyVerificationSet {
             .find(|record| record.public_key_blob.as_slice() == public_key_blob)
     }
 
+    /// Builds an immutable verification set from explicit records after
+    /// validating each record, organization scope, allowed status at
+    /// `evaluated_at`, and duplicate key IDs/public blobs.
+    pub fn from_records(
+        organization_id: Uuid,
+        evaluated_at: DateTime<Utc>,
+        records: impl IntoIterator<Item = SshBotKeyRecord>,
+    ) -> Result<Self, SshBotKeyError> {
+        if !is_uuid_v7(&organization_id) {
+            return Err(SshBotKeyError::InvalidKeyRecord(
+                "organization_id must be a canonical UUIDv7",
+            ));
+        }
+        let mut keys = BTreeMap::new();
+        let mut public_keys = BTreeSet::new();
+        for record in records {
+            record.validate()?;
+            if record.organization_id != organization_id {
+                return Err(SshBotKeyError::InvalidKeyRecord(
+                    "record organization_id does not match",
+                ));
+            }
+            if !record.status.is_allowed(record.verify_until, evaluated_at) {
+                return Err(SshBotKeyError::InvalidKeyRecord(
+                    "key record is not allowed at evaluated_at",
+                ));
+            }
+            if keys.contains_key(&record.key_id) {
+                return Err(SshBotKeyError::InvalidKeyRecord(
+                    "duplicate key_id in verification set",
+                ));
+            }
+            if !public_keys.insert(record.public_key_blob.clone()) {
+                return Err(SshBotKeyError::InvalidKeyRecord(
+                    "duplicate public_key_blob in verification set",
+                ));
+            }
+            keys.insert(record.key_id, record);
+        }
+        Ok(Self {
+            organization_id,
+            evaluated_at,
+            keys,
+        })
+    }
+
     /// Generates `allowed_signers` lines only for keys in this allowed set,
     /// restricted to the signing-only `git` namespace.
     pub fn allowed_signers(&self) -> String {
@@ -4518,6 +4564,237 @@ signed payload\n"
         let loaded = store.load_signing_key(test_organization_id(), new_key.key_id)?;
         assert_eq!(loaded.public_key_blob(), new_key.public_key_blob);
         assert_eq!(format!("{store:?}"), "InMemoryBotKeyStore(<redacted>)");
+        Ok(())
+    }
+
+    #[test]
+    fn from_records_is_deterministic_validates_and_rejects_non_allowed() -> TestResult {
+        let now = fixed_now()?;
+        let deadline = now + Duration::days(14);
+        let active = test_record(
+            test_organization_id(),
+            uuid_v7(201),
+            [0x61_u8; 32],
+            SshBotKeyStatus::Active,
+            None,
+            now,
+        )?;
+        let verify_only = test_record(
+            test_organization_id(),
+            uuid_v7(202),
+            [0x62_u8; 32],
+            SshBotKeyStatus::VerifyOnly,
+            Some(deadline),
+            now,
+        )?;
+        let set = SshBotKeyVerificationSet::from_records(
+            test_organization_id(),
+            now,
+            [verify_only.clone(), active.clone()],
+        )?;
+        assert_eq!(set.organization_id(), test_organization_id());
+        assert_eq!(set.evaluated_at(), now);
+        let key_ids: Vec<Uuid> = set.keys().map(|record| record.key_id).collect();
+        let mut sorted = key_ids.clone();
+        sorted.sort();
+        assert_eq!(key_ids, sorted);
+        assert_eq!(set.keys().count(), 2);
+        assert_eq!(set.get(&active.key_id), Some(&active));
+        assert_eq!(
+            set.get_by_public_key_blob(&verify_only.public_key_blob),
+            Some(&verify_only)
+        );
+        let signed = SshBotKeySigningKey::from_seed([0x62_u8; 32])?.sign_git_payload(payload());
+        assert_eq!(
+            set.verify_ssh_git_signature(payload(), &signed.binary)?
+                .key_id,
+            verify_only.key_id
+        );
+        let at_deadline = SshBotKeyVerificationSet::from_records(
+            test_organization_id(),
+            deadline,
+            [verify_only.clone()],
+        )?;
+        assert_eq!(
+            at_deadline
+                .verify_ssh_git_signature(payload(), &signed.binary)?
+                .key_id,
+            verify_only.key_id
+        );
+        let empty = SshBotKeyVerificationSet::from_records(
+            test_organization_id(),
+            now,
+            Vec::<SshBotKeyRecord>::new(),
+        )?;
+        assert_eq!(empty.keys().count(), 0);
+        assert_eq!(
+            empty.verify_ssh_git_signature(payload(), &signed.binary),
+            Err(SshBotKeyVerificationError::KeyNotAllowed)
+        );
+
+        let cross_organization = test_record(
+            other_organization_id(),
+            uuid_v7(203),
+            [0x63_u8; 32],
+            SshBotKeyStatus::Active,
+            None,
+            now,
+        )?;
+        assert_eq!(
+            SshBotKeyVerificationSet::from_records(
+                test_organization_id(),
+                now,
+                [cross_organization],
+            ),
+            Err(SshBotKeyError::InvalidKeyRecord(
+                "record organization_id does not match"
+            ))
+        );
+        let duplicate_key_id = test_record(
+            test_organization_id(),
+            active.key_id,
+            [0x64_u8; 32],
+            SshBotKeyStatus::Active,
+            None,
+            now,
+        )?;
+        assert_eq!(
+            SshBotKeyVerificationSet::from_records(
+                test_organization_id(),
+                now,
+                [active.clone(), duplicate_key_id],
+            ),
+            Err(SshBotKeyError::InvalidKeyRecord(
+                "duplicate key_id in verification set"
+            ))
+        );
+        let duplicate_blob = test_record(
+            test_organization_id(),
+            uuid_v7(204),
+            [0x61_u8; 32],
+            SshBotKeyStatus::Active,
+            None,
+            now,
+        )?;
+        assert_eq!(
+            SshBotKeyVerificationSet::from_records(
+                test_organization_id(),
+                now,
+                [active.clone(), duplicate_blob],
+            ),
+            Err(SshBotKeyError::InvalidKeyRecord(
+                "duplicate public_key_blob in verification set"
+            ))
+        );
+        for disallowed in [
+            test_record(
+                test_organization_id(),
+                uuid_v7(205),
+                [0x65_u8; 32],
+                SshBotKeyStatus::VerifyOnly,
+                Some(now - Duration::nanoseconds(1)),
+                now,
+            )?,
+            test_record(
+                test_organization_id(),
+                uuid_v7(206),
+                [0x66_u8; 32],
+                SshBotKeyStatus::Retired,
+                None,
+                now,
+            )?,
+            test_record(
+                test_organization_id(),
+                uuid_v7(207),
+                [0x67_u8; 32],
+                SshBotKeyStatus::Revoked,
+                None,
+                now,
+            )?,
+        ] {
+            assert_eq!(
+                SshBotKeyVerificationSet::from_records(test_organization_id(), now, [disallowed],),
+                Err(SshBotKeyError::InvalidKeyRecord(
+                    "key record is not allowed at evaluated_at"
+                ))
+            );
+        }
+        let mut invalid = active.clone();
+        invalid.verify_until = Some(deadline);
+        assert!(matches!(
+            SshBotKeyVerificationSet::from_records(test_organization_id(), now, [invalid]),
+            Err(SshBotKeyError::InvalidKeyRecord(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn signing_proxy_from_ring_handle_rejects_invalid_handle() -> TestResult {
+        use crate::proxy::PeerIdentity;
+        use crate::ssh_signing::{
+            ChangeSetState, CommitIdentity, SigningBinding, SigningPolicy, SshSigningError,
+            SshSigningProxy,
+        };
+
+        let now = fixed_now()?;
+        let run_id = uuid_v7(301);
+        let expected_refname = format!("refs/heads/agent/{}/{run_id}/0/repository", uuid_v7(302));
+        let binding = || {
+            let trusted = CommitIdentity::new("XFeat Bot", "bot@xfeat.invalid")
+                .map_err(|error| format!("{error:?}"))?;
+            let policy = SigningPolicy {
+                organization_id: test_organization_id().to_string(),
+                repository_id: uuid_v7(303).to_string(),
+                run_id: run_id.to_string(),
+                attempt: 0,
+                expected_refname: expected_refname.clone(),
+                expected_parents: Vec::new(),
+                trusted_author_identity: trusted.clone(),
+                trusted_committer_identity: trusted,
+                change_set_id: uuid_v7(304).to_string(),
+                change_set_state: ChangeSetState::Open,
+            };
+            Ok::<SigningBinding, String>(SigningBinding {
+                run_id: run_id.to_string(),
+                expected_refname: expected_refname.clone(),
+                fencing_token: 7,
+                peer_identity: PeerIdentity::UnixGatewayUid(1000),
+                policy,
+            })
+        };
+        let retired_record = test_record(
+            test_organization_id(),
+            uuid_v7(305),
+            [0x71_u8; 32],
+            SshBotKeyStatus::Retired,
+            None,
+            now,
+        )?;
+        let retired_handle = SshBotKeySigningHandle {
+            record: retired_record,
+            signing_key: SshBotKeySigningKey::from_seed([0x71_u8; 32])?,
+        };
+        assert_eq!(
+            SshSigningProxy::from_ring_handle(binding()?, retired_handle).err(),
+            Some(SshSigningError::InvalidPolicy("signing key is not active"))
+        );
+        let mut invalid_record = test_record(
+            test_organization_id(),
+            uuid_v7(306),
+            [0x72_u8; 32],
+            SshBotKeyStatus::Active,
+            None,
+            now,
+        )?;
+        invalid_record.key_id = Uuid::from_u128(0x0193_f1a0_0000_4000_8000_0000_0000_0000 | 307);
+        let invalid_handle = SshBotKeySigningHandle {
+            record: invalid_record,
+            signing_key: SshBotKeySigningKey::from_seed([0x72_u8; 32])?,
+        };
+        assert_eq!(
+            SshSigningProxy::from_ring_handle(binding()?, invalid_handle).err(),
+            Some(SshSigningError::InvalidPolicy("invalid signing key record"))
+        );
         Ok(())
     }
 }

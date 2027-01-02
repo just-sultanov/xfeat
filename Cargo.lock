@@ -8724,8 +8724,10 @@ dependencies = [
 name = "xfeat-git"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "tar",
  "tempfile",
+ "uuid",
  "xfeat-secrets",
 ]
 
