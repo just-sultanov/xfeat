@@ -32,6 +32,7 @@ use xfeat_secrets::{
 
 use crate::GitError;
 use crate::branch::{is_forbidden_namespace, is_strict_refname};
+use crate::pkt_line::{AdmittedReceivePack, CapabilitySet, PktLineLimits, ProtocolRejection};
 
 /// The all-zero Git object ID used for branch creation and deletion.
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
@@ -418,6 +419,30 @@ impl GatewayConfig {
         }
         validate_verification_keys(self)?;
         Ok(())
+    }
+
+    /// Admits one `git-receive-pack` command list and emits a best-effort
+    /// `git_gateway.push_reject` audit event for every rejection.
+    pub fn admit_receive_pack<R: Read>(
+        &self,
+        reader: R,
+        advertised: &CapabilitySet,
+        limits: &PktLineLimits,
+        audit_hook: &dyn GitAuditHook,
+    ) -> Result<AdmittedReceivePack<R>, GitError> {
+        self.validate()?;
+        match crate::pkt_line::admit_receive_pack(
+            reader,
+            &self.expected_refname,
+            advertised,
+            limits,
+        ) {
+            Ok(admitted) => Ok(admitted),
+            Err(rejection) => {
+                emit_protocol_push_reject(self, &rejection, audit_hook);
+                Err(GitError::ProtocolViolation(rejection))
+            }
+        }
     }
 
     /// Checks the authenticated transport peer and fencing epoch before any push handling.
@@ -1185,6 +1210,35 @@ fn audit_key_status(status: SshBotKeyStatus) -> GitAuditKeyStatus {
     }
 }
 
+fn emit_protocol_push_reject(
+    config: &GatewayConfig,
+    rejection: &ProtocolRejection,
+    audit_hook: &dyn GitAuditHook,
+) {
+    let metadata = GitAuditMetadata {
+        repository_id: Some(config.repository_id.clone()),
+        run_id: Some(config.run_id.clone()),
+        attempt: Some(config.attempt),
+        fencing_token: Some(config.fencing_token),
+        change_set_id: Some(config.change_set_id.clone()),
+        expected_refname: Some(config.expected_refname.clone()),
+        submitted_refname: rejection.audit_submitted_refname().map(str::to_owned),
+        reason_code: Some(rejection.reason_code()),
+        ..GitAuditMetadata::default()
+    };
+    let event = GitAuditEvent {
+        organization_id: config.organization_id.clone(),
+        action: GitAuditAction::GitGatewayPushReject,
+        decision: GitAuditDecision::Deny,
+        resource_type: GitAuditResourceType::Repository,
+        resource_id: config.repository_id.clone(),
+        metadata,
+    };
+    if event.validate().is_ok() {
+        let _ = audit_hook.emit(&event);
+    }
+}
+
 fn emit_signature_refuse(
     config: &GatewayConfig,
     oid: &str,
@@ -1603,8 +1657,11 @@ mod tests {
         run_pre_receive_hook_for_peer, update_base, validate_commit_object, validate_push_update,
     };
     use crate::GitError;
+    use crate::pkt_line::{CapabilitySet, PktLineLimits, ProtocolViolationKind};
     use chrono::{DateTime, Duration, SecondsFormat, Utc};
     use std::cell::RefCell;
+    use std::io::{self, Read};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use uuid::Uuid;
     use xfeat_secrets::{
@@ -4514,5 +4571,671 @@ mod tests {
                 "GIT_PUSH_OPTION_1".to_string()
             ]
         );
+    }
+
+    enum WrapperTestReader {
+        Bytes {
+            data: Vec<u8>,
+            position: usize,
+            bytes_read: Arc<AtomicUsize>,
+        },
+        Failing,
+    }
+
+    impl WrapperTestReader {
+        fn bytes(data: Vec<u8>) -> (Self, Arc<AtomicUsize>) {
+            let bytes_read = Arc::new(AtomicUsize::new(0));
+            (
+                Self::Bytes {
+                    data,
+                    position: 0,
+                    bytes_read: Arc::clone(&bytes_read),
+                },
+                bytes_read,
+            )
+        }
+    }
+
+    impl Read for WrapperTestReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self {
+                Self::Bytes {
+                    data,
+                    position,
+                    bytes_read,
+                } => {
+                    if buffer.is_empty() || *position >= data.len() {
+                        return Ok(0);
+                    }
+                    let count = (data.len() - *position).min(buffer.len());
+                    buffer[..count].copy_from_slice(&data[*position..*position + count]);
+                    *position += count;
+                    bytes_read.fetch_add(count, Ordering::SeqCst);
+                    Ok(count)
+                }
+                Self::Failing => Err(io::Error::other("CANARY_WRAPPER_IO_SECRET")),
+            }
+        }
+    }
+
+    fn wrapper_frame(payload: &[u8]) -> Vec<u8> {
+        let length = payload.len() + 4;
+        let mut output = format!("{length:04x}").into_bytes();
+        output.extend_from_slice(payload);
+        output
+    }
+
+    fn wrapper_command_payload(old_oid: &str, new_oid: &str, refname: &str) -> Vec<u8> {
+        format!("{old_oid} {new_oid} {refname}\n").into_bytes()
+    }
+
+    fn wrapper_command_with_capabilities(
+        old_oid: &str,
+        new_oid: &str,
+        refname: &str,
+        capability_text: &str,
+    ) -> Vec<u8> {
+        let mut payload = format!("{old_oid} {new_oid} {refname}").into_bytes();
+        payload.push(0);
+        payload.extend_from_slice(capability_text.as_bytes());
+        payload.push(b'\n');
+        payload
+    }
+
+    fn wrapper_expected_refname_256() -> String {
+        let value = format!("refs/heads/agent/{TASK_ID}/{RUN_ID}/0/{}", "a".repeat(163));
+        assert_eq!(value.len(), 256);
+        value
+    }
+
+    struct WrapperRejectionCase {
+        kind: ProtocolViolationKind,
+        bytes: Vec<u8>,
+        limits: PktLineLimits,
+        expected_reason: &'static str,
+        expected_submitted_refname: Option<&'static str>,
+        expected_refname_256: bool,
+        failing_reader: bool,
+    }
+
+    fn wrapper_rejection_cases() -> Vec<WrapperRejectionCase> {
+        let valid_command = wrapper_frame(&wrapper_command_payload(
+            PARENT_OID_ONE,
+            HOOK_OID,
+            EXPECTED_REFNAME,
+        ));
+        let mut multiple = valid_command.clone();
+        multiple.extend_from_slice(&wrapper_frame(&wrapper_command_payload(
+            PARENT_OID_TWO,
+            HOOK_OID,
+            "refs/heads/other",
+        )));
+        let read_failure = WrapperRejectionCase {
+            kind: ProtocolViolationKind::ReadFailed,
+            bytes: Vec::new(),
+            limits: PktLineLimits::default(),
+            expected_reason: "protocol_violation",
+            expected_submitted_refname: None,
+            expected_refname_256: false,
+            failing_reader: true,
+        };
+        vec![
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::MalformedLength,
+                bytes: b"zzzz".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::LengthBelowFour,
+                bytes: b"0003".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::LineTooLong,
+                bytes: b"1001".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::TruncatedLength,
+                bytes: b"000".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::TruncatedLine,
+                bytes: b"0014short".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::UnexpectedEndOfStream,
+                bytes: Vec::new(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            read_failure,
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::InvalidControlByte,
+                bytes: wrapper_frame(
+                    format!("{PARENT_OID_ONE}\t{HOOK_OID} {EXPECTED_REFNAME}\n").as_bytes(),
+                ),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::UnexpectedNul,
+                bytes: wrapper_frame(
+                    format!("{PARENT_OID_ONE} {HOOK_OID} {EXPECTED_REFNAME}\0x\0y\n").as_bytes(),
+                ),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::UnsupportedProtocolVersion,
+                bytes: wrapper_frame(b"version 1\n"),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::UnsupportedObjectFormat,
+                bytes: wrapper_frame(
+                    format!("{} {HOOK_OID} {EXPECTED_REFNAME}\n", "a".repeat(64)).as_bytes(),
+                ),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: Some(EXPECTED_REFNAME),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::DelimiterRejected,
+                bytes: b"0001".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::ResponseEndRejected,
+                bytes: b"0002".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::HeaderLimitExceeded,
+                bytes: b"0000".to_vec(),
+                limits: PktLineLimits {
+                    max_header_bytes: 3,
+                    ..PktLineLimits::default()
+                },
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::CommandLineLimitExceeded,
+                bytes: valid_command.clone(),
+                limits: PktLineLimits {
+                    max_command_lines: 0,
+                    ..PktLineLimits::default()
+                },
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::MalformedCommand,
+                bytes: wrapper_frame(b"malformed\n"),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::MissingCommand,
+                bytes: b"0000".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::InvalidOid,
+                bytes: wrapper_frame(format!("bad-old {HOOK_OID} {EXPECTED_REFNAME}\n").as_bytes()),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: Some(EXPECTED_REFNAME),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::ForbiddenNamespace,
+                bytes: wrapper_frame(
+                    format!("{PARENT_OID_ONE} {HOOK_OID} refs/tags/v1\n").as_bytes(),
+                ),
+                limits: PktLineLimits::default(),
+                expected_reason: "refname_rejected",
+                expected_submitted_refname: Some("refs/tags/v1"),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::InvalidRefname,
+                bytes: wrapper_frame(
+                    format!("{PARENT_OID_ONE} {HOOK_OID} refs/foo/bar\n").as_bytes(),
+                ),
+                limits: PktLineLimits::default(),
+                expected_reason: "refname_rejected",
+                expected_submitted_refname: Some("refs/foo/bar"),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::UnexpectedRefname,
+                bytes: wrapper_frame(
+                    format!("{PARENT_OID_ONE} {HOOK_OID} refs/heads/main\n").as_bytes(),
+                ),
+                limits: PktLineLimits::default(),
+                expected_reason: "refname_rejected",
+                expected_submitted_refname: Some("refs/heads/main"),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::DeletionRejected,
+                bytes: wrapper_frame(
+                    format!("{PARENT_OID_ONE} {ZERO_OID} {EXPECTED_REFNAME}\n").as_bytes(),
+                ),
+                limits: PktLineLimits::default(),
+                expected_reason: "refname_rejected",
+                expected_submitted_refname: Some(EXPECTED_REFNAME),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::MultipleReferencesRejected,
+                bytes: multiple,
+                limits: PktLineLimits::default(),
+                expected_reason: "multiple_references_rejected",
+                expected_submitted_refname: Some(EXPECTED_REFNAME),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::PushOptionsRequested,
+                bytes: wrapper_frame(&wrapper_command_with_capabilities(
+                    PARENT_OID_ONE,
+                    HOOK_OID,
+                    EXPECTED_REFNAME,
+                    " push-option",
+                )),
+                limits: PktLineLimits::default(),
+                expected_reason: "push_options_rejected",
+                expected_submitted_refname: Some(EXPECTED_REFNAME),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::UnsupportedCapability,
+                bytes: wrapper_frame(&wrapper_command_with_capabilities(
+                    PARENT_OID_ONE,
+                    HOOK_OID,
+                    EXPECTED_REFNAME,
+                    " unknown",
+                )),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: Some(EXPECTED_REFNAME),
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::InvalidExpectedRefname,
+                bytes: b"0000".to_vec(),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: true,
+                failing_reader: false,
+            },
+            WrapperRejectionCase {
+                kind: ProtocolViolationKind::UnsupportedFeature,
+                bytes: wrapper_frame(b"shallow\n"),
+                limits: PktLineLimits::default(),
+                expected_reason: "protocol_violation",
+                expected_submitted_refname: None,
+                expected_refname_256: false,
+                failing_reader: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn gateway_admit_receive_pack_emits_validated_push_reject_events() -> TestResult {
+        let advertised = CapabilitySet::gateway_default();
+        let base_config = config()?;
+        let cases = wrapper_rejection_cases();
+        assert_eq!(cases.len(), 27);
+        let advertisement_only = [
+            ProtocolViolationKind::PushOptionsAdvertised,
+            ProtocolViolationKind::EmptyAdvertisement,
+            ProtocolViolationKind::MalformedAdvertisement,
+            ProtocolViolationKind::AdvertisementLineLimitExceeded,
+        ];
+        let mut seen = Vec::new();
+        for case in &cases {
+            assert!(!seen.contains(&case.kind));
+            seen.push(case.kind);
+            assert!(!advertisement_only.contains(&case.kind));
+        }
+        for case in cases {
+            let mut configured = base_config.clone();
+            if case.expected_refname_256 {
+                configured.expected_refname = wrapper_expected_refname_256();
+            }
+            let hook = RecordingHook::default();
+            let reader = if case.failing_reader {
+                WrapperTestReader::Failing
+            } else {
+                WrapperTestReader::bytes(case.bytes.clone()).0
+            };
+            let result = configured.admit_receive_pack(reader, &advertised, &case.limits, &hook);
+            let rejection = match result {
+                Err(GitError::ProtocolViolation(rejection)) => rejection,
+                Err(other) => {
+                    return Err(test_error(format!(
+                        "{:?}: expected ProtocolViolation, got {other}",
+                        case.kind
+                    )));
+                }
+                Ok(_) => {
+                    return Err(test_error(format!(
+                        "{:?}: expected rejection, got Ok",
+                        case.kind
+                    )));
+                }
+            };
+            assert_eq!(rejection.kind(), case.kind);
+            assert_eq!(rejection.reason_code().as_str(), case.expected_reason);
+            assert_eq!(
+                rejection.audit_submitted_refname(),
+                case.expected_submitted_refname
+            );
+            let events = hook.events()?;
+            assert_eq!(events.len(), 1, "{:?}: exactly one event", case.kind);
+            let event = &events[0];
+            assert_eq!(event.organization_id, ORGANIZATION_ID);
+            assert_eq!(event.action, GitAuditAction::GitGatewayPushReject);
+            assert_eq!(event.decision, GitAuditDecision::Deny);
+            assert_eq!(event.resource_type, GitAuditResourceType::Repository);
+            assert_eq!(event.resource_id, REPOSITORY_ID);
+            event
+                .validate()
+                .map_err(|error| test_error(format!("event invalid: {error}")))?;
+            assert_eq!(event.metadata.repository_id.as_deref(), Some(REPOSITORY_ID));
+            assert_eq!(event.metadata.run_id.as_deref(), Some(RUN_ID));
+            assert_eq!(event.metadata.attempt, Some(0));
+            assert_eq!(event.metadata.fencing_token, Some(7));
+            assert_eq!(event.metadata.change_set_id.as_deref(), Some(CHANGE_SET_ID));
+            assert_eq!(
+                event.metadata.expected_refname.as_deref(),
+                Some(configured.expected_refname.as_str())
+            );
+            assert_eq!(
+                event.metadata.submitted_refname.as_deref(),
+                case.expected_submitted_refname
+            );
+            assert_eq!(
+                event.metadata.reason_code.map(GitAuditReasonCode::as_str),
+                Some(case.expected_reason)
+            );
+            assert!(event.metadata.commit_oid.is_none());
+            assert!(event.metadata.key_id.is_none());
+            assert!(event.metadata.algorithm.is_none());
+            assert!(event.metadata.key_status.is_none());
+            assert!(event.metadata.verify_until.is_none());
+            assert!(event.metadata.destination_class.is_none());
+        }
+
+        let invalid_config = {
+            let mut invalid = base_config.clone();
+            invalid.expected_refname = "refs/tags/v1".to_string();
+            invalid
+        };
+        let (reader, bytes_read) = WrapperTestReader::bytes(wrapper_frame(
+            &wrapper_command_payload(PARENT_OID_ONE, HOOK_OID, EXPECTED_REFNAME),
+        ));
+        let hook = RecordingHook::default();
+        let result = invalid_config.admit_receive_pack(
+            reader,
+            &advertised,
+            &PktLineLimits::default(),
+            &hook,
+        );
+        match result {
+            Err(GitError::InvalidConfig(_)) => {}
+            Err(other) => {
+                return Err(test_error(format!(
+                    "invalid config expected InvalidConfig, got {other}"
+                )));
+            }
+            Ok(_) => return Err(test_error("invalid config unexpectedly accepted")),
+        }
+        assert_eq!(bytes_read.load(Ordering::SeqCst), 0);
+        assert!(hook.events()?.is_empty());
+
+        let command_line = wrapper_command_with_capabilities(
+            ZERO_OID,
+            HOOK_OID,
+            EXPECTED_REFNAME,
+            " report-status side-band-64k object-format=sha1 agent=git/2.98.0-Darwin",
+        );
+        let command_frame = wrapper_frame(&command_line);
+        let mut stream = command_frame.clone();
+        stream.extend_from_slice(b"0000PACK");
+        let (reader, bytes_read) = WrapperTestReader::bytes(stream);
+        let hook = RecordingHook::default();
+        let admitted = base_config.admit_receive_pack(
+            reader,
+            &advertised,
+            &PktLineLimits::default(),
+            &hook,
+        )?;
+        assert_eq!(admitted.header_bytes(), command_frame.len() + 4);
+        assert_eq!(bytes_read.load(Ordering::SeqCst), command_frame.len() + 4);
+        assert!(hook.events()?.is_empty());
+        assert_eq!(admitted.command().refname, EXPECTED_REFNAME);
+        Ok(())
+    }
+
+    #[test]
+    fn gateway_admit_receive_pack_omits_unsafe_guest_refnames_and_preserves_rejection_on_hook_failure()
+    -> TestResult {
+        let advertised = CapabilitySet::gateway_default();
+        let configured = config()?;
+        let unsafe_cases = vec![
+            (
+                "refs/tags/CANARY_PII@example.invalid".to_string(),
+                ProtocolViolationKind::ForbiddenNamespace,
+            ),
+            (
+                "refs/heads/CANARY_SECRET@example.invalid".to_string(),
+                ProtocolViolationKind::InvalidRefname,
+            ),
+            (
+                "refs/tags/CANARY_CONTROL\u{1}".to_string(),
+                ProtocolViolationKind::InvalidControlByte,
+            ),
+            (
+                format!("refs/tags/{}CANARY_OVERSIZED", "a".repeat(260)),
+                ProtocolViolationKind::ForbiddenNamespace,
+            ),
+        ];
+        for (refname, expected_kind) in unsafe_cases {
+            let payload = format!("{PARENT_OID_ONE} {HOOK_OID} {refname}\n").into_bytes();
+            let hook = RecordingHook::default();
+            let reader = WrapperTestReader::bytes(wrapper_frame(&payload)).0;
+            let result = configured.admit_receive_pack(
+                reader,
+                &advertised,
+                &PktLineLimits::default(),
+                &hook,
+            );
+            let rejection = match result {
+                Err(GitError::ProtocolViolation(rejection)) => rejection,
+                Err(other) => {
+                    return Err(test_error(format!(
+                        "unsafe guest ref expected ProtocolViolation, got {other}"
+                    )));
+                }
+                Ok(_) => return Err(test_error("unsafe guest ref unexpectedly accepted")),
+            };
+            assert_eq!(rejection.kind(), expected_kind);
+            assert!(rejection.audit_submitted_refname().is_none());
+            let events = hook.events()?;
+            assert_eq!(events.len(), 1);
+            assert!(events[0].metadata.submitted_refname.is_none());
+            events[0]
+                .validate()
+                .map_err(|error| test_error(format!("event invalid: {error}")))?;
+            let error = GitError::ProtocolViolation(rejection.clone());
+            for formatted in [
+                format!("{rejection:?}"),
+                rejection.to_string(),
+                format!("{error:?}"),
+                error.to_string(),
+                format!("{:?}", events[0]),
+            ] {
+                assert!(!formatted.contains("CANARY_PII"));
+                assert!(!formatted.contains("CANARY_SECRET"));
+                assert!(!formatted.contains("CANARY_CONTROL"));
+                assert!(!formatted.contains("CANARY_OVERSIZED"));
+            }
+        }
+
+        for (payload, expected_kind) in [
+            (
+                format!(
+                    "{PARENT_OID_ONE} {HOOK_OID} refs/heads/CANARY_MALFORMED@example.invalid\n"
+                )
+                .into_bytes(),
+                ProtocolViolationKind::InvalidRefname,
+            ),
+            (
+                format!("{PARENT_OID_ONE} {HOOK_OID} refs/heads/x@y\n").into_bytes(),
+                ProtocolViolationKind::InvalidRefname,
+            ),
+            (
+                b"malformed CANARY_MALFORMED_COMMAND\n".to_vec(),
+                ProtocolViolationKind::MalformedCommand,
+            ),
+        ] {
+            let hook = RecordingHook::default();
+            let reader = WrapperTestReader::bytes(wrapper_frame(&payload)).0;
+            let result = configured.admit_receive_pack(
+                reader,
+                &advertised,
+                &PktLineLimits::default(),
+                &hook,
+            );
+            let rejection = match result {
+                Err(GitError::ProtocolViolation(rejection)) => rejection,
+                Err(other) => {
+                    return Err(test_error(format!(
+                        "unsafe guest payload expected ProtocolViolation, got {other}"
+                    )));
+                }
+                Ok(_) => return Err(test_error("unsafe guest payload unexpectedly accepted")),
+            };
+            assert_eq!(rejection.kind(), expected_kind);
+            assert!(rejection.audit_submitted_refname().is_none());
+            let events = hook.events()?;
+            assert_eq!(events.len(), 1);
+            assert!(events[0].metadata.submitted_refname.is_none());
+            assert!(!format!("{rejection:?}").contains("CANARY_MALFORMED"));
+            assert!(!rejection.to_string().contains("CANARY_MALFORMED"));
+            assert!(!format!("{:?}", events[0]).contains("CANARY_MALFORMED"));
+        }
+
+        let failing_hook = FailingHook::new();
+        let payload = format!("{PARENT_OID_ONE} {HOOK_OID} refs/heads/main\n").into_bytes();
+        let reader = WrapperTestReader::bytes(wrapper_frame(&payload)).0;
+        let result = configured.admit_receive_pack(
+            reader,
+            &advertised,
+            &PktLineLimits::default(),
+            &failing_hook,
+        );
+        let rejection = match result {
+            Err(GitError::ProtocolViolation(rejection)) => rejection,
+            Err(other) => {
+                return Err(test_error(format!(
+                    "failing hook expected ProtocolViolation, got {other}"
+                )));
+            }
+            Ok(_) => return Err(test_error("failing hook unexpectedly accepted")),
+        };
+        assert_eq!(rejection.kind(), ProtocolViolationKind::UnexpectedRefname);
+        assert_eq!(rejection.audit_submitted_refname(), Some("refs/heads/main"));
+        let attempts = failing_hook.attempts()?;
+        assert_eq!(attempts.len(), 1);
+        assert!(attempts[0].metadata.submitted_refname.is_some());
+
+        let accepted_payload = wrapper_command_with_capabilities(
+            ZERO_OID,
+            HOOK_OID,
+            EXPECTED_REFNAME,
+            " report-status",
+        );
+        let mut accepted_stream = wrapper_frame(&accepted_payload);
+        accepted_stream.extend_from_slice(b"0000");
+        let reader = WrapperTestReader::bytes(accepted_stream).0;
+        let admitted = configured.admit_receive_pack(
+            reader,
+            &advertised,
+            &PktLineLimits::default(),
+            &failing_hook,
+        )?;
+        assert_eq!(admitted.command().refname, EXPECTED_REFNAME);
+        assert_eq!(failing_hook.attempts()?.len(), 1);
+        Ok(())
     }
 }

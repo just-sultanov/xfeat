@@ -9,13 +9,18 @@
 //!   `--force-with-lease`.
 //! - [`lfs`] applies the LFS `href` SSRF policy and strips credentials on
 //!   third-party hosts.
+//! - [`pkt_line`] parses the bounded `git-receive-pack` advertisement and
+//!   command list and rejects protocol-phase violations before pack reading.
 
 use std::fmt;
+
+use crate::pkt_line::ProtocolRejection;
 
 pub mod branch;
 pub mod gateway;
 pub mod lfs;
 pub mod materialize;
+pub mod pkt_line;
 
 /// Unified error category for the `xfeat-git` spike.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +50,7 @@ pub enum GitError {
     LfsSsrfBlocked(String),
     LfsRedirectBlocked(u16),
     InvalidConfig(String),
+    ProtocolViolation(ProtocolRejection),
 }
 
 impl fmt::Display for GitError {
@@ -98,6 +104,11 @@ impl fmt::Display for GitError {
                 write!(formatter, "LFS redirect blocked: status {status}")
             }
             Self::InvalidConfig(reason) => write!(formatter, "invalid gateway config: {reason}"),
+            Self::ProtocolViolation(rejection) => write!(
+                formatter,
+                "receive-pack protocol violation: {}",
+                rejection.kind().as_str()
+            ),
         }
     }
 }
@@ -107,5 +118,11 @@ impl std::error::Error for GitError {}
 impl From<std::io::Error> for GitError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error.to_string())
+    }
+}
+
+impl From<ProtocolRejection> for GitError {
+    fn from(rejection: ProtocolRejection) -> Self {
+        Self::ProtocolViolation(rejection)
     }
 }

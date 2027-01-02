@@ -52,6 +52,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 rustls-pki-types = "1.16.0"
 rustix = "1.1.7"
 schemars = "1.2.3"
+proptest = "=1.12.0"
 prost = "0.14.6"
 prost-types = "0.14.6"
 serde = { version = "1.0.230", features = ["derive"] }
