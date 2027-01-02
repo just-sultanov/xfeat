@@ -12,12 +12,14 @@
 //! injects the secret header, and refuses `3xx` redirects.
 
 pub mod dns;
+pub mod git_audit;
 pub mod hooks;
 pub mod listener;
 pub mod mitm;
 pub mod proxy;
 pub mod redactor;
 pub mod secret_backend;
+pub mod ssh_bot_keys;
 pub mod ssh_signing;
 pub mod tls;
 pub mod transport;
@@ -27,6 +29,11 @@ use std::fmt;
 pub use dns::{
     DestinationPolicy, IpResolver, SystemIpResolver, is_global_ip, resolve_and_pin,
     resolve_and_pin_with_policy,
+};
+pub use git_audit::{
+    GitAuditAction, GitAuditAlgorithm, GitAuditDecision, GitAuditDestinationClass, GitAuditError,
+    GitAuditEvent, GitAuditHook, GitAuditKeyStatus, GitAuditMetadata, GitAuditReasonCode,
+    GitAuditResourceType, MAX_REFNAME_BYTES, NoopGitAuditHook,
 };
 pub use hooks::{EgressRequestHooks, NoopEgressHooks, RequestMetadata, ResponseMetadata};
 pub use listener::{
@@ -53,12 +60,20 @@ pub use secret_backend::{
     key_version_from_i32, open_self_contained_bytes, seal_self_contained_bytes,
     unwrap_subject_s3_key, wrap_subject_s3_key,
 };
+pub use ssh_bot_keys::{
+    BotKeyRing, BotKeyRotationClaim, BotKeyRotationOutcome, BotKeyRotationRequest, BotKeyStore,
+    BotKeyStoreSnapshot, BotKeyStoreTransition, DEFAULT_BOT_KEY_OVERLAP_DAYS, InMemoryBotKeyStore,
+    KEY_ALGORITHM_ED25519, MAX_BOT_KEY_OVERLAP_DAYS, MIN_BOT_KEY_OVERLAP_DAYS, SSHSIG_HASH_SHA512,
+    SshBotKeyAlgorithm, SshBotKeyError, SshBotKeyHashAlgorithm, SshBotKeyRecord,
+    SshBotKeyRejection, SshBotKeySigningHandle, SshBotKeySigningKey, SshBotKeyStatus,
+    SshBotKeyStoreError, SshBotKeyVerificationError, SshBotKeyVerificationSet,
+};
 pub use ssh_signing::{
     BotSigningKey, ChangeSetState, CommitIdentity, ParsedCommit, SIGN_ERROR_MAGIC,
     SIGN_REQUEST_MAGIC, SIGN_RESPONSE_MAGIC, SignedSignature, SigningBinding, SigningPolicy,
     SigningRequest, SshSigningError, SshSigningProxy, armor_sshsig, base64_decode, base64_encode,
     decode_signature_response, decode_sshsig_armor, encode_signing_request,
-    parse_commit_for_signing, verify_ssh_git_signature,
+    parse_commit_for_signing, verify_ssh_git_signature, verify_ssh_git_signature_with_key_set,
 };
 pub use tls::TlsClient;
 #[cfg(unix)]

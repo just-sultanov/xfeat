@@ -258,9 +258,10 @@ impl EphemeralCaMitm {
 /// The file is created `0600` inside a private `0700` directory and removed on
 /// drop or [`Self::cleanup`]. Cleanup unlinks only the file inode it created
 /// and removes the directory only when this call created it and it is still
-/// the same inode. The final path is opened with `O_NOFOLLOW`; parent-path
-/// traversal races are not fully eliminated on platforms without a safe
-/// `openat` chain.
+/// the same inode. The open file descriptor stays alive until cleanup so the
+/// owned inode cannot be freed and its number reused by a replacement path.
+/// The final path is opened with `O_NOFOLLOW`; parent-path traversal races are
+/// not fully eliminated on platforms without a safe `openat` chain.
 #[derive(Debug)]
 pub struct CaBundleFile {
     path: PathBuf,
@@ -268,8 +269,8 @@ pub struct CaBundleFile {
     created_directory: bool,
     directory_device: u64,
     directory_inode: u64,
-    file_device: u64,
-    file_inode: u64,
+    #[cfg(unix)]
+    file: std::fs::File,
     removed: bool,
 }
 
@@ -293,9 +294,13 @@ impl CaBundleFile {
             return Ok(());
         }
         self.removed = true;
+        let owned_metadata = self.file.metadata().map_err(|error| {
+            EgressError::Io(format!("CA bundle file metadata during cleanup: {error}"))
+        })?;
         match std::fs::symlink_metadata(&self.path) {
             Ok(metadata)
-                if metadata.dev() == self.file_device && metadata.ino() == self.file_inode =>
+                if metadata.dev() == owned_metadata.dev()
+                    && metadata.ino() == owned_metadata.ino() =>
             {
                 std::fs::remove_file(&self.path)
                     .map_err(|error| EgressError::Io(format!("CA bundle file remove: {error}")))?;
@@ -506,9 +511,9 @@ fn materialize_in_directory(
             }
             Ok(())
         });
-    drop(file);
     if let Err(error) = write_result {
         let _ = remove_owned_path(&path, file_device, file_inode, true);
+        drop(file);
         if created_directory {
             let _ = remove_owned_path(directory, directory_device, directory_inode, false);
         }
@@ -520,8 +525,7 @@ fn materialize_in_directory(
         created_directory,
         directory_device,
         directory_inode,
-        file_device,
-        file_inode,
+        file,
         removed: false,
     })
 }
